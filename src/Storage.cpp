@@ -1142,7 +1142,7 @@ struct Storage::Pvt
         : lruNum2Hash(std::max(unsigned(cacheSizeBytes*kLruNum2HashCacheMemoryWeight), 1u)),
           lruHeight2Hashes_BitcoindMemOrder(std::max(unsigned(cacheSizeBytes*kLruHeight2HashesCacheMemoryWeight), 1u)),
           recentUtxoSpendCache(std::clamp<size_t>(cacheSizeBytes / 4096u, 50'000u, 500'000u)),
-          prefetchedUtxoCache(std::clamp<size_t>(cacheSizeBytes / 8192u, 50'000u, 250'000u))
+          prefetchedUtxoCache(std::clamp<size_t>(cacheSizeBytes / 8192u, 100'000u, 250'000u))
     {}
 
     Pvt(const Pvt &) = delete;
@@ -1523,6 +1523,18 @@ struct Storage::Pvt
     } recentUtxoSpendCache;
 
     struct PrefetchedUtxoCache {
+        struct Job {
+            uint32_t height = 0;
+            uint64_t generation = 0;
+            std::vector<TXO> txos;
+        };
+
+        struct WorkerSlot {
+            std::unique_ptr<CoTask> task;
+            std::optional<std::future<void>> future;
+            uint32_t activeHeight = std::numeric_limits<uint32_t>::max();
+        };
+
         struct Bucket {
             uint32_t height = 0;
             std::vector<TXO> keys;
@@ -1531,18 +1543,24 @@ struct Storage::Pvt
         static constexpr size_t kMinEntries = 50'000u;
         static constexpr size_t kDefaultEntries = 150'000u;
         static constexpr size_t kMaxEntries = 750'000u;
+        static constexpr size_t kDefaultMaxQueuedJobs = 24u;
         static constexpr unsigned kRetainBehindHeights = 12u;
 
         size_t maxEntries = kDefaultEntries;
+        size_t maxQueuedJobs = kDefaultMaxQueuedJobs;
         std::unordered_map<TXO, TXOInfo> table;
         std::deque<Bucket> buckets;
+        std::deque<Job> queue;
+        std::unordered_set<TXO> queuedKeys;
+        std::vector<WorkerSlot> workers;
         std::mutex mut;
-        std::optional<CoTask::Future> inFlight;
         uint64_t generation = 0;
         uint32_t lastScheduledHeight = std::numeric_limits<uint32_t>::max();
 
-        uint64_t scheduledBlocks = 0, scheduledInputs = 0, inserted = 0,
-                 hits = 0, misses = 0, dropsBusy = 0, dropsStale = 0;
+        uint64_t scheduledBlocks = 0, scheduledInputs = 0,
+                 enqueuedJobs = 0, dispatchedJobs = 0, completedJobs = 0,
+                 inserted = 0, hits = 0, misses = 0,
+                 dropsQueueFull = 0, dropsStale = 0, dedupSkipped = 0, workerErrors = 0;
 
         explicit PrefetchedUtxoCache(size_t maxEntriesIn = kDefaultEntries) { setMaxEntries(maxEntriesIn); }
 
@@ -1558,6 +1576,8 @@ struct Storage::Pvt
             ++generation;
             table.clear();
             buckets.clear();
+            queue.clear();
+            queuedKeys.clear();
             lastScheduledHeight = std::numeric_limits<uint32_t>::max();
         }
 
@@ -1594,6 +1614,35 @@ struct Storage::Pvt
             ++hits;
             return ret;
         }
+
+        void startWorkersUnlocked(unsigned nWorkers)
+        {
+            stopWorkersUnlocked();
+            workers.reserve(nWorkers);
+            for (unsigned i = 0; i < nWorkers; ++i) {
+                WorkerSlot slot;
+                slot.task = std::make_unique<CoTask>(QString("Storage UTXO Prefetch Worker.%1").arg(i + 1u));
+                workers.emplace_back(std::move(slot));
+            }
+        }
+
+        void stopWorkersUnlocked()
+        {
+            for (auto &slot : workers) {
+                if (slot.future && slot.future->valid()) {
+                    try {
+                        slot.future->get();
+                    } catch (...) {
+                        // suppress on shutdown
+                    }
+                }
+                slot.future.reset();
+                slot.task.reset();
+            }
+            workers.clear();
+            queue.clear();
+            queuedKeys.clear();
+        }
     } prefetchedUtxoCache;
 
     /// this object is thread safe, but it needs to be initialized with headers before allowing client connections.
@@ -1608,7 +1657,6 @@ struct Storage::Pvt
     Tic lastWarned; ///< to rate-limit potentially spammy warning messages (guarded by blocksLock)
 
     std::unique_ptr<CoTask> blocksWorker; ///< work to be done in parallel can be submitted to this co-task in addBlock and undoLatestBlock
-    std::unique_ptr<CoTask> utxoPrefetchWorker; ///< independent prefetch worker for cross-block UTXO lookahead
 
     /// Info specific to the `rpa` index
     struct RpaInfo {
@@ -1807,7 +1855,14 @@ void Storage::startup()
 
     // start up the co-task we use in addBlock and undoLatestBlock
     p->blocksWorker = std::make_unique<CoTask>("Storage Worker");
-    p->utxoPrefetchWorker = std::make_unique<CoTask>("Storage UTXO Prefetch Worker");
+    {
+        // Keep prefetch parallelism modest: enough to overlap IO without flooding bitcoind/rocksdb.
+        const int nPhysInt = Util::getNPhysicalProcessors();
+        const unsigned nPhys = nPhysInt > 0 ? unsigned(nPhysInt) : 1u;
+        const unsigned nPrefetchWorkers = std::clamp(nPhys / 4u + 1u, 2u, 6u);
+        std::lock_guard g(p->prefetchedUtxoCache.mut);
+        p->prefetchedUtxoCache.startWorkersUnlocked(nPrefetchWorkers);
+    }
 
     // Detect old DB version and see if upgrade is permitted, and maybe do a DB upgrade...
     checkUpgradeDBVersion();
@@ -2725,7 +2780,10 @@ void Storage::gentlyCloseDB()
 void Storage::cleanup()
 {
     stop(); // joins our thread
-    if (p->utxoPrefetchWorker) p->utxoPrefetchWorker.reset(); // stop prefetch worker first
+    {
+        std::lock_guard g(p->prefetchedUtxoCache.mut);
+        p->prefetchedUtxoCache.stopWorkersUnlocked();
+    }
     if (p->blocksWorker) p->blocksWorker.reset(); // stop the co-task
     if (txsubsmgr) txsubsmgr->cleanup();
     if (dspsubsmgr) dspsubsmgr->cleanup();
@@ -2777,13 +2835,21 @@ auto Storage::stats() const -> Stats
         std::lock_guard g(p->prefetchedUtxoCache.mut);
         m["size"] = qlonglong(p->prefetchedUtxoCache.table.size());
         m["maxEntries"] = qlonglong(p->prefetchedUtxoCache.maxEntries);
+        m["workers"] = qlonglong(p->prefetchedUtxoCache.workers.size());
+        m["queuedJobs"] = qlonglong(p->prefetchedUtxoCache.queue.size());
+        m["queuedKeys"] = qlonglong(p->prefetchedUtxoCache.queuedKeys.size());
         m["scheduledBlocks"] = qulonglong(p->prefetchedUtxoCache.scheduledBlocks);
         m["scheduledInputs"] = qulonglong(p->prefetchedUtxoCache.scheduledInputs);
+        m["enqueuedJobs"] = qulonglong(p->prefetchedUtxoCache.enqueuedJobs);
+        m["dispatchedJobs"] = qulonglong(p->prefetchedUtxoCache.dispatchedJobs);
+        m["completedJobs"] = qulonglong(p->prefetchedUtxoCache.completedJobs);
         m["inserted"] = qulonglong(p->prefetchedUtxoCache.inserted);
         m["hits"] = qulonglong(p->prefetchedUtxoCache.hits);
         m["misses"] = qulonglong(p->prefetchedUtxoCache.misses);
-        m["dropsBusy"] = qulonglong(p->prefetchedUtxoCache.dropsBusy);
+        m["dropsQueueFull"] = qulonglong(p->prefetchedUtxoCache.dropsQueueFull);
         m["dropsStale"] = qulonglong(p->prefetchedUtxoCache.dropsStale);
+        m["dedupSkipped"] = qulonglong(p->prefetchedUtxoCache.dedupSkipped);
+        m["workerErrors"] = qulonglong(p->prefetchedUtxoCache.workerErrors);
         caches["UTXO prefetch cache"] = m;
     }
     ret["caches"] = caches;
@@ -3979,7 +4045,7 @@ std::vector<std::optional<TXOInfo>> Storage::utxoGetManyFromDB(const std::vector
 
 void Storage::scheduleUtxoPrefetch(const PreProcessedBlockPtr &ppb)
 {
-    if (!ppb || !p->utxoPrefetchWorker) return;
+    if (!ppb) return;
     if (ppb->inputs.size() <= 1u) return; // coinbase-only, nothing to prefetch
 
     // Build a deduplicated lookup list for this future block. We skip same-block spends because addBlock resolves
@@ -3998,70 +4064,127 @@ void Storage::scheduleUtxoPrefetch(const PreProcessedBlockPtr &ppb)
     }
     if (txos.empty()) return;
 
-    using namespace std::chrono_literals;
     auto &prefetch = p->prefetchedUtxoCache;
-    uint64_t generation = 0;
-    {
-        std::lock_guard g(prefetch.mut);
-        // Avoid re-scheduling older/equal heights.
-        if (prefetch.lastScheduledHeight != std::numeric_limits<uint32_t>::max()
-            && ppb->height <= prefetch.lastScheduledHeight) {
-            ++prefetch.dropsStale;
+    using namespace std::chrono_literals;
+    std::lock_guard g(prefetch.mut);
+
+    if (prefetch.workers.empty())
+        return;
+
+    const auto dispatchLocked = [&]() {
+        for (auto &slot : prefetch.workers) {
+            if (slot.future && slot.future->valid()) {
+                if (slot.future->wait_for(0ms) == std::future_status::ready) {
+                    try {
+                        slot.future->get();
+                    } catch (const std::exception &e) {
+                        ++prefetch.workerErrors;
+                        Warning() << "UTXO prefetch worker failed: " << e.what();
+                    } catch (...) {
+                        ++prefetch.workerErrors;
+                        Warning() << "UTXO prefetch worker failed with unknown exception";
+                    }
+                    slot.future.reset();
+                    slot.activeHeight = std::numeric_limits<uint32_t>::max();
+                }
+            } else if (slot.future && !slot.future->valid()) {
+                slot.future.reset();
+            }
+            if (slot.future || !slot.task || prefetch.queue.empty())
+                continue;
+
+            auto job = std::move(prefetch.queue.front());
+            prefetch.queue.pop_front();
+            slot.activeHeight = job.height;
+            ++prefetch.dispatchedJobs;
+
+            auto wrappedFuture = slot.task->submitWork([this, job = std::move(job)]() mutable {
+                auto &prefetch = p->prefetchedUtxoCache;
+                const auto dropQueuedKeysLocked = [&]() {
+                    for (const auto &txo : job.txos)
+                        prefetch.queuedKeys.erase(txo);
+                };
+                try {
+                    auto results = utxoGetManyFromDB(job.txos, nullptr);
+                    std::lock_guard g2(prefetch.mut);
+                    dropQueuedKeysLocked();
+                    if (job.generation != prefetch.generation) {
+                        ++prefetch.dropsStale;
+                        return;
+                    }
+                    if (prefetch.buckets.empty() || prefetch.buckets.back().height != job.height) {
+                        prefetch.buckets.emplace_back();
+                        prefetch.buckets.back().height = job.height;
+                    }
+                    auto &keys = prefetch.buckets.back().keys;
+                    keys.reserve(keys.size() + job.txos.size());
+                    for (size_t i = 0; i < job.txos.size() && i < results.size(); ++i) {
+                        if (!results[i]) continue;
+                        if (prefetch.table.emplace(job.txos[i], std::move(*results[i])).second) {
+                            keys.emplace_back(job.txos[i]);
+                            ++prefetch.inserted;
+                        }
+                    }
+                    prefetch.pruneLocked(job.height);
+                    ++prefetch.completedJobs;
+                } catch (...) {
+                    std::lock_guard g2(prefetch.mut);
+                    dropQueuedKeysLocked();
+                    ++prefetch.workerErrors;
+                    throw;
+                }
+            });
+
+            std::future<void> f = std::move(wrappedFuture.future);
+            slot.future.emplace(std::move(f));
+        }
+    };
+
+    // Reap completed workers first to free slots before enqueueing more work.
+    dispatchLocked();
+
+    // Avoid re-scheduling older/equal heights.
+    if (prefetch.lastScheduledHeight != std::numeric_limits<uint32_t>::max()
+        && ppb->height <= prefetch.lastScheduledHeight) {
+        ++prefetch.dropsStale;
+        return;
+    }
+    prefetch.lastScheduledHeight = ppb->height;
+    ++prefetch.scheduledBlocks;
+    prefetch.scheduledInputs += txos.size();
+
+    std::vector<TXO> filtered;
+    filtered.reserve(txos.size());
+    for (auto &txo : txos) {
+        // Skip keys that are already prefetched or already in queue/in-flight.
+        if (prefetch.table.find(txo) != prefetch.table.end() || prefetch.queuedKeys.contains(txo)) {
+            ++prefetch.dedupSkipped;
+            continue;
+        }
+        filtered.emplace_back(std::move(txo));
+    }
+    if (filtered.empty())
+        return;
+
+    if (prefetch.queue.size() >= prefetch.maxQueuedJobs) {
+        ++prefetch.dropsQueueFull;
+        // Try once more after dispatch in case a worker became available this cycle.
+        dispatchLocked();
+        if (prefetch.queue.size() >= prefetch.maxQueuedJobs)
             return;
-        }
-        if (prefetch.inFlight && prefetch.inFlight->future.valid()) {
-            const auto status = prefetch.inFlight->future.wait_for(0ms);
-            if (status != std::future_status::ready) {
-                ++prefetch.dropsBusy;
-                return;
-            }
-            try {
-                prefetch.inFlight->future.get();
-            } catch (const std::exception &e) {
-                Warning() << "UTXO prefetch worker failed: " << e.what();
-            }
-            prefetch.inFlight.reset();
-        }
-        generation = prefetch.generation;
-        prefetch.lastScheduledHeight = ppb->height;
-        ++prefetch.scheduledBlocks;
-        prefetch.scheduledInputs += txos.size();
     }
 
-    try {
-        auto fut = p->utxoPrefetchWorker->submitWork([this, height = ppb->height, generation, txos = std::move(txos)]() mutable {
-            auto results = utxoGetManyFromDB(txos, nullptr);
-            auto &prefetch = p->prefetchedUtxoCache;
-            std::lock_guard g(prefetch.mut);
-            if (generation != prefetch.generation) {
-                ++prefetch.dropsStale;
-                return;
-            }
-            if (prefetch.buckets.empty() || prefetch.buckets.back().height != height) {
-                prefetch.buckets.emplace_back();
-                prefetch.buckets.back().height = height;
-            }
-            auto &keys = prefetch.buckets.back().keys;
-            keys.reserve(keys.size() + txos.size());
-            for (size_t i = 0; i < txos.size() && i < results.size(); ++i) {
-                if (!results[i]) continue;
-                if (prefetch.table.emplace(txos[i], std::move(*results[i])).second) {
-                    keys.emplace_back(txos[i]);
-                    ++prefetch.inserted;
-                }
-            }
-            prefetch.pruneLocked(height);
-        });
-        std::lock_guard g(prefetch.mut);
-        if (generation != prefetch.generation) {
-            ++prefetch.dropsStale;
-            return;
-        }
-        prefetch.inFlight.emplace(std::move(fut));
-    } catch (const std::exception &) {
-        std::lock_guard g(prefetch.mut);
-        ++prefetch.dropsBusy;
-    }
+    decltype(prefetch.queue)::value_type job;
+    job.height = ppb->height;
+    job.generation = prefetch.generation;
+    job.txos = std::move(filtered);
+    for (const auto &txo : job.txos)
+        prefetch.queuedKeys.emplace(txo);
+    prefetch.queue.emplace_back(std::move(job));
+    ++prefetch.enqueuedJobs;
+
+    // Dispatch immediately so this prefetch can run while current block commits.
+    dispatchLocked();
 }
 
 int64_t Storage::utxoSetSize() const { return p->utxoCt; }
