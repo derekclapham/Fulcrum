@@ -253,6 +253,54 @@ public:
     static constexpr bool isBdNClientsInRange(unsigned n) { return n >= bdNClientsMin && n <= bdNClientsMax; }
     unsigned bdNClients = defaultBdNClients;
 
+    // config: dl_* (block download synchronization and backlog tuning)
+    struct DlSync {
+        // Number of parallel download tasks to spawn during initial block sync.
+        // 0 means "auto": use one task per physical CPU core.
+        static constexpr size_t defaultConcurrency = 0, minConcurrency = 1, maxConcurrency = 1024;
+        size_t concurrency = defaultConcurrency;
+        size_t resolvedConcurrency() const noexcept { return concurrency ? concurrency : std::max<size_t>(Util::getNPhysicalProcessors(), 1u); }
+
+        // Backlog sizing (number of downloaded-but-not-yet-processed blocks).
+        static constexpr int backlogMin = 1, backlogMax = 1'000'000;
+        static constexpr int defaultBacklog = 1000,
+                             defaultBacklogMainnet = 250,
+                             defaultBacklogMainnetNonSegWit = 100,
+                             defaultBacklogScaleNet = 10,
+                             defaultBacklogTestnetSegWit = 250,
+                             defaultBacklogTestnetNonSegWit = 100;
+        int backlogDefault = defaultBacklog;
+        int backlogMainnet = defaultBacklogMainnet;
+        int backlogMainnetNonSegWit = defaultBacklogMainnetNonSegWit;
+        int backlogScaleNet = defaultBacklogScaleNet;
+        int backlogTestnetSegWit = defaultBacklogTestnetSegWit;
+        int backlogTestnetNonSegWit = defaultBacklogTestnetNonSegWit;
+
+        // Height thresholds where backlog policy tightens.
+        static constexpr unsigned heightThresholdMin = 1;
+        static constexpr unsigned defaultMainnetHeight = 150'000,
+                                  defaultMainnetNonSegWitHeight = 550'000,
+                                  defaultScaleNetHeight = 10'000,
+                                  defaultTestnetHeight = 1'300'000;
+        unsigned mainnetHeight = defaultMainnetHeight;
+        unsigned mainnetNonSegWitHeight = defaultMainnetNonSegWitHeight;
+        unsigned scaleNetHeight = defaultScaleNetHeight;
+        unsigned testnetHeight = defaultTestnetHeight;
+
+        // Per-download-task backoff recommendation (milliseconds) when backlog is exceeded.
+        static constexpr unsigned backoffMinMin = 1, backoffMinMax = 1000;
+        static constexpr unsigned backoffStepMin = 1, backoffStepMax = 1000;
+        static constexpr unsigned backoffCeilMin = 1, backoffCeilMax = 10'000;
+        static constexpr unsigned defaultBackoffMin = 10,
+                                  defaultBackoffStep = 5,
+                                  defaultBackoffCeil = 50;
+        unsigned backoffMinMsec = defaultBackoffMin;
+        unsigned backoffStepMsec = defaultBackoffStep;
+        unsigned backoffMaxMsec = defaultBackoffCeil;
+
+        bool isValid() const noexcept;
+    } dlSync;
+
     // config: max_reorg
     /// Corresponds to the number of undo entries we keep in the DB. Older Fulcrum versions had this hard-coded
     /// as 100, and assumed 100 was the magic number.  As such, 100 is the minimum we support.  The maximum

@@ -33,6 +33,29 @@
 
 /* static */ const TxHash PreProcessedBlock::nullhash;
 
+namespace {
+template <typename Vec>
+inline void maybeShrinkToFit(Vec &v)
+{
+    // Avoid over-aggressive shrink_to_fit calls in hot paths. Reallocation here can
+    // cost more CPU than it saves unless vectors are materially over-provisioned.
+    constexpr size_t kMinCapacityToConsider = 4096;
+    constexpr size_t kMinSpareElements = 1024;
+    constexpr double kMaxLoadFactorToShrink = 0.80;
+
+    const size_t cap = v.capacity(), sz = v.size();
+    if (cap <= sz || cap < kMinCapacityToConsider)
+        return;
+    const size_t spare = cap - sz;
+    if (spare < kMinSpareElements)
+        return;
+    const double load = cap ? double(sz) / double(cap) : 1.0;
+    if (load > kMaxLoadFactorToShrink)
+        return;
+    v.shrink_to_fit();
+}
+} // namespace
+
 /// fill this struct's data with all the txdata, etc from a bitcoin CBlock. Alternative to using the second c'tor.
 void PreProcessedBlock::fill(BlockHeight blockHeight, const BlockHash &blockHash, size_t blockSize, const bitcoin::CBlock &b, CoTask *rpaTask) {
     if (!header.IsNull() || !txInfos.empty())
@@ -181,9 +204,9 @@ void PreProcessedBlock::fill(BlockHeight blockHeight, const BlockHash &blockHash
         ++txIdx;
     }
 
-    // shrink inputs/outputs to fit now to conserve memory
-    inputs.shrink_to_fit();
-    outputs.shrink_to_fit();
+    // Shrink opportunistically only when vectors are substantially over-provisioned.
+    maybeShrinkToFit(inputs);
+    maybeShrinkToFit(outputs);
 
     // at this point we have a partially constructed object. we must run through all the inputs again
     // and figure out which if any refer to tx's in this block, and assign those to our hashXIns.
@@ -226,9 +249,9 @@ void PreProcessedBlock::fill(BlockHeight blockHeight, const BlockHash &blockHash
         std::sort(ag.txNumsInvolvingHashX.begin(), ag.txNumsInvolvingHashX.end());
         auto last = std::unique(ag.txNumsInvolvingHashX.begin(), ag.txNumsInvolvingHashX.end());
         ag.txNumsInvolvingHashX.erase(last, ag.txNumsInvolvingHashX.end());
-        ag.ins.shrink_to_fit();
-        ag.outs.shrink_to_fit();
-        ag.txNumsInvolvingHashX.shrink_to_fit();
+        maybeShrinkToFit(ag.ins);
+        maybeShrinkToFit(ag.outs);
+        maybeShrinkToFit(ag.txNumsInvolvingHashX);
         // tally up space usage
         estimatedThisSizeBytes +=
                 sizeof(ag) + size_t(hashX.size()) + ag.ins.size() * sizeof(decltype(ag.ins)::value_type)

@@ -36,6 +36,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstdint>
 #include <ios>
 #include <iterator>
 #include <list>
@@ -835,9 +836,6 @@ struct Controller::StateMachine
 
     std::atomic<unsigned> dlResultsHtNext = 0;  ///< the next unprocessed block height we need to process in series
 
-    // todo: tune this
-    const size_t DL_CONCURRENCY = std::max<size_t>(Util::getNPhysicalProcessors(), 1u);
-
     size_t nTx = 0, nIns = 0, nOuts = 0, nSH = 0;
     uint64_t nBytes = 0;
 
@@ -873,32 +871,32 @@ unsigned Controller::downloadTaskRecommendedThrottleTimeMsec(unsigned bnum) cons
 {
     std::shared_lock g(smLock); // this lock guarantees that 'sm' won't be deleted from underneath us
     if (sm) {
-        int maxBackLog = 1000; // <--- TODO: have this be a more dynamic value based on current average blocksize.
+        const auto & dl = options->dlSync;
+        int maxBackLog = dl.backlogDefault;
         if (sm->net == BTC::Net::MainNet) {
             // mainnet
-            // Order matters: check the higher threshold first. If 150k is checked first,
-            // the 550k branch becomes unreachable and stricter throttling never activates.
-            if (bnum > 550'000 && !isSegWitCoin()) // beyond this height we may start to see 32MB blocks in the future
-                maxBackLog = 100;
-            else if (bnum > 150'000) // beyond this height the blocks are starting to be big enough that we want to not eat memory.
-                maxBackLog = 250;
+            // Order matters: we intentionally check the stricter non-segwit threshold first.
+            if (bnum > dl.mainnetNonSegWitHeight && !isSegWitCoin()) // beyond this height we may start to see much larger blocks.
+                maxBackLog = dl.backlogMainnetNonSegWit;
+            else if (bnum > dl.mainnetHeight) // beyond this height blocks become large enough that a tighter backlog helps memory pressure.
+                maxBackLog = dl.backlogMainnet;
         } else if (sm->net == BTC::ScaleNet) {
-            if (bnum > 10'000)
-                maxBackLog = 10; // on ScaleNet, after block 10,000 -- we may start to hit big blocks.
+            if (bnum > dl.scaleNetHeight)
+                maxBackLog = dl.backlogScaleNet; // on ScaleNet we may hit big blocks early.
         } else if (sm->net == BTC::TestNet4 || sm->net == BTC::ChipNet) {
-            // nothing, use 1000 always, testnet4 & chipnet have 2MB blocks.
+            // nothing, use default backlog always, testnet4 & chipnet have smaller blocks.
         } else {
             // testnet
-            if (bnum > 1'300'000) // beyond this height 32MB blocks may be common, esp. in the future
-                maxBackLog = isSegWitCoin() ? 250 : 100;
+            if (bnum > dl.testnetHeight) // beyond this height larger blocks may be common.
+                maxBackLog = isSegWitCoin() ? dl.backlogTestnetSegWit : dl.backlogTestnetNonSegWit;
         }
 
         const int diff = int(bnum) - int(sm->dlResultsHtNext.load()); // note: dlResultsHtNext is not guarded by the lock but it is an atomic value, so that's fine.
         if ( diff > maxBackLog ) {
-            // Make the backoff time be from 10ms to 50ms, depending on how far in the future this block height is from
-            // what we are processing.  The hope is that this enforces some order on future block arrivals and also
-            // prevents excessive polling for blocks that are too far ahead of us.
-            return std::min(10u + 5u*unsigned(diff - maxBackLog - 1), 50u); // TODO: also have this be tuneable
+            // Make backoff time configurable so operators can tune memory-vs-throughput tradeoffs by chain and hardware.
+            const auto extra = unsigned(diff - maxBackLog - 1);
+            const auto delay = uint64_t(dl.backoffMinMsec) + uint64_t(dl.backoffStepMsec) * uint64_t(extra);
+            return unsigned(std::min<uint64_t>(delay, dl.backoffMaxMsec));
         }
     }
     return 0u;
@@ -1021,7 +1019,7 @@ bool Controller::checkRpaIndexNeedsSync(int tipHeight)
 
         const size_t num = size_t{to - from} + 1u;
         if (to < from || num == 0u) throw std::runtime_error("Cannot download <= 0 blocks! FIXME!"); // paranoia
-        const size_t nTasks = qMin(num, sm->DL_CONCURRENCY);
+        const size_t nTasks = qMin(num, options->dlSync.resolvedConcurrency());
         sm->lastProgTs = Util::getTimeSecs();
         sm->dlResultsHtNext = sm->startheight = from;
         sm->endHeight = to;
@@ -1227,7 +1225,7 @@ void Controller::process(bool beSilentIfUpToDate)
         const size_t base = size_t(storage->latestTip().first+1);
         const size_t num = size_t(sm->ht+1) - base;
         FatalAssert(num > 0, "Cannot download 0 blocks! FIXME!"); // more paranoia
-        const size_t nTasks = qMin(num, sm->DL_CONCURRENCY);
+        const size_t nTasks = qMin(num, options->dlSync.resolvedConcurrency());
         sm->lastProgTs = Util::getTimeSecs();
         sm->dlResultsHtNext = sm->startheight = unsigned(base);
         sm->endHeight = unsigned(sm->ht);

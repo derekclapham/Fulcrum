@@ -58,6 +58,7 @@
 #include <QVector> // we use this for the Height2Hash cache to save on memcopies since it's implicitly shared.
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cassert>
 #include <chrono>
@@ -68,16 +69,19 @@
 #include <functional>
 #include <future>
 #include <limits>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <deque>
 #include <set>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <tuple>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -296,12 +300,14 @@ namespace {
     template <> QByteArray Serialize(const RpaDBKey &k) { return k.toBytes(); }
     template <> RpaDBKey Deserialize(const QByteArray &ba, bool *ok) { return RpaDBKey::fromBytes(ba, ok); }
     QByteArray Serialize2(const bitcoin::Amount &, const bitcoin::token::OutputData *);
+    void Serialize2InPlace(QByteArray &, const bitcoin::Amount &, const bitcoin::token::OutputData *);
     template <> SHUnspentValue Deserialize(const QByteArray &, bool *);
 
     // TxNumVec
     using TxNumVec = std::vector<TxNum>;
     // this serializes a vector of TxNums to a compact representation (6 bytes, eg 48 bits per TxNum), in little endian byte order
     template <> QByteArray Serialize(const TxNumVec &);
+    QByteArray SerializeTxNumVecWithOffset(const TxNumVec &, TxNum);
     // this deserializes a vector of TxNums from a compact representation (6 bytes, eg 48 bits per TxNum), assuming little endian byte order
     template <> TxNumVec Deserialize(const QByteArray &, bool *);
 
@@ -1133,7 +1139,8 @@ struct Storage::Pvt
 {
     Pvt(const unsigned cacheSizeBytes)
         : lruNum2Hash(std::max(unsigned(cacheSizeBytes*kLruNum2HashCacheMemoryWeight), 1u)),
-          lruHeight2Hashes_BitcoindMemOrder(std::max(unsigned(cacheSizeBytes*kLruHeight2HashesCacheMemoryWeight), 1u))
+          lruHeight2Hashes_BitcoindMemOrder(std::max(unsigned(cacheSizeBytes*kLruHeight2HashesCacheMemoryWeight), 1u)),
+          recentUtxoSpendCache(std::clamp<size_t>(cacheSizeBytes / 4096u, 50'000u, 500'000u))
     {}
 
     Pvt(const Pvt &) = delete;
@@ -1234,7 +1241,11 @@ struct Storage::Pvt
 
     static constexpr uint32_t InvalidUndoHeight = std::numeric_limits<uint32_t>::max();
 
-    std::atomic<uint32_t> earliestUndoHeight = InvalidUndoHeight; ///< the purpose of this is to control when we issue "delete" commands to the db for deleting expired undo infos from the undo db
+    // Tracks the earliest contiguous undo height currently expected in DB.
+    std::atomic<uint32_t> earliestUndoHeight = InvalidUndoHeight;
+    // Tracks the next undo height we expect to delete due to retention window expiry.
+    // Keeping this explicit avoids write-batch delete misses for keys that cannot exist.
+    std::atomic<uint32_t> nextUndoDeleteHeight = InvalidUndoHeight;
 
     // Ratios of cacheMemoryBytes that we give to each of the 2 lru caches -- we do 50/50
     static constexpr double kLruNum2HashCacheMemoryWeight = 0.50;
@@ -1264,6 +1275,251 @@ struct Storage::Pvt
                            height2HashesHits = 0, height2HashesMisses = 0;
     } lruCacheStats;
 
+    struct RecentUtxoSpendCache {
+        struct PackedTXOKey {
+            std::array<unsigned char, HashLen> txHash{};
+            IONum outN = 0;
+
+            bool operator==(const PackedTXOKey &) const noexcept = default;
+
+            static std::optional<PackedTXOKey> fromTXO(const TXO &txo)
+            {
+                if (txo.txHash.length() != HashLen) return std::nullopt;
+                PackedTXOKey ret;
+                std::memcpy(ret.txHash.data(), txo.txHash.constData(), HashLen);
+                ret.outN = txo.outN;
+                return ret;
+            }
+        };
+
+        struct PackedTXOKeyHasher {
+            size_t operator()(const PackedTXOKey &k) const noexcept
+            {
+                std::array<std::byte, HashLen + sizeof(IONum)> buf;
+                std::memcpy(buf.data(), k.txHash.data(), HashLen);
+                std::memcpy(buf.data() + HashLen, &k.outN, sizeof(k.outN));
+                return Util::hashForStd(buf);
+            }
+        };
+
+        enum class Tier : uint8_t { Recent, Extended };
+
+        struct Entry {
+            TXOInfo info;
+            uint32_t cachedAtHeight = 0;
+            Tier tier = Tier::Recent;
+        };
+
+        struct Bucket {
+            uint32_t height = 0;
+            std::vector<PackedTXOKey> keys;
+        };
+
+        static constexpr size_t kMinEntries = 10'000;
+        static constexpr size_t kMaxEntries = 5'000'000;
+        static constexpr size_t kDefaultEntries = 200'000;
+        static constexpr unsigned kRecentMaxAgeBlocks = 288;   // ~2 days
+        static constexpr unsigned kExtendedMaxAgeBlocks = 2016; // ~2 weeks
+
+        size_t maxEntries = kDefaultEntries;
+        size_t targetRecentEntries = kDefaultEntries * 7 / 10;
+        size_t targetExtendedEntries = kDefaultEntries - targetRecentEntries;
+        uint32_t lastPrunedHeight = std::numeric_limits<uint32_t>::max();
+
+        std::unordered_map<PackedTXOKey, Entry, PackedTXOKeyHasher> table;
+        std::deque<Bucket> recentBuckets, extendedBuckets;
+        size_t recentEntries = 0, extendedEntries = 0;
+
+        uint64_t inserts = 0, hits = 0, misses = 0, evictions = 0, erases = 0, promotions = 0;
+
+        RecentUtxoSpendCache() { setMaxEntries(kDefaultEntries); }
+        explicit RecentUtxoSpendCache(size_t maxEntriesIn) { setMaxEntries(maxEntriesIn); }
+
+        void setMaxEntries(size_t n)
+        {
+            maxEntries = std::clamp(n, kMinEntries, kMaxEntries);
+            targetRecentEntries = std::max<size_t>(1u, (maxEntries * 7u) / 10u);
+            targetExtendedEntries = maxEntries > targetRecentEntries ? maxEntries - targetRecentEntries : 1u;
+            table.reserve(maxEntries + maxEntries / 4u);
+            enforceCapacities(/*currentHeight=*/0);
+        }
+
+        void clear()
+        {
+            table.clear();
+            recentBuckets.clear();
+            extendedBuckets.clear();
+            recentEntries = extendedEntries = 0;
+            lastPrunedHeight = std::numeric_limits<uint32_t>::max();
+        }
+
+        bool empty() const noexcept { return table.empty(); }
+
+        void insert(const TXO &txo, const TXOInfo &info, uint32_t currentHeight)
+        {
+            if (!maxEntries) return;
+            maybePrune(currentHeight);
+            const auto packedOpt = PackedTXOKey::fromTXO(txo);
+            if (!packedOpt) return;
+            const auto &packed = *packedOpt;
+
+            if (auto it = table.find(packed); it != table.end()) {
+                // Should not happen in valid chain progression, but tolerate by updating info.
+                it->second.info = info;
+                return;
+            }
+
+            appendToBucket(recentBuckets, currentHeight, packed);
+            table.emplace(packed, Entry{.info = info, .cachedAtHeight = currentHeight, .tier = Tier::Recent});
+            ++recentEntries;
+            ++inserts;
+            enforceCapacities(currentHeight);
+        }
+
+        std::optional<TXOInfo> take(const TXO &txo, uint32_t currentHeight)
+        {
+            if (!maxEntries) {
+                ++misses;
+                return std::nullopt;
+            }
+            maybePrune(currentHeight);
+            const auto packedOpt = PackedTXOKey::fromTXO(txo);
+            if (!packedOpt) {
+                ++misses;
+                return std::nullopt;
+            }
+
+            auto it = table.find(*packedOpt);
+            if (it == table.end()) {
+                ++misses;
+                return std::nullopt;
+            }
+            std::optional<TXOInfo> ret(std::move(it->second.info));
+            eraseEntry(it);
+            ++hits;
+            return ret;
+        }
+
+    private:
+        using TableIt = decltype(table)::iterator;
+
+        static void appendToBucket(std::deque<Bucket> &buckets, uint32_t height, const PackedTXOKey &key)
+        {
+            if (buckets.empty() || buckets.back().height != height)
+                buckets.push_back(Bucket{.height = height, .keys = {}});
+            buckets.back().keys.emplace_back(key);
+        }
+
+        void eraseEntry(TableIt it)
+        {
+            if (it->second.tier == Tier::Recent) {
+                if (recentEntries) --recentEntries;
+            } else {
+                if (extendedEntries) --extendedEntries;
+            }
+            table.erase(it);
+            ++erases;
+        }
+
+        void moveToExtended(TableIt it, uint32_t currentHeight)
+        {
+            if (it->second.tier != Tier::Recent) return;
+            // Make room in extended tier first.
+            while (extendedEntries >= targetExtendedEntries && !extendedBuckets.empty())
+                evictOldestBucket(extendedBuckets, Tier::Extended);
+
+            if (extendedEntries < targetExtendedEntries) {
+                if (recentEntries) --recentEntries;
+                ++extendedEntries;
+                it->second.tier = Tier::Extended;
+                it->second.cachedAtHeight = currentHeight;
+                appendToBucket(extendedBuckets, currentHeight, it->first);
+                ++promotions;
+            } else {
+                eraseEntry(it);
+                ++evictions;
+            }
+        }
+
+        void evictOldestBucket(std::deque<Bucket> &buckets, Tier tier)
+        {
+            if (buckets.empty()) return;
+            auto bucket = std::move(buckets.front());
+            buckets.pop_front();
+            for (const auto &key : bucket.keys) {
+                auto it = table.find(key);
+                if (it == table.end()) continue;
+                if (it->second.tier != tier || it->second.cachedAtHeight != bucket.height) continue;
+                eraseEntry(it);
+                ++evictions;
+            }
+        }
+
+        void expireRecent(uint32_t currentHeight)
+        {
+            const uint32_t minHeight = currentHeight > kRecentMaxAgeBlocks ? currentHeight - kRecentMaxAgeBlocks : 0u;
+            while (!recentBuckets.empty() && recentBuckets.front().height < minHeight) {
+                auto bucket = std::move(recentBuckets.front());
+                recentBuckets.pop_front();
+                for (const auto &key : bucket.keys) {
+                    auto it = table.find(key);
+                    if (it == table.end()) continue;
+                    if (it->second.tier != Tier::Recent || it->second.cachedAtHeight != bucket.height) continue;
+                    moveToExtended(it, currentHeight);
+                }
+            }
+        }
+
+        void expireExtended(uint32_t currentHeight)
+        {
+            const uint32_t minHeight = currentHeight > kExtendedMaxAgeBlocks ? currentHeight - kExtendedMaxAgeBlocks : 0u;
+            while (!extendedBuckets.empty() && extendedBuckets.front().height < minHeight)
+                evictOldestBucket(extendedBuckets, Tier::Extended);
+        }
+
+        void enforceCapacities(uint32_t currentHeight)
+        {
+            // Move the oldest recent buckets into extended (or evict) while recent tier is over target.
+            while (recentEntries > targetRecentEntries && !recentBuckets.empty()) {
+                auto bucket = std::move(recentBuckets.front());
+                recentBuckets.pop_front();
+                for (const auto &key : bucket.keys) {
+                    auto it = table.find(key);
+                    if (it == table.end()) continue;
+                    if (it->second.tier != Tier::Recent || it->second.cachedAtHeight != bucket.height) continue;
+                    moveToExtended(it, currentHeight);
+                }
+            }
+            while (extendedEntries > targetExtendedEntries && !extendedBuckets.empty())
+                evictOldestBucket(extendedBuckets, Tier::Extended);
+
+            while (table.size() > maxEntries) {
+                if (!extendedBuckets.empty())
+                    evictOldestBucket(extendedBuckets, Tier::Extended);
+                else if (!recentBuckets.empty())
+                    evictOldestBucket(recentBuckets, Tier::Recent);
+                else
+                    break;
+            }
+        }
+
+    public:
+        void maybePrune(uint32_t currentHeight)
+        {
+            if (currentHeight == lastPrunedHeight)
+                return;
+            lastPrunedHeight = currentHeight;
+            pruneByHeight(currentHeight);
+        }
+
+        void pruneByHeight(uint32_t currentHeight)
+        {
+            expireRecent(currentHeight);
+            expireExtended(currentHeight);
+            enforceCapacities(currentHeight);
+        }
+    } recentUtxoSpendCache;
+
     /// this object is thread safe, but it needs to be initialized with headers before allowing client connections.
     std::unique_ptr<Merkle::Cache> merkleCache;
 
@@ -1291,9 +1547,9 @@ struct Storage::Pvt
 };
 
 namespace {
-    /// returns a key that is hashX concatenated with the serializd ctxo -> size 41 byte vector
+    /// Writes key bytes as: hashX || compactTXO (forced wide, big-endian).
     /// Note hashX must be valid and sized HashLen otherwise this throws.
-    QByteArray mkShunspentKey(const QByteArray & hashX, const CompactTXO &ctxo) {
+    void mkShunspentKeyInPlace(QByteArray &out, const QByteArray & hashX, const CompactTXO &ctxo) {
         // we do it this way for performance:
         using Size = QByteArray::size_type;
         const Size hxlen = hashX.length();
@@ -1301,12 +1557,18 @@ namespace {
             throw InternalError(QString("mkShunspentKey -- scripthash is not exactly %1 bytes: %2").arg(HashLen).arg(QString(hashX.toHex())));
         constexpr bool forceWide = true, bigEndian = true; // this is new Fulcrum 2.x format
         const Size ctxoSerLen = ctxo.serializedSize(forceWide);
-        QByteArray key(hxlen + ctxoSerLen, Qt::Uninitialized);
-        std::memcpy(key.data(), hashX.constData(), size_t(hxlen));
-        const Size nTxoSerBytes = ctxo.toBytesInPlace(reinterpret_cast<std::byte *>(key.data()) + hxlen,
+        out.resize(hxlen + ctxoSerLen);
+        std::memcpy(out.data(), hashX.constData(), size_t(hxlen));
+        const Size nTxoSerBytes = ctxo.toBytesInPlace(reinterpret_cast<std::byte *>(out.data()) + hxlen,
                                                       ctxoSerLen, forceWide, bigEndian);
         if (nTxoSerBytes != ctxoSerLen) [[unlikely]]
             throw InternalError(QString("mkShunspentKey -- nTxoSerBytes != ctxoSerLen! FIXME! (%1 != %2)").arg(nTxoSerBytes).arg(ctxoSerLen));
+    }
+    /// returns a key that is hashX concatenated with the serializd ctxo -> size 41 byte vector
+    /// Note hashX must be valid and sized HashLen otherwise this throws.
+    QByteArray mkShunspentKey(const QByteArray & hashX, const CompactTXO &ctxo) {
+        QByteArray key;
+        mkShunspentKeyInPlace(key, hashX, ctxo);
         return key;
     }
     /// throws if key is not the correct size (must be exactly 40 or 41 bytes)
@@ -1522,8 +1784,16 @@ void Storage::openOrCreateDB(bool bulkLoad)
     rocksdb::ColumnFamilyOptions &shistOpts(p->db.shistOpts), &txhash2txnumOpts(p->db.txhash2txnumOpts),
                                  &txnum2txhashOpts(p->db.txnum2txhashOpts), &headersOpts(p->db.headersOpts),
                                  &utxosetOpts(p->db.utxosetOpts);
-    opts.IncreaseParallelism(std::min<int>(16, Util::getNPhysicalProcessors()));
+    const int nPhysicalCores = std::max<int>(1, Util::getNPhysicalProcessors());
+    opts.IncreaseParallelism(std::min(16, nPhysicalCores));
+    // Keep compaction/write workers busy during IBD so foreground batch writes stall less often.
+    opts.max_background_jobs = std::clamp(nPhysicalCores * 2, 4, 32);
+    opts.max_subcompactions = std::clamp(nPhysicalCores / 2, 1, 4);
     opts.OptimizeLevelStyleCompaction();
+    opts.level_compaction_dynamic_level_bytes = true;
+    opts.bytes_per_sync = 1 * 1024 * 1024;
+    opts.wal_bytes_per_sync = 512 * 1024;
+    opts.compaction_readahead_size = 2 * 1024 * 1024;
     opts.atomic_flush = true; // flush atomically across all column families
     if constexpr (BULKLOAD_DISABLES_AUTOCOMPACTION)  {
         if (bulkLoad) {
@@ -3379,6 +3649,7 @@ void Storage::loadCheckEarliestUndo()
         }
     }
     if (ctr) {
+        p->nextUndoDeleteHeight = p->earliestUndoHeight.load(std::memory_order_relaxed);
         Debug() << "Undo db contains " << ctr << " entries, earliest is " << p->earliestUndoHeight.load() << ", "
                 << t0.msecStr(2) << " msec elapsed.";
     }
@@ -3414,6 +3685,7 @@ void Storage::loadCheckEarliestUndo()
             doBatchWrite(batch);
 
         p->earliestUndoHeight = !swissCheeseDetector.empty() ? *swissCheeseDetector.begin() : p->InvalidUndoHeight;
+        p->nextUndoDeleteHeight = p->earliestUndoHeight.load(std::memory_order_relaxed);
         ctr = swissCheeseDetector.size();
         if (delctr) {
             Warning() << "Deleted " << delctr << Util::Pluralize(" undo entry", delctr) << ", earliest undo entry is now "
@@ -3444,6 +3716,7 @@ void Storage::loadCheckEarliestUndo()
             GenericBatchDelete(batch, p->db.undo, SerializeScalarEphemeral</*BigEndian=*/true>(uint32_t(p->earliestUndoHeight++)));
         if (n2del)
             doBatchWrite(batch);
+        p->nextUndoDeleteHeight = p->earliestUndoHeight.load(std::memory_order_relaxed);
         Warning() << n2del << Util::Pluralize(" undo entry", n2del) << " deleted from db in " << t1.msecStr() << " msec";
     }
 }
@@ -3456,9 +3729,15 @@ struct Storage::UTXOBatch::P {
     rocksdb::WriteBatch &batch; ///< batch writes/deletes end up in the utxoset and shunspent column families
     rocksdb::ColumnFamilyHandle &utxoset, &shunspent;
     std::atomic_int64_t &utxoCtr;
+    // Reused buffers to reduce per-UTXO heap churn on the shunspent path.
+    QByteArray shukeyScratch, shuvalScratch;
 
     P(rocksdb::WriteBatch &b, rocksdb::ColumnFamilyHandle &u, rocksdb::ColumnFamilyHandle &s, std::atomic_int64_t &uc)
-        : batch(b), utxoset(u), shunspent(s), utxoCtr{uc} {}
+        : batch(b), utxoset(u), shunspent(s), utxoCtr{uc}
+    {
+        shukeyScratch.reserve(HashLen + CompactTXO::maxSize());
+        shuvalScratch.reserve(sizeof(int64_t));
+    }
 };
 
 Storage::UTXOBatch::UTXOBatch(rocksdb::WriteBatch &b, rocksdb::ColumnFamilyHandle &u, rocksdb::ColumnFamilyHandle &s,
@@ -3468,8 +3747,8 @@ Storage::UTXOBatch::UTXOBatch(UTXOBatch &&o) { p.swap(o.p); }
 
 void Storage::UTXOBatch::add(TXO &&txo, TXOInfo &&info, const CompactTXO &ctxo)
 {
-    const QByteArray shukey = mkShunspentKey(info.hashX, ctxo),
-                     shuval = Serialize2(info.amount, info.tokenDataPtr.get());
+    mkShunspentKeyInPlace(p->shukeyScratch, info.hashX, ctxo);
+    Serialize2InPlace(p->shuvalScratch, info.amount, info.tokenDataPtr.get());
     // Update db utxoset, keyed off txo -> txoinfo
     static const QString errMsgPrefix("Failed to add a utxo to the utxo batch");
     GenericBatchPut(p->batch, &p->utxoset, txo, info, errMsgPrefix); // may throw on failure
@@ -3479,7 +3758,8 @@ void Storage::UTXOBatch::add(TXO &&txo, TXOInfo &&info, const CompactTXO &ctxo)
     // serialized CompactTXO bytes (8 or 9). Each entry's data is a 8-byte int64_t of the amount of the utxo to save
     // on lookup cost for getBalance().
     static const QString errMsgPrefix2("Failed to add an entry to the scripthash_unspent batch");
-    GenericBatchPut(p->batch, &p->shunspent, shukey, shuval, errMsgPrefix2); // may throw, which is what we want
+    if (auto st = p->batch.Put(&p->shunspent, ToSlice(p->shukeyScratch), ToSlice(p->shuvalScratch)); !st.ok())
+        throw DatabaseError(QString("%1 (cf: %3): %2").arg(errMsgPrefix2, StatusString(st), CFName(&p->shunspent)));
 
     ++p->utxoCtr; // tally utxo counts
 }
@@ -3492,7 +3772,9 @@ void Storage::UTXOBatch::remove(const TXO &txo, const HashX &hashX, const Compac
 
     // enqueue delete from scripthash_unspent db
     static const QString errMsgPrefix2("Failed to issue a batch delete for a utxo to the scripthash_unspent db");
-    GenericBatchDelete(p->batch, &p->shunspent, mkShunspentKey(hashX, ctxo), errMsgPrefix2);
+    mkShunspentKeyInPlace(p->shukeyScratch, hashX, ctxo);
+    if (auto st = p->batch.Delete(&p->shunspent, ToSlice(p->shukeyScratch)); !st.ok())
+        throw DatabaseError(QString("%1 (cf: %3): %2").arg(errMsgPrefix2, StatusString(st), CFName(&p->shunspent)));
 
     --p->utxoCtr; // tally utxo counts
 }
@@ -3506,48 +3788,97 @@ std::optional<TXOInfo> Storage::utxoGetFromDB(const TXO &txo, bool throwIfMissin
     return GenericDBGet<TXOInfo>(p->db, p->db.utxoset, txo, !throwIfMissing, errMsgPrefix, false, p->db.defReadOpts);
 }
 
-std::vector<std::optional<TXOInfo>> Storage::utxoGetManyFromDB(const std::vector<TXO> &txos)
+std::vector<std::optional<TXOInfo>> Storage::utxoGetManyFromDB(const std::vector<TXO> &txos, UTXOLookupStats *stats)
 {
+    if (stats) {
+        // Preserve cache-level counters accumulated by caller; reset only DB lookup phase counters.
+        stats->keySerializeMs = 0.0;
+        stats->multiGetMs = 0.0;
+        stats->decodeMs = 0.0;
+        stats->hits = 0;
+        stats->misses = 0;
+        stats->errors = 0;
+    }
+
     std::vector<std::optional<TXOInfo>> ret;
     if (txos.empty()) return ret;
     assert(bool(p->db.utxoset));
 
     ret.resize(txos.size());
 
-    std::vector<QByteArray> keys;
+    struct LookupReq {
+        size_t originalIndex = 0;
+        QByteArray key;
+    };
+
+    std::vector<LookupReq> reqs;
     std::vector<rocksdb::Slice> keySlices;
     std::vector<rocksdb::PinnableSlice> dbResults;
     std::vector<rocksdb::Status> statuses(txos.size());
 
-    keys.reserve(txos.size());
+    reqs.reserve(txos.size());
     keySlices.reserve(txos.size());
     dbResults.resize(txos.size());
+    std::optional<Tic> stageTic;
+    if (stats) stageTic.emplace();
 
-    for (const auto & txo : txos) {
-        keys.emplace_back(Serialize(txo));
-        const auto & key = keys.back();
-        keySlices.emplace_back(key.constData(), size_t(key.size()));
+    for (size_t i = 0; i < txos.size(); ++i) {
+        reqs.emplace_back(LookupReq{.originalIndex = i, .key = Serialize(txos[i])});
     }
 
-    // Use one batched call to reduce per-lookup overhead in the sync hot path.
-    p->db->MultiGet(p->db.defReadOpts, p->db.utxoset, keySlices.size(), keySlices.data(), dbResults.data(), statuses.data());
+    // RocksDB MultiGet performs better with lexicographically sorted keys because it improves table/index locality.
+    std::sort(reqs.begin(), reqs.end(), [](const LookupReq &a, const LookupReq &b) { return a.key < b.key; });
+    for (const auto &req : reqs) {
+        keySlices.emplace_back(req.key.constData(), size_t(req.key.size()));
+    }
 
-    if (statuses.size() != txos.size() || dbResults.size() != txos.size()) [[unlikely]]
+    if (stageTic) {
+        stats->keySerializeMs = stageTic->msec<double>();
+        stageTic.emplace();
+    }
+
+    auto lookupReadOpts = p->db.defReadOpts;
+    // During IBD, these lookups are mostly one-shot and random; avoid polluting cache and prefer IO-optimized batched reads.
+    lookupReadOpts.fill_cache = false;
+    lookupReadOpts.async_io = true;
+#if defined(ROCKSDB_MAJOR) && (ROCKSDB_MAJOR >= 8)
+    lookupReadOpts.optimize_multiget_for_io = true;
+#endif
+
+    // Use one batched call to reduce per-lookup overhead in the sync hot path.
+    p->db->MultiGet(lookupReadOpts, p->db.utxoset, keySlices.size(), keySlices.data(), dbResults.data(), statuses.data());
+    if (stageTic) {
+        stats->multiGetMs = stageTic->msec<double>();
+        stageTic.emplace();
+    }
+
+    if (statuses.size() != reqs.size() || dbResults.size() != reqs.size()) [[unlikely]]
         throw DatabaseError("utxoGetManyFromDB: db returned an unexpected number of results");
 
     static const QString errMsgPrefix("Failed to read a utxo from the utxo db");
     for (size_t i = 0; i < statuses.size(); ++i) {
+        const size_t origIdx = reqs[i].originalIndex;
         const auto & st = statuses[i];
-        if (st.IsNotFound())
+        if (st.IsNotFound()) {
+            if (stats) ++stats->misses;
             continue;
-        if (!st.ok()) [[unlikely]]
+        }
+        if (!st.ok()) [[unlikely]] {
+            if (stats) ++stats->errors;
             throw DatabaseError(QString("%1: %2").arg(errMsgPrefix, StatusString(st)));
+        }
 
         bool ok = false;
-        ret[i].emplace(Deserialize<TXOInfo>(FromSlice(dbResults[i]), &ok));
-        if (!ok) [[unlikely]]
+        ret[origIdx].emplace(Deserialize<TXOInfo>(FromSlice(dbResults[i]), &ok));
+        if (!ok) [[unlikely]] {
+            if (stats) ++stats->errors;
             throw DatabaseSerializationError(QString("%1 for txo %2")
-                                             .arg(errMsgPrefix, txos[i].toString()));
+                                             .arg(errMsgPrefix, txos[origIdx].toString()));
+        }
+        if (stats) ++stats->hits;
+    }
+    if (stageTic) {
+        stats->decodeMs = stageTic->msec<double>();
     }
 
     return ret;
@@ -3628,6 +3959,36 @@ void Storage::addBlock(PreProcessedBlockPtr ppb, bool saveUndo, unsigned nReserv
 {
     assert(bool(ppb) && bool(p));
 
+    const bool traceAddBlockTiming = Trace::isEnabled();
+    const Tic addBlockTotalTic;
+    double lockAcquireMs = 0.0, mempoolConfirmMs = 0.0, headerAndIndexMs = 0.0, utxoAndHistoryMs = 0.0,
+           blkMetaUndoMs = 0.0, txhashFinalizeMs = 0.0, batchWriteMs = 0.0, syncWalMs = 0.0, notifyEmitMs = 0.0,
+           utxoOutputsAddMs = 0.0, utxoInputsLookupMs = 0.0, utxoInputsApplyMs = 0.0,
+           historyPrepareMs = 0.0, historyMergeEnqueueMs = 0.0;
+    UTXOLookupStats utxoLookupStats;
+    std::optional<Tic> phaseTic;
+    auto resetPhaseTimer = [&] {
+        if (traceAddBlockTiming)
+            phaseTic.emplace();
+    };
+    auto closePhase = [&](double &slot) {
+        if (traceAddBlockTiming && phaseTic) {
+            slot = phaseTic->msec<double>();
+            phaseTic.emplace();
+        }
+    };
+    std::optional<Tic> utxoPhaseTic;
+    auto resetUtxoSubphaseTimer = [&] {
+        if (traceAddBlockTiming)
+            utxoPhaseTic.emplace();
+    };
+    auto closeUtxoSubphase = [&](double &slot) {
+        if (traceAddBlockTiming && utxoPhaseTic) {
+            slot = utxoPhaseTic->msec<double>();
+            utxoPhaseTic.emplace();
+        }
+    };
+
     std::unique_ptr<UndoInfo> undo;
 
     if (saveUndo) {
@@ -3647,7 +4008,12 @@ void Storage::addBlock(PreProcessedBlockPtr ppb, bool saveUndo, unsigned nReserv
 
     {
         // take all locks now.. since this is a Big Deal. TODO: add more locks here?
+        const Tic lockAcquireTic;
         std::scoped_lock guard(p->blocksLock, p->headerVerifierLock, p->blkInfoLock, p->mempoolLock);
+        if (traceAddBlockTiming) {
+            lockAcquireMs = lockAcquireTic.msec<double>();
+            resetPhaseTimer();
+        }
 
         rocksdb::WriteBatch batch; // all writes to DB go through this batch in order to ensure atomicity
 
@@ -3694,6 +4060,7 @@ void Storage::addBlock(PreProcessedBlockPtr ppb, bool saveUndo, unsigned nReserv
             notify->dspTxsAffected.merge(std::move(res.dspTxsAffected));
             // ^^ notify->txidsAffected is updated in the above loop
         }
+        closePhase(mempoolConfirmMs);
 
         const auto verifUndo = p->headerVerifier; // keep a copy of verifier state for undo purposes in case this fails
         // This object ensures that if an exception is thrown while we are in the below code, we undo the header verifier
@@ -3747,14 +4114,13 @@ void Storage::addBlock(PreProcessedBlockPtr ppb, bool saveUndo, unsigned nReserv
                 // otherwise just do the work ourselves immediately here since this is likely faster (less overhead)
                 p->db.txhash2txnumMgr->insertForBlock(batch, blockTxNum0, ppb->txInfos);
             }
+            closePhase(headerAndIndexMs);
 
             constexpr bool debugPrt = false;
 
             // update utxoSet & scritphash history
             {
-                std::unordered_set<HashX, HashHasher> newHashXInputsResolved;
-                newHashXInputsResolved.reserve(1024); ///< todo: tune this magic number?
-
+                resetUtxoSubphaseTimer();
                 {
                     // utxo batch block (updtes utxoset & scripthash_unspent tables)
                     UTXOBatch utxoBatch{batch, *p->db.utxoset, *p->db.shunspent, p->utxoCt};
@@ -3791,21 +4157,50 @@ void Storage::addBlock(PreProcessedBlockPtr ppb, bool saveUndo, unsigned nReserv
                                 Debug() << "Added txo: " << txo.toString()
                                         << " (txid: " << hash.toHex() << " height: " << ppb->height << ") "
                                         << " amount: " << info.amount.ToString() << " for HashX: " << info.hashX.toHex();
+                            // Fast path for soon-after spends: keep recent created UTXOs in-memory to avoid db roundtrips.
+                            p->recentUtxoSpendCache.insert(txo, info, ppb->height);
                             utxoBatch.add(std::move(txo), std::move(info), ctxo); // add to db
                         }
                     }
+                    closeUtxoSubphase(utxoOutputsAddMs);
 
                     // add spends (process inputs)
                     std::vector<TXO> txosNeedingLookup;
+                    std::vector<size_t> unresolvedResultSlots;
+                    std::vector<std::optional<TXOInfo>> queriedUtxos;
                     txosNeedingLookup.reserve(ppb->inputs.size() > 0u ? ppb->inputs.size() - 1u : 0u);
+                    unresolvedResultSlots.reserve(txosNeedingLookup.capacity());
+                    queriedUtxos.reserve(txosNeedingLookup.capacity());
                     for (size_t i = 1; i < ppb->inputs.size(); ++i) {
                         const auto & in = ppb->inputs[i];
                         if (in.parentTxOutIdx.has_value())
                             continue;
-                        txosNeedingLookup.emplace_back(TXO{.txHash = in.prevoutHash, .outN = in.prevoutN});
+                        TXO txo{.txHash = in.prevoutHash, .outN = in.prevoutN};
+                        if (auto opt = p->recentUtxoSpendCache.take(txo, ppb->height)) {
+                            queriedUtxos.emplace_back(std::move(*opt));
+                            if (traceAddBlockTiming)
+                                ++utxoLookupStats.cacheHits;
+                        } else {
+                            unresolvedResultSlots.emplace_back(queriedUtxos.size());
+                            queriedUtxos.emplace_back(std::nullopt);
+                            txosNeedingLookup.emplace_back(std::move(txo));
+                            if (traceAddBlockTiming)
+                                ++utxoLookupStats.cacheMisses;
+                        }
                     }
-                    // Resolve all external prevouts in one DB round instead of one DB call per input.
-                    const auto queriedUtxos = utxoGetManyFromDB(txosNeedingLookup);
+                    if (!txosNeedingLookup.empty()) {
+                        if (traceAddBlockTiming)
+                            utxoLookupStats.dbLookups = txosNeedingLookup.size();
+                        // Resolve all cache misses in one DB round instead of one DB call per input.
+                        auto dbQueriedUtxos = utxoGetManyFromDB(
+                            txosNeedingLookup, traceAddBlockTiming ? &utxoLookupStats : nullptr
+                        );
+                        if (dbQueriedUtxos.size() != unresolvedResultSlots.size()) [[unlikely]]
+                            throw InternalError("UTXO query bookkeeping mismatch in addBlock (backfill size mismatch)");
+                        for (size_t i = 0; i < dbQueriedUtxos.size(); ++i)
+                            queriedUtxos[unresolvedResultSlots[i]] = std::move(dbQueriedUtxos[i]);
+                    }
+                    closeUtxoSubphase(utxoInputsLookupMs);
 
                     unsigned inum = 0;
                     size_t queryIdx = 0;
@@ -3837,7 +4232,6 @@ void Storage::addBlock(PreProcessedBlockPtr ppb, bool saveUndo, unsigned nReserv
                                 // mark the spend as having involved this hashX for this ppb now.
                                 auto & ag = ppb->hashXAggregated[info.hashX];
                                 ag.ins.emplace_back(inum);
-                                newHashXInputsResolved.insert(info.hashX);
                                 // mark its txidx
                                 if (auto & vec = ag.txNumsInvolvingHashX; vec.empty() || vec.back() != in.txIdx)
                                     vec.emplace_back(in.txIdx);
@@ -3860,17 +4254,7 @@ void Storage::addBlock(PreProcessedBlockPtr ppb, bool saveUndo, unsigned nReserv
                     }
                     if (queryIdx != queriedUtxos.size()) [[unlikely]]
                         throw InternalError("UTXO query bookkeeping mismatch in addBlock (unused results)");
-                }
-
-                // sort and shrink_to_fit new hashX inputs added
-                for (const auto & hashX : newHashXInputsResolved) {
-                    auto & ag = ppb->hashXAggregated[hashX];
-                    std::sort(ag.ins.begin(), ag.ins.end()); // make sure they are sorted
-                    std::sort(ag.txNumsInvolvingHashX.begin(), ag.txNumsInvolvingHashX.end());
-                    auto last = std::unique(ag.txNumsInvolvingHashX.begin(), ag.txNumsInvolvingHashX.end());
-                    ag.txNumsInvolvingHashX.erase(last, ag.txNumsInvolvingHashX.end());
-                    ag.ins.shrink_to_fit();
-                    ag.txNumsInvolvingHashX.shrink_to_fit();
+                    closeUtxoSubphase(utxoInputsApplyMs);
                 }
 
                 if constexpr (debugPrt)
@@ -3878,23 +4262,24 @@ void Storage::addBlock(PreProcessedBlockPtr ppb, bool saveUndo, unsigned nReserv
             }
 
             {
-                // now.. update the txNumsInvolvingHashX to be offset from txNum0 for this block, and save history to db table
-                // history is hashX -> TxNumVec (serialized) as a serities of 6-bytes txNums in blockchain order as they appeared.
+                // Save history as hashX -> compact txnum vector. We serialize with txNum offset in one pass to avoid
+                // mutating vectors and re-walking them in separate loops.
                 if (notify)
                     // first, reserve space for notifications
                     notify->scriptHashesAffected.reserve(notify->scriptHashesAffected.size() + ppb->hashXAggregated.size());
-                for (auto & [hashX, ag] : ppb->hashXAggregated) {
+                closeUtxoSubphase(historyPrepareMs);
+                for (const auto & [hashX, ag] : ppb->hashXAggregated) {
                     if (notify) notify->scriptHashesAffected.insert(hashX); // fast O(1) insertion because we reserved the right size above.
-                    for (auto & txNum : ag.txNumsInvolvingHashX) {
-                        txNum += blockTxNum0; // transform local txIdx to -> txNum (global mapping)
-                    }
+                    const QByteArray serTxNums = SerializeTxNumVecWithOffset(ag.txNumsInvolvingHashX, blockTxNum0);
                     // save scripthash history for this hashX, by appending to existing history. Note that this uses
                     // the 'ConcatOperator' class we defined in this file, which requires rocksdb be compiled with RTTI.
-                    if (auto st = batch.Merge(p->db.shist, ToSlice(hashX), ToSlice(Serialize(ag.txNumsInvolvingHashX))); !st.ok())
+                    if (auto st = batch.Merge(p->db.shist, ToSlice(hashX), ToSlice(serTxNums)); !st.ok())
                         throw DatabaseError(QString("batch merge fail for hashX %1, block height %2: %3")
                                             .arg(QString(hashX.toHex())).arg(ppb->height).arg(StatusString(st)));
                 }
+                closeUtxoSubphase(historyMergeEnqueueMs);
             }
+            closePhase(utxoAndHistoryMs);
 
 
             {
@@ -3939,6 +4324,7 @@ void Storage::addBlock(PreProcessedBlockPtr ppb, bool saveUndo, unsigned nReserv
                 if (ppb->height < p->earliestUndoHeight) {
                     // remember earliest for delete clause below...
                     p->earliestUndoHeight = ppb->height;
+                    p->nextUndoDeleteHeight = ppb->height;
                 }
 
                 if constexpr (debugPrt) {
@@ -3962,18 +4348,15 @@ void Storage::addBlock(PreProcessedBlockPtr ppb, bool saveUndo, unsigned nReserv
                 }
             }
             // Expire old undos >configuredUndoDepth() blocks ago to keep the db tidy.
-            // We only do this if we know there is an old undo for said height in db.
-            // Note that the assumption here is that no holes exist, and that we always walk
-            // forward with addBlock() 1 block at a time (which is a valid assumption in this codebase).
+            // We only issue a delete if this exact height is the next expected undo key.
+            // This avoids hot-path delete misses while catching up after downtime (where saveUndo may be suppressed).
             if (const auto expireUndoHeight = int(ppb->height) - int(configuredUndoDepth());
-                    expireUndoHeight >= 0 && unsigned(expireUndoHeight) >= p->earliestUndoHeight) {
-                // FIXME -- this runs for every block in between the last undo save and current tip.
-                // If the node was off for a while then restarted this just hits the db with useless deletes for non-existant
-                // keys as we catch up.  It's not the end of the world, as each call here is on the order of microseconds..
-                // but perhaps we need to see about fixing this to not do that.
+                    expireUndoHeight >= 0
+                    && unsigned(expireUndoHeight) == p->nextUndoDeleteHeight.load(std::memory_order_relaxed)) {
                 static const QString errPrefix("Error deleting old/stale undo info from undo db");
                 GenericBatchDelete(batch, p->db.undo, SerializeScalarEphemeral</*BigEndian=*/true>(uint32_t(expireUndoHeight)), errPrefix);
                 p->earliestUndoHeight = unsigned(expireUndoHeight + 1);
+                p->nextUndoDeleteHeight = p->earliestUndoHeight.load(std::memory_order_relaxed);
                 if constexpr (debugPrt) DebugM("Deleted undo for block ", expireUndoHeight, ", earliest now ", p->earliestUndoHeight.load());
             }
 
@@ -3985,29 +4368,37 @@ void Storage::addBlock(PreProcessedBlockPtr ppb, bool saveUndo, unsigned nReserv
             }
 
             saveUtxoCt(batch);
+            closePhase(blkMetaUndoMs);
 
             // Wait for the txhash2txnum asyncPhase1 to finish before we proceed.
             if (fut.future.valid()) {
                 fut.future.get(); // wait for completion; this may throw if task threw
                 if (txhash2txnumPhases) txhash2txnumPhases->doSyncPhase2(); // issue write batch; may throw
             }
+            closePhase(txhashFinalizeMs);
 
             setDirty(batch, false);
 
             if (auto st = p->db->Write(p->db.defWriteOpts, &batch) ; !st.ok())
                 throw DatabaseError(QString("Batch write fail for block height %1: %2").arg(ppb->height).arg(StatusString(st)));
+            closePhase(batchWriteMs);
 
             undoVerifierOnScopeEnd.disable(); // indicate to the "Defer" object declared at the top of this function that it shouldn't undo anything anymore as we are happy now with the db state now.
         }
 
         // If we are in "notify" mode then it's after initial synch, so be cautious and do SyncWAL for each block for
         // safety despite the potential tiny performance hit here.
-        if (notify)
+        if (notify) {
+            const Tic syncWalTic;
             p->db->SyncWAL();
+            if (traceAddBlockTiming)
+                syncWalMs = syncWalTic.msec<double>();
+        }
 
     } /// release locks
 
     // now, do notifications with locks NOT held (we are being defensive: in the future we may modify below to take e.g. mempool lock)
+    const Tic notifyEmitTic;
     if (notify) {
         if (subsmgr && !notify->scriptHashesAffected.empty())
             subsmgr->enqueueNotifications(std::move(notify->scriptHashesAffected));
@@ -4015,6 +4406,37 @@ void Storage::addBlock(PreProcessedBlockPtr ppb, bool saveUndo, unsigned nReserv
             dspsubsmgr->enqueueNotifications(std::move(notify->dspTxsAffected));
         if (txsubsmgr && !notify->txidsAffected.empty())
             txsubsmgr->enqueueNotifications(std::move(notify->txidsAffected));
+    }
+    if (traceAddBlockTiming) {
+        if (notify)
+            notifyEmitMs = notifyEmitTic.msec<double>();
+        const auto fmt = [](double ms) { return QString::number(ms, 'f', 3); };
+        Trace() << "addBlock timings"
+                << "height=" << ppb->height
+                << "total_ms=" << fmt(addBlockTotalTic.msec<double>())
+                << "lock_acquire_ms=" << fmt(lockAcquireMs)
+                << "mempool_ms=" << fmt(mempoolConfirmMs)
+                << "header_index_ms=" << fmt(headerAndIndexMs)
+                << "utxo_history_ms=" << fmt(utxoAndHistoryMs)
+                << "utxo_outputs_add_ms=" << fmt(utxoOutputsAddMs)
+                << "utxo_inputs_lookup_ms=" << fmt(utxoInputsLookupMs)
+                << "utxo_lookup_key_serialize_ms=" << fmt(utxoLookupStats.keySerializeMs)
+                << "utxo_lookup_multiget_ms=" << fmt(utxoLookupStats.multiGetMs)
+                << "utxo_lookup_decode_ms=" << fmt(utxoLookupStats.decodeMs)
+                << "utxo_lookup_cache_hits=" << utxoLookupStats.cacheHits
+                << "utxo_lookup_cache_misses=" << utxoLookupStats.cacheMisses
+                << "utxo_lookup_db_lookups=" << utxoLookupStats.dbLookups
+                << "utxo_lookup_hits=" << utxoLookupStats.hits
+                << "utxo_lookup_misses=" << utxoLookupStats.misses
+                << "utxo_lookup_errors=" << utxoLookupStats.errors
+                << "utxo_inputs_apply_ms=" << fmt(utxoInputsApplyMs)
+                << "history_prepare_ms=" << fmt(historyPrepareMs)
+                << "history_merge_enqueue_ms=" << fmt(historyMergeEnqueueMs)
+                << "blkmeta_undo_ms=" << fmt(blkMetaUndoMs)
+                << "txhash_finalize_ms=" << fmt(txhashFinalizeMs)
+                << "batch_write_ms=" << fmt(batchWriteMs)
+                << "syncwal_ms=" << fmt(syncWalMs)
+                << "notify_emit_ms=" << fmt(notifyEmitMs);
     }
 }
 
@@ -4152,6 +4574,8 @@ BlockHeight Storage::undoLatestBlock(bool notifySubs)
             p->lruNum2Hash.clear();
             // remove block from txHashes cache
             p->lruHeight2Hashes_BitcoindMemOrder.remove(undo.height);
+            // Keep consistency simple and safe across rewinds/reorgs.
+            p->recentUtxoSpendCache.clear();
 
             const auto txNum0 = undo.blkInfo.txNum0;
 
@@ -4215,6 +4639,8 @@ BlockHeight Storage::undoLatestBlock(bool notifySubs)
             if (p->earliestUndoHeight >= undo.height)
                 // oops, we're out of undos now!
                 p->earliestUndoHeight = p->InvalidUndoHeight;
+            if (p->earliestUndoHeight == p->InvalidUndoHeight)
+                p->nextUndoDeleteHeight = p->InvalidUndoHeight;
             GenericBatchDelete(batch, p->db.undo, SerializeScalarEphemeral</*BigEndian=*/true>(uint32_t(undo.height))); // make sure to delete this undo info since it was just applied.
 
             // add all tx hashes that we are rolling back to the notify set for the txSubsMgr
@@ -5654,6 +6080,23 @@ namespace {
         }
         return ret;
     }
+    QByteArray SerializeTxNumVecWithOffset(const TxNumVec &v, const TxNum offset)
+    {
+        // Same wire format as Serialize(TxNumVec), but applies an offset while encoding to avoid an extra mutate pass.
+        constexpr auto compactSize = CompactTXO::compactTxNumSize(); /* 6 */
+        const size_t nBytes = v.size() * compactSize;
+        QByteArray ret(QByteArray::size_type(nBytes), Qt::Uninitialized);
+        if (nBytes != size_t(ret.size())) [[unlikely]] {
+            throw DatabaseSerializationError(QString("Overflow or other error when attempting to serialize an offset TxNumVec"
+                                                     " of %1 bytes").arg(qulonglong(nBytes)));
+        }
+        std::byte *cur = reinterpret_cast<std::byte *>(ret.data());
+        for (const auto num : v) {
+            CompactTXO::txNumToCompactBytes(cur, num + offset, /*bigEndian=*/false);
+            cur += compactSize;
+        }
+        return ret;
+    }
     // this deserializes a vector of TxNums from a compact representation (6 bytes, eg 48 bits per TxNum), assuming little endian byte order
     template <> TxNumVec Deserialize(const QByteArray &ba, bool *ok)
     {
@@ -5682,9 +6125,16 @@ namespace {
         return ret;
     }
 
-    QByteArray Serialize2(const bitcoin::Amount &a, const bitcoin::token::OutputData *ptok) {
-        QByteArray ret = SerializeScalar(a / a.satoshi());
+    void Serialize2InPlace(QByteArray &ret, const bitcoin::Amount &a, const bitcoin::token::OutputData *ptok) {
+        ret.resize(int(sizeof(int64_t)));
+        const int64_t sats = a / a.satoshi();
+        const int64_t sats_le = Util::hToLe64(sats);
+        std::memcpy(ret.data(), &sats_le, sizeof(sats_le));
         BTC::SerializeTokenDataWithPrefix(ret, ptok); // may be no-op if ptok is nullptr
+    }
+    QByteArray Serialize2(const bitcoin::Amount &a, const bitcoin::token::OutputData *ptok) {
+        QByteArray ret;
+        Serialize2InPlace(ret, a, ptok);
         return ret;
     }
     template <> SHUnspentValue Deserialize(const QByteArray &ba, bool *pok) {

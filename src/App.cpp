@@ -55,6 +55,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <list>
+#include <limits>
 #include <locale>
 #include <mutex>
 #include <tuple>
@@ -1405,6 +1406,58 @@ void App::parseArgs()
                           .arg(options->bdNClientsMin).arg(options->bdNClientsMax));
         options->bdNClients = n;
         Util::AsyncOnObject(this, [n, name]{ DebugM("config: ", name, " = ", n); });
+    }
+
+    // conf: dl_* tuning (download concurrency/backlog thresholds/backoff timings)
+    {
+        auto & dl = options->dlSync;
+        const auto parseIntOpt = [this, &conf](const char *name, int min, int max, int &target) {
+            if (!conf.hasValue(name)) return;
+            bool ok{};
+            const int val = conf.intValue(name, target, &ok);
+            if (!ok || val < min || val > max)
+                throw BadArgs(QString("%1: please specify a value in the range [%2, %3]").arg(name).arg(min).arg(max));
+            target = val;
+            Util::AsyncOnObject(this, [name, val]{ DebugM("config: ", name, " = ", val); });
+        };
+        const auto parseUIntOpt = [this, &conf](const char *name, unsigned min, unsigned max, unsigned &target) {
+            if (!conf.hasValue(name)) return;
+            bool ok{};
+            const auto raw = conf.int64Value(name, qint64(target), &ok);
+            if (!ok || raw < 0 || raw < qint64(min) || raw > qint64(max))
+                throw BadArgs(QString("%1: please specify a value in the range [%2, %3]").arg(name).arg(min).arg(max));
+            target = unsigned(raw);
+            Util::AsyncOnObject(this, [name, target]{ DebugM("config: ", name, " = ", target); });
+        };
+
+        if (conf.hasValue("dl_concurrency")) {
+            bool ok{};
+            const auto raw = conf.int64Value("dl_concurrency", qint64(dl.concurrency), &ok);
+            if (!ok || raw < 0 || raw > qint64(Options::DlSync::maxConcurrency))
+                throw BadArgs(QString("dl_concurrency: please specify 0 (auto) or a value in the range [%1, %2]")
+                              .arg(qulonglong(Options::DlSync::minConcurrency)).arg(qulonglong(Options::DlSync::maxConcurrency)));
+            dl.concurrency = size_t(raw);
+            Util::AsyncOnObject(this, [raw]{ DebugM("config: dl_concurrency = ", raw); });
+        }
+
+        parseIntOpt("dl_backlog_default", Options::DlSync::backlogMin, Options::DlSync::backlogMax, dl.backlogDefault);
+        parseIntOpt("dl_backlog_mainnet", Options::DlSync::backlogMin, Options::DlSync::backlogMax, dl.backlogMainnet);
+        parseIntOpt("dl_backlog_mainnet_nonsegwit", Options::DlSync::backlogMin, Options::DlSync::backlogMax, dl.backlogMainnetNonSegWit);
+        parseIntOpt("dl_backlog_scalenet", Options::DlSync::backlogMin, Options::DlSync::backlogMax, dl.backlogScaleNet);
+        parseIntOpt("dl_backlog_testnet_segwit", Options::DlSync::backlogMin, Options::DlSync::backlogMax, dl.backlogTestnetSegWit);
+        parseIntOpt("dl_backlog_testnet_nonsegwit", Options::DlSync::backlogMin, Options::DlSync::backlogMax, dl.backlogTestnetNonSegWit);
+
+        parseUIntOpt("dl_backlog_mainnet_height", Options::DlSync::heightThresholdMin, std::numeric_limits<unsigned>::max(), dl.mainnetHeight);
+        parseUIntOpt("dl_backlog_mainnet_nonsegwit_height", Options::DlSync::heightThresholdMin, std::numeric_limits<unsigned>::max(), dl.mainnetNonSegWitHeight);
+        parseUIntOpt("dl_backlog_scalenet_height", Options::DlSync::heightThresholdMin, std::numeric_limits<unsigned>::max(), dl.scaleNetHeight);
+        parseUIntOpt("dl_backlog_testnet_height", Options::DlSync::heightThresholdMin, std::numeric_limits<unsigned>::max(), dl.testnetHeight);
+
+        parseUIntOpt("dl_backoff_min_msec", Options::DlSync::backoffMinMin, Options::DlSync::backoffMinMax, dl.backoffMinMsec);
+        parseUIntOpt("dl_backoff_step_msec", Options::DlSync::backoffStepMin, Options::DlSync::backoffStepMax, dl.backoffStepMsec);
+        parseUIntOpt("dl_backoff_max_msec", Options::DlSync::backoffCeilMin, Options::DlSync::backoffCeilMax, dl.backoffMaxMsec);
+
+        if (!dl.isValid())
+            throw BadArgs("Invalid dl_* tuning: ensure heights are positive and increasing, backlogs are positive, and backoff_max_msec >= backoff_min_msec.");
     }
 
     // conf: max_reorg

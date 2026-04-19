@@ -181,6 +181,21 @@ QVariantMap Options::toMap() const
     m["bitcoind_timeout"] = bdTimeoutMS;
     // bitcoind_clients
     m["bitcoind_clients"] = bdNClients;
+    // block download/backlog tuning
+    m["dl_concurrency"] = qulonglong(dlSync.concurrency);
+    m["dl_backlog_default"] = dlSync.backlogDefault;
+    m["dl_backlog_mainnet"] = dlSync.backlogMainnet;
+    m["dl_backlog_mainnet_nonsegwit"] = dlSync.backlogMainnetNonSegWit;
+    m["dl_backlog_scalenet"] = dlSync.backlogScaleNet;
+    m["dl_backlog_testnet_segwit"] = dlSync.backlogTestnetSegWit;
+    m["dl_backlog_testnet_nonsegwit"] = dlSync.backlogTestnetNonSegWit;
+    m["dl_backlog_mainnet_height"] = dlSync.mainnetHeight;
+    m["dl_backlog_mainnet_nonsegwit_height"] = dlSync.mainnetNonSegWitHeight;
+    m["dl_backlog_scalenet_height"] = dlSync.scaleNetHeight;
+    m["dl_backlog_testnet_height"] = dlSync.testnetHeight;
+    m["dl_backoff_min_msec"] = dlSync.backoffMinMsec;
+    m["dl_backoff_step_msec"] = dlSync.backoffStepMsec;
+    m["dl_backoff_max_msec"] = dlSync.backoffMaxMsec;
     // max_reorg
     m["max_reorg"] = maxReorg;
     // txhash_cache
@@ -225,6 +240,33 @@ bool Options::BdReqThrottleParams::isValid() const noexcept
 {
     return hi >= lo && hi >= minBDReqHi && hi <= maxBDReqHi && lo >= minBDReqLo && lo <= maxBDReqLo
             && decay >= minBDReqDecayPerSec && decay <= maxBDReqDecayPerSec;
+}
+
+bool Options::DlSync::isValid() const noexcept
+{
+    const auto backlogInRange = [](const int v) {
+        return v >= backlogMin && v <= backlogMax;
+    };
+    const auto thresholdInRange = [](const unsigned v) {
+        return v >= heightThresholdMin;
+    };
+
+    return (concurrency == defaultConcurrency || (concurrency >= minConcurrency && concurrency <= maxConcurrency))
+        && backlogInRange(backlogDefault)
+        && backlogInRange(backlogMainnet)
+        && backlogInRange(backlogMainnetNonSegWit)
+        && backlogInRange(backlogScaleNet)
+        && backlogInRange(backlogTestnetSegWit)
+        && backlogInRange(backlogTestnetNonSegWit)
+        && thresholdInRange(mainnetHeight)
+        && thresholdInRange(mainnetNonSegWitHeight)
+        && thresholdInRange(scaleNetHeight)
+        && thresholdInRange(testnetHeight)
+        && mainnetNonSegWitHeight >= mainnetHeight
+        && backoffMinMsec >= backoffMinMin && backoffMinMsec <= backoffMinMax
+        && backoffStepMsec >= backoffStepMin && backoffStepMsec <= backoffStepMax
+        && backoffMaxMsec >= backoffCeilMin && backoffMaxMsec <= backoffCeilMax
+        && backoffMaxMsec >= backoffMinMsec;
 }
 
 /* static */
