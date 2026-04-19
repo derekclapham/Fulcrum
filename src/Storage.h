@@ -318,6 +318,9 @@ public:
     /// Thread-safe. Query db (but not mempool) for a UTXO, and return its info if found.  May throw on database error.
     /// (Does not take the blocks lock)
     std::optional<TXOInfo> utxoGetFromDB(const TXO &, bool throwIfMissing = false);
+    /// Thread-safe. Batched variant of utxoGetFromDB. Used by addBlock() to collapse many
+    /// per-input point lookups into one MultiGet call in the block-processing hot path.
+    std::vector<std::optional<TXOInfo>> utxoGetManyFromDB(const std::vector<TXO> &);
 
     /// Thread-safe. Query the mempool and the DB for a TXO. If the TXO is unspent, will return a valid
     /// optional.  If the TXO is spent or non-existant, will return a !has_value optional. May throw on internal

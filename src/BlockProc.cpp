@@ -43,6 +43,15 @@ void PreProcessedBlock::fill(BlockHeight blockHeight, const BlockHash &blockHash
     header = b.GetBlockHeader();
     estimatedThisSizeBytes = sizeof(*this) + size_t(BTC::GetBlockHeaderSize());
     txInfos.reserve(b.vtx.size());
+    // Pre-size these hot vectors once per block to avoid repeated reallocation/copy churn
+    // while appending every vin/vout during initial sync.
+    size_t totalIns = 0, totalOuts = 0;
+    for (const auto & tx : b.vtx) {
+        totalIns += tx->vin.size();
+        totalOuts += tx->vout.size();
+    }
+    if (totalIns) inputs.reserve(totalIns);
+    if (totalOuts) outputs.reserve(totalOuts);
     std::unordered_map<TxHash, unsigned, HashHasher> txHashToIndex; // since we know the size ahead of time here, we can set max_load_factor to 1.0 and avoid over-allocating the hash table
     txHashToIndex.max_load_factor(1.0);
     txHashToIndex.reserve(b.vtx.size());

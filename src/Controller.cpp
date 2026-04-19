@@ -876,10 +876,12 @@ unsigned Controller::downloadTaskRecommendedThrottleTimeMsec(unsigned bnum) cons
         int maxBackLog = 1000; // <--- TODO: have this be a more dynamic value based on current average blocksize.
         if (sm->net == BTC::Net::MainNet) {
             // mainnet
-            if (bnum > 150'000) // beyond this height the blocks are starting to be big enough that we want to not eat memory.
-                maxBackLog = 250;
-            else if (bnum > 550'000 && !isSegWitCoin()) // beyond this height we may start to see 32MB blocks in the future
+            // Order matters: check the higher threshold first. If 150k is checked first,
+            // the 550k branch becomes unreachable and stricter throttling never activates.
+            if (bnum > 550'000 && !isSegWitCoin()) // beyond this height we may start to see 32MB blocks in the future
                 maxBackLog = 100;
+            else if (bnum > 150'000) // beyond this height the blocks are starting to be big enough that we want to not eat memory.
+                maxBackLog = 250;
         } else if (sm->net == BTC::ScaleNet) {
             if (bnum > 10'000)
                 maxBackLog = 10; // on ScaleNet, after block 10,000 -- we may start to hit big blocks.

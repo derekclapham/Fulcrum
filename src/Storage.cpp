@@ -3506,6 +3506,53 @@ std::optional<TXOInfo> Storage::utxoGetFromDB(const TXO &txo, bool throwIfMissin
     return GenericDBGet<TXOInfo>(p->db, p->db.utxoset, txo, !throwIfMissing, errMsgPrefix, false, p->db.defReadOpts);
 }
 
+std::vector<std::optional<TXOInfo>> Storage::utxoGetManyFromDB(const std::vector<TXO> &txos)
+{
+    std::vector<std::optional<TXOInfo>> ret;
+    if (txos.empty()) return ret;
+    assert(bool(p->db.utxoset));
+
+    ret.resize(txos.size());
+
+    std::vector<QByteArray> keys;
+    std::vector<rocksdb::Slice> keySlices;
+    std::vector<rocksdb::PinnableSlice> dbResults;
+    std::vector<rocksdb::Status> statuses(txos.size());
+
+    keys.reserve(txos.size());
+    keySlices.reserve(txos.size());
+    dbResults.resize(txos.size());
+
+    for (const auto & txo : txos) {
+        keys.emplace_back(Serialize(txo));
+        const auto & key = keys.back();
+        keySlices.emplace_back(key.constData(), size_t(key.size()));
+    }
+
+    // Use one batched call to reduce per-lookup overhead in the sync hot path.
+    p->db->MultiGet(p->db.defReadOpts, p->db.utxoset, keySlices.size(), keySlices.data(), dbResults.data(), statuses.data());
+
+    if (statuses.size() != txos.size() || dbResults.size() != txos.size()) [[unlikely]]
+        throw DatabaseError("utxoGetManyFromDB: db returned an unexpected number of results");
+
+    static const QString errMsgPrefix("Failed to read a utxo from the utxo db");
+    for (size_t i = 0; i < statuses.size(); ++i) {
+        const auto & st = statuses[i];
+        if (st.IsNotFound())
+            continue;
+        if (!st.ok()) [[unlikely]]
+            throw DatabaseError(QString("%1: %2").arg(errMsgPrefix, StatusString(st)));
+
+        bool ok = false;
+        ret[i].emplace(Deserialize<TXOInfo>(FromSlice(dbResults[i]), &ok));
+        if (!ok) [[unlikely]]
+            throw DatabaseSerializationError(QString("%1 for txo %2")
+                                             .arg(errMsgPrefix, txos[i].toString()));
+    }
+
+    return ret;
+}
+
 int64_t Storage::utxoSetSize() const { return p->utxoCt; }
 double Storage::utxoSetSizeMB() const {
     // TODO: the below is inaccurate because it does not account for any bitcoin::token::OutputDataPtr that may be in TXOInfo
@@ -3749,7 +3796,19 @@ void Storage::addBlock(PreProcessedBlockPtr ppb, bool saveUndo, unsigned nReserv
                     }
 
                     // add spends (process inputs)
+                    std::vector<TXO> txosNeedingLookup;
+                    txosNeedingLookup.reserve(ppb->inputs.size() > 0u ? ppb->inputs.size() - 1u : 0u);
+                    for (size_t i = 1; i < ppb->inputs.size(); ++i) {
+                        const auto & in = ppb->inputs[i];
+                        if (in.parentTxOutIdx.has_value())
+                            continue;
+                        txosNeedingLookup.emplace_back(TXO{.txHash = in.prevoutHash, .outN = in.prevoutN});
+                    }
+                    // Resolve all external prevouts in one DB round instead of one DB call per input.
+                    const auto queriedUtxos = utxoGetManyFromDB(txosNeedingLookup);
+
                     unsigned inum = 0;
+                    size_t queryIdx = 0;
                     for (auto & in : ppb->inputs) {
                         const TXO txo{.txHash = in.prevoutHash, .outN = in.prevoutN};
                         if (!inum) {
@@ -3758,7 +3817,20 @@ void Storage::addBlock(PreProcessedBlockPtr ppb, bool saveUndo, unsigned nReserv
                             // was an input that was spent in this block so it's ok to skip.. we never added it to utxo set
                             if constexpr (debugPrt)
                                 Debug() << "Skipping input " << txo.toString() << ", spent in this block (output # " << *in.parentTxOutIdx << ")";
-                        } else if (std::optional<TXOInfo> opt = utxoGetFromDB(txo)) {
+                        } else {
+                            if (queryIdx >= queriedUtxos.size()) [[unlikely]]
+                                throw InternalError("UTXO query bookkeeping mismatch in addBlock");
+                            const auto & opt = queriedUtxos[queryIdx++];
+                            if (!opt) {
+                                QString s;
+                                {
+                                    const auto dbgTxIdHex = ppb->txHashForInputIdx(inum).toHex();
+                                    QTextStream ts(&s);
+                                    ts << "Failed to spend: " << in.prevoutHash.toHex() << ":" << in.prevoutN
+                                       << " (spending txid: " << dbgTxIdHex << ")";
+                                }
+                                throw InternalError(s);
+                            }
                             const TXOInfo & info = *opt;
                             if (info.confirmedHeight.has_value() && *info.confirmedHeight != ppb->height) {
                                 // was a prevout from a previos block.. so the ppb didn't have it in the 'involving hashx' set..
@@ -3783,17 +3855,11 @@ void Storage::addBlock(PreProcessedBlockPtr ppb, bool saveUndo, unsigned nReserv
                             }
                             // Enqueue deletion from db
                             utxoBatch.remove(txo, info.hashX, CompactTXO(info.txNum, txo.outN)); // enqueue deletion
-                        } else {
-                            QString s;
-                            {
-                                const auto dbgTxIdHex = ppb->txHashForInputIdx(inum).toHex();
-                                QTextStream ts(&s);
-                                ts << "Failed to spend: " << in.prevoutHash.toHex() << ":" << in.prevoutN << " (spending txid: " << dbgTxIdHex << ")";
-                            }
-                            throw InternalError(s);
                         }
                         ++inum;
                     }
+                    if (queryIdx != queriedUtxos.size()) [[unlikely]]
+                        throw InternalError("UTXO query bookkeeping mismatch in addBlock (unused results)");
                 }
 
                 // sort and shrink_to_fit new hashX inputs added
