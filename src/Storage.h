@@ -324,6 +324,8 @@ public:
         double decodeMs = 0.0;
         size_t cacheHits = 0;
         size_t cacheMisses = 0;
+        size_t prefetchHits = 0;
+        size_t prefetchMisses = 0;
         size_t dbLookups = 0;
         size_t hits = 0;
         size_t misses = 0;
@@ -332,6 +334,9 @@ public:
     /// Thread-safe. Batched variant of utxoGetFromDB. Used by addBlock() to collapse many
     /// per-input point lookups into one MultiGet call in the block-processing hot path.
     std::vector<std::optional<TXOInfo>> utxoGetManyFromDB(const std::vector<TXO> &, UTXOLookupStats *stats = nullptr);
+    /// Thread-safe, best-effort lookahead prefetch of confirmed UTXO spends for an upcoming block.
+    /// Intended to be called by Controller while later blocks are already downloaded but not yet committed.
+    void scheduleUtxoPrefetch(const PreProcessedBlockPtr &ppb);
 
     /// Thread-safe. Query the mempool and the DB for a TXO. If the TXO is unspent, will return a valid
     /// optional.  If the TXO is spent or non-existant, will return a !has_value optional. May throw on internal

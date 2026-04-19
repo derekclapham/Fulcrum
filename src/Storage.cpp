@@ -82,6 +82,7 @@
 #include <tuple>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -1140,7 +1141,8 @@ struct Storage::Pvt
     Pvt(const unsigned cacheSizeBytes)
         : lruNum2Hash(std::max(unsigned(cacheSizeBytes*kLruNum2HashCacheMemoryWeight), 1u)),
           lruHeight2Hashes_BitcoindMemOrder(std::max(unsigned(cacheSizeBytes*kLruHeight2HashesCacheMemoryWeight), 1u)),
-          recentUtxoSpendCache(std::clamp<size_t>(cacheSizeBytes / 4096u, 50'000u, 500'000u))
+          recentUtxoSpendCache(std::clamp<size_t>(cacheSizeBytes / 4096u, 50'000u, 500'000u)),
+          prefetchedUtxoCache(std::clamp<size_t>(cacheSizeBytes / 8192u, 50'000u, 250'000u))
     {}
 
     Pvt(const Pvt &) = delete;
@@ -1520,6 +1522,80 @@ struct Storage::Pvt
         }
     } recentUtxoSpendCache;
 
+    struct PrefetchedUtxoCache {
+        struct Bucket {
+            uint32_t height = 0;
+            std::vector<TXO> keys;
+        };
+
+        static constexpr size_t kMinEntries = 50'000u;
+        static constexpr size_t kDefaultEntries = 150'000u;
+        static constexpr size_t kMaxEntries = 750'000u;
+        static constexpr unsigned kRetainBehindHeights = 12u;
+
+        size_t maxEntries = kDefaultEntries;
+        std::unordered_map<TXO, TXOInfo> table;
+        std::deque<Bucket> buckets;
+        std::mutex mut;
+        std::optional<CoTask::Future> inFlight;
+        uint64_t generation = 0;
+        uint32_t lastScheduledHeight = std::numeric_limits<uint32_t>::max();
+
+        uint64_t scheduledBlocks = 0, scheduledInputs = 0, inserted = 0,
+                 hits = 0, misses = 0, dropsBusy = 0, dropsStale = 0;
+
+        explicit PrefetchedUtxoCache(size_t maxEntriesIn = kDefaultEntries) { setMaxEntries(maxEntriesIn); }
+
+        void setMaxEntries(size_t n)
+        {
+            maxEntries = std::clamp(n, kMinEntries, kMaxEntries);
+            table.reserve(maxEntries + maxEntries / 4u);
+        }
+
+        void clear()
+        {
+            std::lock_guard g(mut);
+            ++generation;
+            table.clear();
+            buckets.clear();
+            lastScheduledHeight = std::numeric_limits<uint32_t>::max();
+        }
+
+        void pruneLocked(uint32_t currentHeight)
+        {
+            const auto evictBucket = [this](Bucket &&bucket) {
+                for (const auto &key : bucket.keys)
+                    table.erase(key);
+            };
+            const uint32_t minHeight = currentHeight > kRetainBehindHeights ? currentHeight - kRetainBehindHeights : 0u;
+            while (!buckets.empty() && buckets.front().height < minHeight) {
+                auto bucket = std::move(buckets.front());
+                buckets.pop_front();
+                evictBucket(std::move(bucket));
+            }
+            while (table.size() > maxEntries && !buckets.empty()) {
+                auto bucket = std::move(buckets.front());
+                buckets.pop_front();
+                evictBucket(std::move(bucket));
+            }
+        }
+
+        std::optional<TXOInfo> take(const TXO &txo, uint32_t currentHeight)
+        {
+            std::lock_guard g(mut);
+            pruneLocked(currentHeight);
+            auto it = table.find(txo);
+            if (it == table.end()) {
+                ++misses;
+                return std::nullopt;
+            }
+            std::optional<TXOInfo> ret(std::move(it->second));
+            table.erase(it);
+            ++hits;
+            return ret;
+        }
+    } prefetchedUtxoCache;
+
     /// this object is thread safe, but it needs to be initialized with headers before allowing client connections.
     std::unique_ptr<Merkle::Cache> merkleCache;
 
@@ -1532,6 +1608,7 @@ struct Storage::Pvt
     Tic lastWarned; ///< to rate-limit potentially spammy warning messages (guarded by blocksLock)
 
     std::unique_ptr<CoTask> blocksWorker; ///< work to be done in parallel can be submitted to this co-task in addBlock and undoLatestBlock
+    std::unique_ptr<CoTask> utxoPrefetchWorker; ///< independent prefetch worker for cross-block UTXO lookahead
 
     /// Info specific to the `rpa` index
     struct RpaInfo {
@@ -1730,6 +1807,7 @@ void Storage::startup()
 
     // start up the co-task we use in addBlock and undoLatestBlock
     p->blocksWorker = std::make_unique<CoTask>("Storage Worker");
+    p->utxoPrefetchWorker = std::make_unique<CoTask>("Storage UTXO Prefetch Worker");
 
     // Detect old DB version and see if upgrade is permitted, and maybe do a DB upgrade...
     checkUpgradeDBVersion();
@@ -2647,6 +2725,7 @@ void Storage::gentlyCloseDB()
 void Storage::cleanup()
 {
     stop(); // joins our thread
+    if (p->utxoPrefetchWorker) p->utxoPrefetchWorker.reset(); // stop prefetch worker first
     if (p->blocksWorker) p->blocksWorker.reset(); // stop the co-task
     if (txsubsmgr) txsubsmgr->cleanup();
     if (dspsubsmgr) dspsubsmgr->cleanup();
@@ -2692,6 +2771,20 @@ auto Storage::stats() const -> Stats
         const size_t nHashes = p->merkleCache->size(), bytes = nHashes * (HashLen + sizeof(HeaderHash));
         caches["merkleHeaders_Size"] = qulonglong(nHashes);
         caches["merkleHeaders_SizeBytes"] = qulonglong(bytes);
+    }
+    {
+        QVariantMap m;
+        std::lock_guard g(p->prefetchedUtxoCache.mut);
+        m["size"] = qlonglong(p->prefetchedUtxoCache.table.size());
+        m["maxEntries"] = qlonglong(p->prefetchedUtxoCache.maxEntries);
+        m["scheduledBlocks"] = qulonglong(p->prefetchedUtxoCache.scheduledBlocks);
+        m["scheduledInputs"] = qulonglong(p->prefetchedUtxoCache.scheduledInputs);
+        m["inserted"] = qulonglong(p->prefetchedUtxoCache.inserted);
+        m["hits"] = qulonglong(p->prefetchedUtxoCache.hits);
+        m["misses"] = qulonglong(p->prefetchedUtxoCache.misses);
+        m["dropsBusy"] = qulonglong(p->prefetchedUtxoCache.dropsBusy);
+        m["dropsStale"] = qulonglong(p->prefetchedUtxoCache.dropsStale);
+        caches["UTXO prefetch cache"] = m;
     }
     ret["caches"] = caches;
     {
@@ -3884,6 +3977,93 @@ std::vector<std::optional<TXOInfo>> Storage::utxoGetManyFromDB(const std::vector
     return ret;
 }
 
+void Storage::scheduleUtxoPrefetch(const PreProcessedBlockPtr &ppb)
+{
+    if (!ppb || !p->utxoPrefetchWorker) return;
+    if (ppb->inputs.size() <= 1u) return; // coinbase-only, nothing to prefetch
+
+    // Build a deduplicated lookup list for this future block. We skip same-block spends because addBlock resolves
+    // those via parentTxOutIdx without touching db.
+    std::vector<TXO> txos;
+    txos.reserve(ppb->inputs.size() - 1u);
+    std::unordered_set<TXO> seen;
+    seen.reserve(txos.capacity());
+    for (size_t i = 1; i < ppb->inputs.size(); ++i) {
+        const auto &in = ppb->inputs[i];
+        if (in.parentTxOutIdx.has_value())
+            continue;
+        TXO txo{.txHash = in.prevoutHash, .outN = in.prevoutN};
+        if (seen.emplace(txo).second)
+            txos.emplace_back(std::move(txo));
+    }
+    if (txos.empty()) return;
+
+    using namespace std::chrono_literals;
+    auto &prefetch = p->prefetchedUtxoCache;
+    uint64_t generation = 0;
+    {
+        std::lock_guard g(prefetch.mut);
+        // Avoid re-scheduling older/equal heights.
+        if (prefetch.lastScheduledHeight != std::numeric_limits<uint32_t>::max()
+            && ppb->height <= prefetch.lastScheduledHeight) {
+            ++prefetch.dropsStale;
+            return;
+        }
+        if (prefetch.inFlight && prefetch.inFlight->future.valid()) {
+            const auto status = prefetch.inFlight->future.wait_for(0ms);
+            if (status != std::future_status::ready) {
+                ++prefetch.dropsBusy;
+                return;
+            }
+            try {
+                prefetch.inFlight->future.get();
+            } catch (const std::exception &e) {
+                Warning() << "UTXO prefetch worker failed: " << e.what();
+            }
+            prefetch.inFlight.reset();
+        }
+        generation = prefetch.generation;
+        prefetch.lastScheduledHeight = ppb->height;
+        ++prefetch.scheduledBlocks;
+        prefetch.scheduledInputs += txos.size();
+    }
+
+    try {
+        auto fut = p->utxoPrefetchWorker->submitWork([this, height = ppb->height, generation, txos = std::move(txos)]() mutable {
+            auto results = utxoGetManyFromDB(txos, nullptr);
+            auto &prefetch = p->prefetchedUtxoCache;
+            std::lock_guard g(prefetch.mut);
+            if (generation != prefetch.generation) {
+                ++prefetch.dropsStale;
+                return;
+            }
+            if (prefetch.buckets.empty() || prefetch.buckets.back().height != height) {
+                prefetch.buckets.emplace_back();
+                prefetch.buckets.back().height = height;
+            }
+            auto &keys = prefetch.buckets.back().keys;
+            keys.reserve(keys.size() + txos.size());
+            for (size_t i = 0; i < txos.size() && i < results.size(); ++i) {
+                if (!results[i]) continue;
+                if (prefetch.table.emplace(txos[i], std::move(*results[i])).second) {
+                    keys.emplace_back(txos[i]);
+                    ++prefetch.inserted;
+                }
+            }
+            prefetch.pruneLocked(height);
+        });
+        std::lock_guard g(prefetch.mut);
+        if (generation != prefetch.generation) {
+            ++prefetch.dropsStale;
+            return;
+        }
+        prefetch.inFlight.emplace(std::move(fut));
+    } catch (const std::exception &) {
+        std::lock_guard g(prefetch.mut);
+        ++prefetch.dropsBusy;
+    }
+}
+
 int64_t Storage::utxoSetSize() const { return p->utxoCt; }
 double Storage::utxoSetSizeMB() const {
     // TODO: the below is inaccurate because it does not account for any bitcoin::token::OutputDataPtr that may be in TXOInfo
@@ -3965,6 +4145,7 @@ void Storage::addBlock(PreProcessedBlockPtr ppb, bool saveUndo, unsigned nReserv
            blkMetaUndoMs = 0.0, txhashFinalizeMs = 0.0, batchWriteMs = 0.0, syncWalMs = 0.0, notifyEmitMs = 0.0,
            utxoOutputsAddMs = 0.0, utxoInputsLookupMs = 0.0, utxoInputsApplyMs = 0.0,
            historyPrepareMs = 0.0, historyMergeEnqueueMs = 0.0;
+    bool writeUsedDisableWal = false, writeUsedSync = false;
     UTXOLookupStats utxoLookupStats;
     std::optional<Tic> phaseTic;
     auto resetPhaseTimer = [&] {
@@ -4180,12 +4361,18 @@ void Storage::addBlock(PreProcessedBlockPtr ppb, bool saveUndo, unsigned nReserv
                             queriedUtxos.emplace_back(std::move(*opt));
                             if (traceAddBlockTiming)
                                 ++utxoLookupStats.cacheHits;
+                        } else if (auto opt = p->prefetchedUtxoCache.take(txo, ppb->height)) {
+                            queriedUtxos.emplace_back(std::move(*opt));
+                            if (traceAddBlockTiming)
+                                ++utxoLookupStats.prefetchHits;
                         } else {
                             unresolvedResultSlots.emplace_back(queriedUtxos.size());
                             queriedUtxos.emplace_back(std::nullopt);
                             txosNeedingLookup.emplace_back(std::move(txo));
-                            if (traceAddBlockTiming)
+                            if (traceAddBlockTiming) {
                                 ++utxoLookupStats.cacheMisses;
+                                ++utxoLookupStats.prefetchMisses;
+                            }
                         }
                     }
                     if (!txosNeedingLookup.empty()) {
@@ -4379,7 +4566,23 @@ void Storage::addBlock(PreProcessedBlockPtr ppb, bool saveUndo, unsigned nReserv
 
             setDirty(batch, false);
 
-            if (auto st = p->db->Write(p->db.defWriteOpts, &batch) ; !st.ok())
+            rocksdb::WriteOptions writeOpts = p->db.defWriteOpts;
+            constexpr unsigned kFastWriteDisableWalReserveThreshold = 4'000u;
+            constexpr unsigned kFastWriteSyncIntervalBlocks = 16u;
+            if (!notify) {
+                // During deep IBD we optimize for throughput and permit replay-after-crash from bitcoind data.
+                // Closer to tip, keep WAL enabled and sync every N blocks to reduce bursty fsync overhead.
+                if (nReserve > kFastWriteDisableWalReserveThreshold) {
+                    writeOpts.disableWAL = true;
+                    writeOpts.sync = false;
+                } else if (nReserve > 0u) {
+                    writeOpts.sync = (ppb->height % kFastWriteSyncIntervalBlocks) == 0u;
+                }
+            }
+            writeUsedDisableWal = writeOpts.disableWAL;
+            writeUsedSync = writeOpts.sync;
+
+            if (auto st = p->db->Write(writeOpts, &batch) ; !st.ok())
                 throw DatabaseError(QString("Batch write fail for block height %1: %2").arg(ppb->height).arg(StatusString(st)));
             closePhase(batchWriteMs);
 
@@ -4425,6 +4628,8 @@ void Storage::addBlock(PreProcessedBlockPtr ppb, bool saveUndo, unsigned nReserv
                 << "utxo_lookup_decode_ms=" << fmt(utxoLookupStats.decodeMs)
                 << "utxo_lookup_cache_hits=" << utxoLookupStats.cacheHits
                 << "utxo_lookup_cache_misses=" << utxoLookupStats.cacheMisses
+                << "utxo_lookup_prefetch_hits=" << utxoLookupStats.prefetchHits
+                << "utxo_lookup_prefetch_misses=" << utxoLookupStats.prefetchMisses
                 << "utxo_lookup_db_lookups=" << utxoLookupStats.dbLookups
                 << "utxo_lookup_hits=" << utxoLookupStats.hits
                 << "utxo_lookup_misses=" << utxoLookupStats.misses
@@ -4435,6 +4640,8 @@ void Storage::addBlock(PreProcessedBlockPtr ppb, bool saveUndo, unsigned nReserv
                 << "blkmeta_undo_ms=" << fmt(blkMetaUndoMs)
                 << "txhash_finalize_ms=" << fmt(txhashFinalizeMs)
                 << "batch_write_ms=" << fmt(batchWriteMs)
+                << "write_disable_wal=" << (writeUsedDisableWal ? 1 : 0)
+                << "write_sync=" << (writeUsedSync ? 1 : 0)
                 << "syncwal_ms=" << fmt(syncWalMs)
                 << "notify_emit_ms=" << fmt(notifyEmitMs);
     }
@@ -4576,6 +4783,7 @@ BlockHeight Storage::undoLatestBlock(bool notifySubs)
             p->lruHeight2Hashes_BitcoindMemOrder.remove(undo.height);
             // Keep consistency simple and safe across rewinds/reorgs.
             p->recentUtxoSpendCache.clear();
+            p->prefetchedUtxoCache.clear();
 
             const auto txNum0 = undo.blkInfo.txNum0;
 

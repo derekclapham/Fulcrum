@@ -1515,11 +1515,24 @@ void Controller::process_DownloadingBlocks()
     unsigned ct [[maybe_unused]] = 0;
 
     bool isRpa = false;
+    constexpr unsigned kUtxoPrefetchLookaheadBlocks = 2u;
 
     for (auto it = sm->dlResults.find(sm->dlResultsHtNext); it != sm->dlResults.end() && !stopFlag; it = sm->dlResults.find(sm->dlResultsHtNext)) {
         auto varDlResult = std::move(it->second);
         ++sm->dlResultsHtNext;
         sm->dlResults.erase(it); // remove immediately from q
+
+        // Keep a small lookahead pipeline warm: prefetch UTXOs for the next 1-2 downloaded blocks while we verify
+        // and commit the current one.
+        for (unsigned i = 0; i < kUtxoPrefetchLookaheadBlocks; ++i) {
+            const auto nextHt = sm->dlResultsHtNext + i;
+            auto nextIt = sm->dlResults.find(nextHt);
+            if (nextIt == sm->dlResults.end())
+                break;
+            if (auto ppb = std::get_if<PreProcessedBlockPtr>(&nextIt->second); ppb && *ppb)
+                storage->scheduleUtxoPrefetch(*ppb);
+        }
+
         const bool ok =
         std::visit(Overloaded{
             [this](const PreProcessedBlockPtr &ppb){
