@@ -280,6 +280,8 @@ private:
     std::optional<unsigned> recoverPhaseACheckpointFromSegments();
     QString phaseBManifestPath() const;
     std::optional<unsigned> phaseBManifestCheckpointHeight() const;
+    QString phaseCManifestPath() const;
+    std::optional<unsigned> phaseCManifestCheckpointHeight() const;
     void persistPhaseBManifest(const QString &state, std::optional<unsigned> checkpointHeight,
                                bool phaseBReady, std::optional<quint64> framesProcessed = std::nullopt,
                                std::optional<quint64> txHashesSeen = std::nullopt,
@@ -293,6 +295,8 @@ private:
                                std::optional<quint64> phaseASegmentBytes = std::nullopt,
                                std::optional<qint64> phaseASegmentMaxMtimeUtc = std::nullopt,
                                bool forceWrite = false);
+    void persistPhaseCManifest(const QString &state, std::optional<unsigned> checkpointHeight,
+                               bool phaseCReady, bool forceWrite = false);
     std::optional<unsigned> recoverPhaseBCheckpointFromSegments(quint64 *framesProcessedOut = nullptr,
                                                                 quint64 *txHashesSeenOut = nullptr);
     QString phaseBRunDirPath() const;
@@ -304,6 +308,8 @@ private:
     bool runPhaseBBulkIngest(std::optional<unsigned> *checkpointOut = nullptr,
                              quint64 *ingestedRecordsOut = nullptr, quint64 *ingestedFilesOut = nullptr);
     bool runPhaseBProgressivePipeline(const QString &trigger, bool prepareResources);
+    bool runPhaseCProgressivePipeline(const QString &trigger);
+    bool maybeTransitionToPhaseCReady(unsigned checkpointHeight, QStringView trigger);
     bool shouldUseProgressivePhaseAFastPath() const;
     bool isProgressivePhaseACaughtUpTo(int daemonTipHeight) const;
     mutable std::mutex phaseAManifestMut;

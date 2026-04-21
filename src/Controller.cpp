@@ -69,6 +69,7 @@ namespace {
 constexpr int kPhaseManifestSchemaVersion = 1;
 const QString kPhaseManifestFileName = QStringLiteral("phase_manifest.json");
 const QString kPhaseBManifestFileName = QStringLiteral("phase_b_manifest.json");
+const QString kPhaseCManifestFileName = QStringLiteral("phase_c_manifest.json");
 const QString kPhaseASegmentDirName = QStringLiteral("phase_a_segments");
 const QString kPhaseASegmentFilePattern = QStringLiteral("segment-*.paseg");
 const QString kPhaseAShardFilePattern = QStringLiteral("segment-shard-*.paseg");
@@ -86,6 +87,9 @@ const QString kPhaseManifestStateBBootstrap = QStringLiteral("B_BOOTSTRAP");
 const QString kPhaseManifestStateBRunning = QStringLiteral("B_RUNNING");
 const QString kPhaseManifestStateBPartial = QStringLiteral("PHASE_B_PARTIAL");
 const QString kPhaseManifestStateBReady = QStringLiteral("PHASE_B_READY");
+const QString kPhaseManifestStateCBootstrap = QStringLiteral("C_BOOTSTRAP");
+const QString kPhaseManifestStateCRunning = QStringLiteral("C_RUNNING");
+const QString kPhaseManifestStateCReady = QStringLiteral("PHASE_C_READY");
 constexpr unsigned kPhaseManifestCheckpointInterval = 1000;
 constexpr quint32 kPhaseAFrameMagic = 0x50414631u; // "PAF1"
 constexpr quint32 kPhaseAFrameVersion = 1u;
@@ -659,6 +663,11 @@ QString Controller::phaseBManifestPath() const
     return options->datadir + QDir::separator() + kPhaseBManifestFileName;
 }
 
+QString Controller::phaseCManifestPath() const
+{
+    return options->datadir + QDir::separator() + kPhaseCManifestFileName;
+}
+
 QVariantMap Controller::phaseAManifestSnapshot() const
 {
     std::lock_guard g(phaseAManifestMut);
@@ -686,6 +695,23 @@ std::optional<unsigned> Controller::phaseBManifestCheckpointHeight() const
     if (err.error != QJsonParseError::NoError || !doc.isObject())
         return std::nullopt;
     const auto val = doc.object().toVariantMap().value("phase_b_checkpoint_height");
+    bool ok = false;
+    const auto cp = val.toULongLong(&ok);
+    if (!ok)
+        return std::nullopt;
+    return unsigned(std::min<qulonglong>(cp, std::numeric_limits<unsigned>::max()));
+}
+
+std::optional<unsigned> Controller::phaseCManifestCheckpointHeight() const
+{
+    QFile file(phaseCManifestPath());
+    if (!file.exists() || !file.open(QIODevice::ReadOnly))
+        return std::nullopt;
+    QJsonParseError err;
+    const auto doc = QJsonDocument::fromJson(file.readAll(), &err);
+    if (err.error != QJsonParseError::NoError || !doc.isObject())
+        return std::nullopt;
+    const auto val = doc.object().toVariantMap().value("phase_c_checkpoint_height");
     bool ok = false;
     const auto cp = val.toULongLong(&ok);
     if (!ok)
@@ -765,6 +791,48 @@ void Controller::persistPhaseBManifest(const QString &state, const std::optional
     const auto json = QJsonDocument::fromVariant(toWrite).toJson(QJsonDocument::Indented);
     if (sf.write(json) != json.size() || !sf.commit()) {
         Warning() << "Unable to persist Phase B manifest: " << sf.fileName() << ": " << sf.errorString();
+    }
+}
+
+void Controller::persistPhaseCManifest(const QString &state, const std::optional<unsigned> checkpointHeight,
+                                       const bool phaseCReady, const bool forceWrite)
+{
+    QVariantMap existing;
+    {
+        QFile file(phaseCManifestPath());
+        if (file.exists() && file.open(QIODevice::ReadOnly)) {
+            QJsonParseError err;
+            const auto doc = QJsonDocument::fromJson(file.readAll(), &err);
+            if (err.error == QJsonParseError::NoError && doc.isObject())
+                existing = doc.toVariant().toMap();
+        }
+    }
+
+    QVariantMap toWrite = existing;
+    toWrite["schema_version"] = kPhaseManifestSchemaVersion;
+    toWrite["phase"] = "C";
+    toWrite["state"] = state;
+    toWrite["phase_c_ready"] = phaseCReady;
+    if (checkpointHeight.has_value())
+        toWrite["phase_c_checkpoint_height"] = qulonglong(*checkpointHeight);
+    if (storage) {
+        const auto tip = storage->latestTip().first;
+        if (tip >= 0)
+            toWrite["storage_tip_height"] = qlonglong(tip);
+    }
+    toWrite["updated_at_utc"] = QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
+
+    if (!forceWrite && existing == toWrite)
+        return;
+
+    QSaveFile sf(phaseCManifestPath());
+    if (!sf.open(QIODevice::WriteOnly | QIODevice::Text)) {
+        Warning() << "Unable to open Phase C manifest for writing: " << sf.fileName() << ": " << sf.errorString();
+        return;
+    }
+    const auto json = QJsonDocument::fromVariant(toWrite).toJson(QJsonDocument::Indented);
+    if (sf.write(json) != json.size() || !sf.commit()) {
+        Warning() << "Unable to persist Phase C manifest: " << sf.fileName() << ": " << sf.errorString();
     }
 }
 
@@ -1686,6 +1754,11 @@ bool Controller::runPhaseBProgressivePipeline(const QString &trigger, const bool
 
     const bool phaseBPartial = runGenOk || mergeOk || ingestOk;
     const bool phaseBReadyNow = ingestOk && phaseBCp.has_value();
+    if (phaseBReadyNow && storage->isPhaseCReady()) {
+        storage->setPhaseCReady(false);
+        persistPhaseCManifest(kPhaseManifestStateCBootstrap, phaseBCp, false, true);
+        Log() << "Phase C reset: cleared PHASE_C_READY because Phase B rebuilt indexing inputs.";
+    }
     if (phaseBReadyNow && !storage->isPhaseBReady()) {
         storage->setPhaseBReady(true);
         Log() << "Phase B transition: " << kPhaseManifestStateBReady;
@@ -1704,6 +1777,43 @@ bool Controller::runPhaseBProgressivePipeline(const QString &trigger, const bool
                           runRecords, runFiles, mergedRecords, mergedFiles,
                           ingestedRecords, ingestedFiles,
                           segFileCount, segTotalBytes, segMaxMtimeUtc, true);
+    if (phaseBReadyNow)
+        runPhaseCProgressivePipeline(QStringLiteral("phase-b-ready"));
+    return true;
+}
+
+bool Controller::runPhaseCProgressivePipeline(const QString &trigger)
+{
+    if (!storage || options->progressiveBootMode != Options::ProgressiveBootMode::Progressive)
+        return false;
+    if (!storage->isPhaseBReady() || storage->isPhaseCReady())
+        return false;
+
+    std::optional<unsigned> checkpoint;
+    if (const auto tip = storage->latestTip().first; tip >= 0)
+        checkpoint = unsigned(tip);
+    else if (const auto priorC = phaseCManifestCheckpointHeight(); priorC.has_value())
+        checkpoint = priorC;
+    else
+        checkpoint = phaseBManifestCheckpointHeight();
+
+    Log() << "Phase C start trigger: " << trigger;
+    Log() << "Phase C strict replay: Phase B is ready, enabling deterministic strict catch-up for spend-state parity.";
+    persistPhaseCManifest(kPhaseManifestStateCRunning, checkpoint, false, true);
+    return true;
+}
+
+bool Controller::maybeTransitionToPhaseCReady(const unsigned checkpointHeight, const QStringView trigger)
+{
+    if (!storage || options->progressiveBootMode != Options::ProgressiveBootMode::Progressive)
+        return false;
+    if (!storage->isPhaseBReady() || storage->isPhaseCReady())
+        return false;
+    storage->setPhaseCReady(true);
+    persistPhaseCManifest(kPhaseManifestStateCReady, checkpointHeight, true, true);
+    Log() << "Phase C transition: " << kPhaseManifestStateCReady
+          << " (checkpoint=" << checkpointHeight
+          << ", trigger=" << trigger.toString() << ")";
     return true;
 }
 
@@ -2037,11 +2147,11 @@ std::optional<unsigned> Controller::recoverPhaseBCheckpointFromSegments(quint64 
 
 bool Controller::shouldUseProgressivePhaseAFastPath() const
 {
-    // In progressive boot mode we must stay on the progressive capture path and never
-    // fall back to strict addBlock replay, because strict index tables may be absent.
-    // This keeps new-tip ingestion append-only while later phases build richer indexes.
+    // Progressive Phase A append-only capture runs until PHASE_B_READY. Once Phase B is ready,
+    // progressive mode must switch back to strict replay to build Phase C spend-state indexes.
     return options->progressiveBootMode == Options::ProgressiveBootMode::Progressive
-           && bool(storage);
+           && bool(storage)
+           && !storage->isPhaseBReady();
 }
 
 bool Controller::isProgressivePhaseACaughtUpTo(const int daemonTipHeight) const
@@ -2689,10 +2799,12 @@ void Controller::startup()
     persistPhaseAManifest(startupState, startupCheckpoint, phaseAReady, true);
 
     bool phaseBReady = storage->isPhaseBReady();
+    bool phaseCReady = storage->isPhaseCReady();
     if (options->progressiveBootMode == Options::ProgressiveBootMode::Progressive) {
         if (phaseAReady && !phaseBReady) {
             runPhaseBProgressivePipeline(QStringLiteral("startup"), false);
             phaseBReady = storage->isPhaseBReady();
+            phaseCReady = storage->isPhaseCReady();
         } else if (phaseBReady) {
             const auto tip = storage->latestTip().first;
             persistPhaseBManifest(kPhaseManifestStateBReady,
@@ -2701,11 +2813,25 @@ void Controller::startup()
                                   std::nullopt, std::nullopt, std::nullopt, std::nullopt,
                                   std::nullopt, std::nullopt, true);
         }
+        if (!phaseBReady && phaseCReady) {
+            storage->setPhaseCReady(false);
+            persistPhaseCManifest(kPhaseManifestStateCBootstrap, std::nullopt, false, true);
+            phaseCReady = false;
+        }
+        if (phaseBReady && !phaseCReady)
+            runPhaseCProgressivePipeline(QStringLiteral("startup"));
+        else if (phaseCReady) {
+            const auto tip = storage->latestTip().first;
+            persistPhaseCManifest(kPhaseManifestStateCReady,
+                                  tip >= 0 ? std::make_optional<unsigned>(unsigned(tip)) : phaseCManifestCheckpointHeight(),
+                                  true, true);
+        }
     }
 
     Log() << "Progressive boot mode: " << options->progressiveBootModeString()
           << ", PHASE_A_READY=" << storage->isPhaseAReady()
-          << ", PHASE_B_READY=" << storage->isPhaseBReady();
+          << ", PHASE_B_READY=" << storage->isPhaseBReady()
+          << ", PHASE_C_READY=" << storage->isPhaseCReady();
 
     // check that the coin from DB is known and supported
     {
@@ -4031,6 +4157,7 @@ void Controller::process(bool beSilentIfUpToDate)
                             emit upToDate();
                             emit newHeader(unsigned(tip), tipHeader);
                         }
+                        maybeTransitionToPhaseCReady(unsigned(tip), QStringLiteral("tip-already-synced"));
                         sm->state = State::SynchMempool; // now, move on to synch mempool
                     } else {
                         // bitcoind is in IBD (we will keep polling to see if it made progress)
@@ -4052,7 +4179,7 @@ void Controller::process(bool beSilentIfUpToDate)
                 process_DoUndoAndRetry(); // attempt to undo 1 block and try again.
                 return;
             } else {
-                if (isProgressivePhaseACaughtUpTo(sm->ht)) {
+                if (shouldUseProgressivePhaseAFastPath() && isProgressivePhaseACaughtUpTo(sm->ht)) {
                     // In progressive mode, Phase A capture can be at tip even when storage->latestTip() is not.
                     // Mark readiness and avoid re-running the strict addBlock path in a tight loop.
                     if (!storage->isPhaseAReady())
@@ -4196,6 +4323,8 @@ void Controller::process(bool beSilentIfUpToDate)
                 sm->dlResults.clear();
                 sm->dlResultsApproxBytes.store(0u, std::memory_order_relaxed);
                 runPhaseBProgressivePipeline(QStringLiteral("phase-a-complete"), true);
+            } else {
+                maybeTransitionToPhaseCReady(sm->endHeight, QStringLiteral("strict-replay-catchup"));
             }
         }
         {
@@ -4778,7 +4907,10 @@ auto Controller::stats() const -> Stats
         { "mode", options->progressiveBootModeString() },
         { "PHASE_A_READY", storage->isPhaseAReady() },
         { "PHASE_B_READY", storage->isPhaseBReady() },
+        { "PHASE_C_READY", storage->isPhaseCReady() },
         { "phase_manifest", phaseAManifestSnapshot() },
+        { "phase_b_checkpoint_height", phaseBManifestCheckpointHeight().has_value() ? QVariant(*phaseBManifestCheckpointHeight()) : QVariant() },
+        { "phase_c_checkpoint_height", phaseCManifestCheckpointHeight().has_value() ? QVariant(*phaseCManifestCheckpointHeight()) : QVariant() },
     };
     if (sm) {
         QVariantMap m2;
