@@ -801,10 +801,16 @@ This checklist is the build order for the first production implementation.
   - in `progressive` mode before `PHASE_A_READY`, block processing uses append-only capture (skips strict `storage->addBlock` path)
   - download base can resume from manifest checkpoint (`phase_a_checkpoint_height`) to avoid reprocessing loops
 - [ ] Implement fixed memory pools and global watermark backpressure.
+  - [x] add adaptive backlog throttling for progressive Phase A based on:
+    - segment flush pressure (`flush()` latency tiers)
+    - approximate in-memory backlog bytes (`dlResultsApproxBytes`)
+  - [x] expose queue pressure in stats (`BackLog.approxQueuedBytes`)
+  - [ ] fixed allocator pools/arenas and hard global watermark enforcement still pending
 - [x] Implement large chunked segment writes and checkpoint cadence.
   - [x] keep active segment file open for streaming append
   - [x] periodic flush cadence (`kPhaseAFlushEveryBytes`)
   - [x] flush-before-manifest-checkpoint writes
+  - [x] adaptive downloader throttle/backlog-cap reacts to flush pressure to stabilize sustained capture
 - [x] Implement startup recovery/truncate to last valid Phase A frame.
   - [x] active segment recovery validates frame CRC and truncates partial/corrupt tail
 - [ ] Implement full crash-safe truncate/replay from last durable frame (including multi-segment rollover).

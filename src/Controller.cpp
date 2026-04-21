@@ -53,6 +53,7 @@
 #include <mutex>
 #include <optional>
 #include <tuple>
+#include <type_traits>
 #include <unordered_set>
 
 namespace {
@@ -68,6 +69,12 @@ constexpr quint32 kPhaseAFrameMagic = 0x50414631u; // "PAF1"
 constexpr quint32 kPhaseAFrameVersion = 1u;
 constexpr quint64 kPhaseAFlushEveryBytes = 16ull * 1024ull * 1024ull; // 16 MiB
 constexpr quint64 kPhaseASegmentMaxBytes = 512ull * 1024ull * 1024ull; // 512 MiB per segment
+constexpr unsigned kPhaseAAdaptiveBacklogCapHighPressure = 96u;
+constexpr unsigned kPhaseAAdaptiveBacklogCapMediumPressure = 160u;
+constexpr unsigned kPhaseAAdaptiveExtraThrottleHighPressureMsec = 40u;
+constexpr unsigned kPhaseAAdaptiveExtraThrottleMediumPressureMsec = 20u;
+constexpr size_t kPhaseAProgressiveBacklogSoftBytes = 512ull * 1024ull * 1024ull; // 512 MiB
+constexpr size_t kPhaseAProgressiveBacklogHardBytes = 768ull * 1024ull * 1024ull; // 768 MiB
 
 std::optional<quint32> parsePhaseASegmentIndex(const QString &fileName)
 {
@@ -423,10 +430,28 @@ bool Controller::flushPhaseASegmentCaptureFile()
         phaseASegmentCapture.bytesSinceLastFlush = 0;
         return true;
     }
+    const double t0 = Util::getTimeSecs();
     if (!phaseASegmentCapture.activeFile->flush()) {
         Warning() << "Unable to flush Phase A segment file: " << phaseASegmentCapture.activeFile->fileName()
                   << ": " << phaseASegmentCapture.activeFile->errorString();
         return false;
+    }
+    const auto flushMsec = unsigned(std::max(0.0, (Util::getTimeSecs() - t0) * 1000.0));
+    if (shouldUseProgressivePhaseAFastPath()) {
+        // Adaptive backpressure for the download workers while Phase A is in append-only capture mode.
+        if (flushMsec >= 250u) {
+            phaseAAdaptiveBacklogCap.store(kPhaseAAdaptiveBacklogCapHighPressure, std::memory_order_relaxed);
+            phaseAAdaptiveExtraThrottleMsec.store(kPhaseAAdaptiveExtraThrottleHighPressureMsec, std::memory_order_relaxed);
+        } else if (flushMsec >= 120u) {
+            phaseAAdaptiveBacklogCap.store(kPhaseAAdaptiveBacklogCapMediumPressure, std::memory_order_relaxed);
+            phaseAAdaptiveExtraThrottleMsec.store(kPhaseAAdaptiveExtraThrottleMediumPressureMsec, std::memory_order_relaxed);
+        } else {
+            phaseAAdaptiveBacklogCap.store(0u, std::memory_order_relaxed);
+            phaseAAdaptiveExtraThrottleMsec.store(0u, std::memory_order_relaxed);
+        }
+    } else {
+        phaseAAdaptiveBacklogCap.store(0u, std::memory_order_relaxed);
+        phaseAAdaptiveExtraThrottleMsec.store(0u, std::memory_order_relaxed);
     }
     phaseASegmentCapture.bytesSinceLastFlush = 0;
     return true;
@@ -435,6 +460,8 @@ bool Controller::flushPhaseASegmentCaptureFile()
 bool Controller::initPhaseASegmentCapture()
 {
     phaseASegmentCapture = {};
+    phaseAAdaptiveExtraThrottleMsec.store(0u, std::memory_order_relaxed);
+    phaseAAdaptiveBacklogCap.store(0u, std::memory_order_relaxed);
     QDir dir;
     if (!dir.mkpath(phaseASegmentDirPath())) {
         Warning() << "Unable to create Phase A segment directory: " << phaseASegmentDirPath();
@@ -814,6 +841,8 @@ void Controller::on_coinDetected(const BTC::Coin detectedtype)
 void Controller::cleanup()
 {
     stopFlag = true;
+    phaseAAdaptiveExtraThrottleMsec.store(0u, std::memory_order_relaxed);
+    phaseAAdaptiveBacklogCap.store(0u, std::memory_order_relaxed);
     if (!flushPhaseASegmentCaptureFile())
         Warning() << "Phase A segment flush failed during cleanup";
     phaseASegmentCapture.activeFile.reset();
@@ -1285,6 +1314,7 @@ struct Controller::StateMachine
     BTC::Net net = BTC::Net::Invalid;  ///< This gets set by calls to getblockchaininfo by parsing the "chain" in the resulting dict
 
     robin_hood::unordered_map<unsigned, VarDLTaskResult> dlResults; // mapping of height -> variant[PreProcessedBlock|RpaOnlyModeDataPtr] (we use robin_hood because it's faster for frequent updates)
+    std::atomic_size_t dlResultsApproxBytes = 0; // coarse estimate of queued in-memory payload size
     unsigned startheight = 0, ///< the height we started at
              endHeight = 0; ///< the final (inclusive) block height we expect to receive to pronounce the synch done
 
@@ -1328,6 +1358,8 @@ unsigned Controller::downloadTaskRecommendedThrottleTimeMsec(unsigned bnum) cons
 {
     std::shared_lock g(smLock); // this lock guarantees that 'sm' won't be deleted from underneath us
     if (sm) {
+        const bool progressivePhaseA = options->progressiveBootMode == Options::ProgressiveBootMode::Progressive
+                                       && !storage->isPhaseAReady();
         int maxBackLog = 1000; // <--- TODO: have this be a more dynamic value based on current average blocksize.
         if (sm->net == BTC::Net::MainNet) {
             // mainnet
@@ -1346,13 +1378,33 @@ unsigned Controller::downloadTaskRecommendedThrottleTimeMsec(unsigned bnum) cons
                 maxBackLog = isSegWitCoin() ? 250 : 100;
         }
 
+        if (progressivePhaseA) {
+            if (const auto cap = phaseAAdaptiveBacklogCap.load(std::memory_order_relaxed); cap > 0u)
+                maxBackLog = std::min(maxBackLog, int(cap));
+        }
+
+        const auto approxBacklogBytes = sm->dlResultsApproxBytes.load(std::memory_order_relaxed);
+        unsigned bytesBackoff = 0;
+        if (progressivePhaseA) {
+            if (approxBacklogBytes >= kPhaseAProgressiveBacklogHardBytes)
+                bytesBackoff = 75u;
+            else if (approxBacklogBytes >= kPhaseAProgressiveBacklogSoftBytes)
+                bytesBackoff = 35u;
+        }
+
         const int diff = int(bnum) - int(sm->dlResultsHtNext.load()); // note: dlResultsHtNext is not guarded by the lock but it is an atomic value, so that's fine.
+        unsigned countBackoff = 0;
         if ( diff > maxBackLog ) {
             // Make the backoff time be from 10ms to 50ms, depending on how far in the future this block height is from
             // what we are processing.  The hope is that this enforces some order on future block arrivals and also
             // prevents excessive polling for blocks that are too far ahead of us.
-            return std::min(10u + 5u*unsigned(diff - maxBackLog - 1), 50u); // TODO: also have this be tuneable
+            countBackoff = std::min(10u + 5u*unsigned(diff - maxBackLog - 1), 50u); // TODO: also have this be tuneable
         }
+        unsigned backoff = std::max(bytesBackoff, countBackoff);
+        if (progressivePhaseA && backoff > 0u)
+            backoff += phaseAAdaptiveExtraThrottleMsec.load(std::memory_order_relaxed);
+        if (backoff > 0u)
+            return backoff;
     }
     return 0u;
 }
@@ -1946,6 +1998,20 @@ void Controller::on_Poll(std::optional<std::pair<ZmqTopic, QByteArray>> zmqNotif
 template <typename T>
 void Controller::on_putCommon(CtlTask *task, const T &p, const int expectedState, const QString &expectedStateName)
 {
+    const auto estimateBytes = [](const auto &ptr) -> size_t {
+        using PtrT = std::decay_t<decltype(ptr)>;
+        if (!ptr)
+            return 0;
+        if constexpr (std::is_same_v<PtrT, PreProcessedBlockPtr>) {
+            const size_t est = ptr->estimatedThisSizeBytes ? ptr->estimatedThisSizeBytes : ptr->sizeBytes;
+            return std::max<size_t>(est, ptr->sizeBytes);
+        } else if constexpr (std::is_same_v<PtrT, RpaOnlyModeDataPtr>) {
+            return size_t(ptr->serializedPrefixTable.size()) + sizeof(*ptr) + ptr->rawBlockSizeBytes;
+        } else {
+            return 0;
+        }
+    };
+
     if (!sm || isTaskDeleted(task) || sm->state == StateMachine::State::Failure || stopFlag) {
         DebugM("Ignoring block ", p->height, " for now-defunct task");
         return;
@@ -1954,7 +2020,15 @@ void Controller::on_putCommon(CtlTask *task, const T &p, const int expectedState
                expectedStateName, "\" (", int(expectedState), ") but rather is: \"", sm->stateStr(), "\" (", int(sm->state), ")");
         return;
     }
+    if (auto it = sm->dlResults.find(p->height); it != sm->dlResults.end()) {
+        const size_t oldBytes = std::visit(Overloaded{
+            [&](const PreProcessedBlockPtr &ppb) { return estimateBytes(ppb); },
+            [&](const RpaOnlyModeDataPtr &romd) { return estimateBytes(romd); },
+        }, it->second);
+        sm->dlResultsApproxBytes.fetch_sub(oldBytes, std::memory_order_relaxed);
+    }
     sm->dlResults[p->height] = p;
+    sm->dlResultsApproxBytes.fetch_add(estimateBytes(p), std::memory_order_relaxed);
     process_DownloadingBlocks();
 }
 
@@ -2034,9 +2108,27 @@ void Controller::process_DownloadingBlocks()
     unsigned ct [[maybe_unused]] = 0;
 
     bool isRpa = false;
+    const auto estimateQueuedBytes = [](const auto &ptr) -> size_t {
+        using PtrT = std::decay_t<decltype(ptr)>;
+        if (!ptr)
+            return 0;
+        if constexpr (std::is_same_v<PtrT, PreProcessedBlockPtr>) {
+            const size_t est = ptr->estimatedThisSizeBytes ? ptr->estimatedThisSizeBytes : ptr->sizeBytes;
+            return std::max<size_t>(est, ptr->sizeBytes);
+        } else if constexpr (std::is_same_v<PtrT, RpaOnlyModeDataPtr>) {
+            return size_t(ptr->serializedPrefixTable.size()) + sizeof(*ptr) + ptr->rawBlockSizeBytes;
+        } else {
+            return 0;
+        }
+    };
 
     for (auto it = sm->dlResults.find(sm->dlResultsHtNext); it != sm->dlResults.end() && !stopFlag; it = sm->dlResults.find(sm->dlResultsHtNext)) {
         auto varDlResult = std::move(it->second);
+        const size_t releasedBytes = std::visit(Overloaded{
+            [&](const PreProcessedBlockPtr &ppb) { return estimateQueuedBytes(ppb); },
+            [&](const RpaOnlyModeDataPtr &romd) { return estimateQueuedBytes(romd); },
+        }, varDlResult);
+        sm->dlResultsApproxBytes.fetch_sub(releasedBytes, std::memory_order_relaxed);
         ++sm->dlResultsHtNext;
         sm->dlResults.erase(it); // remove immediately from q
         const bool ok =
@@ -2259,6 +2351,7 @@ auto Controller::stats() const -> Stats
         if (backlogBlocks) {
             QVariantMap m3;
             m3["numBlocks"] = qulonglong(backlogBlocks);
+            m3["approxQueuedBytes"] = QString("%1 MB").arg(QString::number(double(sm->dlResultsApproxBytes.load(std::memory_order_relaxed)) / 1e6, 'f', 3));
             size_t backlogBytes = 0, backlogTxs = 0, backlogInMemoryBytes = 0;
             for (const auto & [height, varResult] : sm->dlResults) {
                 std::visit(Overloaded{

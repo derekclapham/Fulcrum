@@ -252,6 +252,8 @@ private:
         quint64 bytesSinceLastFlush = 0;
         std::unique_ptr<QFile> activeFile;
     } phaseASegmentCapture;
+    std::atomic_uint phaseAAdaptiveExtraThrottleMsec = 0;
+    std::atomic_uint phaseAAdaptiveBacklogCap = 0; // 0 => disabled
 
     /// Stores ZMQ notification state for "hashblock" and "hashtx" ZMQ topics from remote bitcoind.
     struct ZmqPvt {
