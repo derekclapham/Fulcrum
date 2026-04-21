@@ -800,6 +800,9 @@ This checklist is the build order for the first production implementation.
 
 - [ ] Implement central orchestrator for monotonic transitions `A -> B -> C -> D`.
 - [ ] Implement restart resume logic from durable checkpoints.
+  - [x] Phase A startup now replays all durable segment artifacts (`segment-*.paseg` and `segment-shard-*.paseg`),
+    truncates partial/corrupt tails, and reconciles `phase_a_checkpoint_height` before block download resumes.
+  - [ ] Phase B/C restart cursors and rewind semantics are still pending.
 - [ ] Implement reorg rewind/replay hooks across phase cursors.
 - [ ] Add transition audit logs and state-change metrics.
 
@@ -837,13 +840,15 @@ This checklist is the build order for the first production implementation.
   - [ ] adaptive downloader throttle/backlog-cap tied to flush pressure is not active in the current stable path
 - [x] Implement startup recovery/truncate to last valid Phase A frame.
   - [x] active segment recovery validates frame CRC and truncates partial/corrupt tail
-- [ ] Implement full crash-safe truncate/replay from last durable frame (including multi-segment rollover).
+- [x] Implement full crash-safe truncate/replay from last durable frame (including multi-segment rollover) for Phase A capture artifacts.
   - [x] segment rollover implemented
-  - [ ] full multi-segment replay orchestration still pending
+  - [x] startup recovery now scans/truncates all segment artifacts and reconstructs contiguous checkpoint progress
+  - [x] startup emits recovery progress logs (scan start, per-file progress, overall progress/ETA, and gap diagnostics)
 - [ ] Validate `PHASE_A_READY` transition and replay determinism.
   - [x] `PHASE_A_READY` transition now persists durable manifest state (`state=PHASE_A_READY`) at download completion.
   - [x] progressive mode avoids strict re-download loops once capture checkpoint is at tip
   - [x] progressive serving can start once `PHASE_A_READY` is reached (without waiting for strict DB tip)
+  - [x] startup checkpoint reconciliation now explicitly logs manifest checkpoint changes after replay (old -> recovered)
   - [x] regression checkpoint captured on 2026-04-21 with rollback to stable downloader path before further optimization work
 
 ### F. Phase B Implementation (History Build)
@@ -901,7 +906,11 @@ This checklist is the build order for the first production implementation.
 ### J. Benchmark Harness and Validation
 
 - [ ] Implement standardized benchmark runner matching Section 5.5 protocol.
-- [ ] Capture required metrics and produce comparable summaries (median-focused).
+- [x] Implement standardized benchmark runner matching Section 5.5 protocol.
+  - [x] `btc-node` now includes `make fulcrum-bench <folder-or-path>` for timed, repeatable benchmark captures.
+  - [x] `btc-node` now includes `make fulcrum-bench-compare <baseline> <test>` for aggregate comparison across runs.
+- [x] Capture required metrics and produce comparable summaries (median-focused).
+  - [x] benchmark metadata captures window throughput (`blocks_per_sec`) and logged throughput summaries.
 - [ ] Add crash/restart fault-injection tests per phase.
 - [ ] Add reorg fault-injection tests for B and C.
 - [ ] Add long-run (24h+) maintenance stability test with Phase D active.

@@ -234,6 +234,7 @@ private:
                                bool forceWrite = false);
     QVariantMap phaseAManifestSnapshot() const;
     std::optional<unsigned> phaseAManifestCheckpointHeight() const;
+    std::optional<unsigned> recoverPhaseACheckpointFromSegments();
     bool shouldUseProgressivePhaseAFastPath() const;
     bool isProgressivePhaseACaughtUpTo(int daemonTipHeight) const;
     mutable std::mutex phaseAManifestMut;
