@@ -33,6 +33,13 @@
 #include "bitcoin/transaction.h"
 #include "robin_hood/robin_hood.h"
 
+#include <QDateTime>
+#include <QDir>
+#include <QFile>
+#include <QJsonDocument>
+#include <QJsonParseError>
+#include <QSaveFile>
+
 #include <algorithm>
 #include <cassert>
 #include <cmath>
@@ -45,6 +52,15 @@
 #include <tuple>
 #include <unordered_set>
 
+namespace {
+constexpr int kPhaseManifestSchemaVersion = 1;
+const QString kPhaseManifestFileName = QStringLiteral("phase_manifest.json");
+const QString kPhaseManifestStateBootstrap = QStringLiteral("BOOTSTRAP");
+const QString kPhaseManifestStateRunning = QStringLiteral("A_RUNNING");
+const QString kPhaseManifestStateReady = QStringLiteral("PHASE_A_READY");
+constexpr unsigned kPhaseManifestCheckpointInterval = 1000;
+} // namespace
+
 
 Controller::Controller(const std::shared_ptr<const Options> &o, const SSLCertMonitor *certMon)
     : Mgr(nullptr), polltimeMS(int(o->pollTimeSecs * 1e3)), options(o), sslCertMonitor(certMon)
@@ -54,6 +70,119 @@ Controller::Controller(const std::shared_ptr<const Options> &o, const SSLCertMon
 }
 
 Controller::~Controller() { DebugM(__func__); cleanup(); }
+
+QString Controller::phaseAManifestPath() const
+{
+    return options->datadir + QDir::separator() + kPhaseManifestFileName;
+}
+
+QVariantMap Controller::phaseAManifestSnapshot() const
+{
+    std::lock_guard g(phaseAManifestMut);
+    return phaseAManifestCache;
+}
+
+void Controller::loadPhaseAManifestFromDisk()
+{
+    QVariantMap manifest{
+        { "schema_version", kPhaseManifestSchemaVersion },
+        { "phase", "A" },
+        { "state", kPhaseManifestStateBootstrap },
+        { "phase_a_ready", false },
+    };
+    const QString path = phaseAManifestPath();
+    if (QFile::exists(path)) {
+        QFile file(path);
+        if (file.open(QIODevice::ReadOnly)) {
+            QJsonParseError err;
+            const auto doc = QJsonDocument::fromJson(file.readAll(), &err);
+            if (err.error == QJsonParseError::NoError && doc.isObject()) {
+                manifest = doc.toVariant().toMap();
+            } else {
+                Warning() << "Unable to parse " << path << ": " << err.errorString()
+                          << ". Re-initializing progressive phase manifest.";
+            }
+        } else {
+            Warning() << "Unable to read " << path << ": " << file.errorString()
+                      << ". Re-initializing progressive phase manifest.";
+        }
+    }
+
+    if (!manifest.contains("schema_version"))
+        manifest["schema_version"] = kPhaseManifestSchemaVersion;
+    if (!manifest.contains("phase"))
+        manifest["phase"] = "A";
+    if (!manifest.contains("state"))
+        manifest["state"] = kPhaseManifestStateBootstrap;
+    if (!manifest.contains("phase_a_ready"))
+        manifest["phase_a_ready"] = false;
+
+    // Reconcile with DB tip and durable readiness markers (DB remains source of truth).
+    const auto tip = storage->latestTip().first;
+    if (const auto cp = manifest.value("phase_a_checkpoint_height").toLongLong();
+        tip >= 0 && cp > tip) {
+        manifest["phase_a_checkpoint_height"] = qlonglong(tip);
+    }
+    const bool phaseAReady = storage->isPhaseAReady();
+    manifest["phase_a_ready"] = phaseAReady;
+    if (phaseAReady) {
+        manifest["state"] = kPhaseManifestStateReady;
+        if (tip >= 0)
+            manifest["phase_a_checkpoint_height"] = qlonglong(tip);
+    }
+
+    std::lock_guard g(phaseAManifestMut);
+    phaseAManifestCache = std::move(manifest);
+}
+
+void Controller::persistPhaseAManifest(const QString &state, const std::optional<unsigned> checkpointHeight,
+                                       const bool phaseAReady, const bool forceWrite)
+{
+    QVariantMap toWrite;
+    {
+        std::lock_guard g(phaseAManifestMut);
+        toWrite = phaseAManifestCache;
+    }
+    if (toWrite.isEmpty()) {
+        toWrite = QVariantMap{
+            { "schema_version", kPhaseManifestSchemaVersion },
+            { "phase", "A" },
+        };
+    }
+    toWrite["schema_version"] = kPhaseManifestSchemaVersion;
+    toWrite["phase"] = "A";
+    toWrite["state"] = state;
+    toWrite["phase_a_ready"] = phaseAReady;
+    if (checkpointHeight.has_value())
+        toWrite["phase_a_checkpoint_height"] = qulonglong(*checkpointHeight);
+    const auto tip = storage ? storage->latestTip().first : -1;
+    if (tip >= 0)
+        toWrite["storage_tip_height"] = qlonglong(tip);
+    toWrite["updated_at_utc"] = QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
+
+    QVariantMap oldCache;
+    {
+        std::lock_guard g(phaseAManifestMut);
+        oldCache = phaseAManifestCache;
+    }
+    if (!forceWrite && oldCache == toWrite)
+        return;
+
+    QSaveFile sf(phaseAManifestPath());
+    if (!sf.open(QIODevice::WriteOnly | QIODevice::Text)) {
+        Warning() << "Unable to open phase manifest for writing: " << sf.fileName() << ": " << sf.errorString();
+        return;
+    }
+    const auto json = QJsonDocument::fromVariant(toWrite).toJson(QJsonDocument::Indented);
+    if (sf.write(json) != json.size() || !sf.commit()) {
+        Warning() << "Unable to persist phase manifest: " << sf.fileName() << ": " << sf.errorString();
+        return;
+    }
+    {
+        std::lock_guard g(phaseAManifestMut);
+        phaseAManifestCache = std::move(toWrite);
+    }
+}
 
 void Controller::startup()
 {
@@ -70,6 +199,11 @@ void Controller::startup()
     conns += connect(storage.get(), &Storage::dbSuccessfullyOpened, this, &Controller::dbSuccessfullyOpened, Qt::DirectConnection);
 
     storage->startup(); // may throw here
+    loadPhaseAManifestFromDisk();
+    const auto startupTip = storage->latestTip().first;
+    persistPhaseAManifest(storage->isPhaseAReady() ? kPhaseManifestStateReady : kPhaseManifestStateBootstrap,
+                          startupTip >= 0 ? std::make_optional<unsigned>(unsigned(startupTip)) : std::nullopt,
+                          storage->isPhaseAReady(), true);
 
     Log() << "Progressive boot mode: " << options->progressiveBootModeString()
           << ", PHASE_A_READY=" << storage->isPhaseAReady()
@@ -1229,6 +1363,11 @@ void Controller::process(bool beSilentIfUpToDate)
         const size_t base = size_t(storage->latestTip().first+1);
         const size_t num = size_t(sm->ht+1) - base;
         FatalAssert(num > 0, "Cannot download 0 blocks! FIXME!"); // more paranoia
+        if (!storage->isPhaseAReady()) {
+            persistPhaseAManifest(kPhaseManifestStateRunning,
+                                  base > 0 ? std::make_optional<unsigned>(unsigned(base - 1)) : std::make_optional<unsigned>(0u),
+                                  false);
+        }
         const size_t nTasks = qMin(num, sm->DL_CONCURRENCY);
         sm->lastProgTs = Util::getTimeSecs();
         sm->dlResultsHtNext = sm->startheight = unsigned(base);
@@ -1255,6 +1394,7 @@ void Controller::process(bool beSilentIfUpToDate)
             // Marker for "Phase A" readiness: chain block processing has completed at least once.
             if (!storage->isPhaseAReady())
                 storage->setPhaseAReady(true);
+            persistPhaseAManifest(kPhaseManifestStateReady, sm->endHeight, true, true);
         }
         {
             std::lock_guard g(smLock);
@@ -1518,6 +1658,9 @@ void Controller::process_PrintProgress(const QString &verb, unsigned height, siz
         // update/reset ts and counters
         sm->lastProgTs = now;
         sm->nProgBytes = sm->nProgBlocks = sm->nProgTx = sm->nProgIOs = sm->nProgSH = 0;
+        if (!showRateBytes && !storage->isPhaseAReady() && !(height % kPhaseManifestCheckpointInterval)) {
+            persistPhaseAManifest(kPhaseManifestStateRunning, height, false);
+        }
     }
 }
 
@@ -1719,6 +1862,7 @@ auto Controller::stats() const -> Stats
         { "mode", options->progressiveBootModeString() },
         { "PHASE_A_READY", storage->isPhaseAReady() },
         { "PHASE_B_READY", storage->isPhaseBReady() },
+        { "phase_manifest", phaseAManifestSnapshot() },
     };
     if (sm) {
         QVariantMap m2;

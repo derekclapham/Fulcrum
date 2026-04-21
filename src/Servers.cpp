@@ -443,25 +443,9 @@ ServerBase::ProgressiveReadiness ServerBase::requiredReadinessForMethod(QStringV
     using PR = ProgressiveReadiness;
     if (method.startsWith(u"server."))
         return PR::Bootstrap;
-    if (method == u"blockchain.block.header" || method == u"blockchain.block.headers"
-        || method == u"blockchain.header.get" || method == u"blockchain.headers.get_tip"
-        || method == u"blockchain.headers.subscribe" || method == u"blockchain.headers.unsubscribe"
-        || method == u"blockchain.estimatefee" || method == u"blockchain.relayfee"
-        || method == u"mempool.get_fee_histogram" || method == u"mempool.get_info"
-        || method == u"daemon.passthrough"
-        || method.startsWith(u"blockchain.transaction.dsproof.")
-        || method.startsWith(u"blockchain.transaction."))
-        return PR::PhaseAReady;
-    if (method == u"blockchain.scripthash.get_balance" || method == u"blockchain.scripthash.listunspent"
-        || method == u"blockchain.address.get_balance" || method == u"blockchain.address.listunspent"
-        || method == u"blockchain.utxo.get_info"
-        || method.startsWith(u"blockchain.rpa.")
-        || method.startsWith(u"blockchain.reusable."))
-        return PR::PhaseCReady;
-    if (method.startsWith(u"blockchain.scripthash.")
-        || method.startsWith(u"blockchain.address."))
-        return PR::PhaseBReady;
-    return PR::Bootstrap;
+    // Minimal progressive contract for Phase A completion:
+    // before PHASE_A_READY only lightweight server.* methods are available.
+    return PR::PhaseAReady;
 }
 
 QString ServerBase::buildMethodNotReadyMessage(QStringView method, const ProgressiveReadiness current,

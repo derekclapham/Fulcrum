@@ -770,7 +770,9 @@ This checklist is the build order for the first production implementation.
 
 ### C. Persistent Schema and Recovery
 
-- [ ] Freeze `phase_manifest` schema and versioning strategy.
+- [x] Freeze `phase_manifest` schema and versioning strategy.
+  - [x] initial v1 manifest persisted at `datadir/phase_manifest.json`
+  - [x] fields: `schema_version`, `phase`, `state`, `phase_a_checkpoint_height`, `phase_a_ready`, `storage_tip_height`, `updated_at_utc`
 - [ ] Freeze Phase A segment/frame schema and checksum model.
 - [ ] Freeze per-phase checkpoint marker schemas (A/B/C/D).
 - [x] Add persistent readiness markers in Meta DB for:
@@ -792,6 +794,7 @@ This checklist is the build order for the first production implementation.
 - [ ] Implement large chunked segment writes and checkpoint cadence.
 - [ ] Implement crash-safe truncate/replay from last durable frame.
 - [ ] Validate `PHASE_A_READY` transition and replay determinism.
+  - [x] `PHASE_A_READY` transition now persists durable manifest state (`state=PHASE_A_READY`) at download completion.
 
 ### F. Phase B Implementation (History Build)
 
@@ -830,6 +833,9 @@ This checklist is the build order for the first production implementation.
 - [x] Implement progressive-mode RPC readiness gate for the main Electrum server:
   - pre-ready calls now return `METHOD_NOT_READY` (`Code_App_MethodNotReady`)
   - payload includes `method`, `current_readiness`, `required_readiness` (JSON string in error message)
+  - current implementation intentionally uses a minimal contract while Phase A is in progress:
+    - `server.*` available at `BOOTSTRAP`
+    - all other Electrum methods require `PHASE_A_READY`
 - [ ] Implement full status API fields for readiness, phase, indexed coverage, and required readiness map.
   - [x] `Server` stats now expose `progressiveReadiness.current` and `progressiveReadiness.required_by_method`.
   - [ ] still pending: explicit `phase`, `phase_tip_height`, and `fully_indexed_height`.

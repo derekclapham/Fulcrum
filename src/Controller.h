@@ -31,6 +31,7 @@
 #include <functional> // for std::hash
 #include <iterator> // for std::size
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <tuple>
 #include <shared_mutex>
@@ -220,6 +221,15 @@ private:
 
     /// If --dump-sh was specified on CLI, this will execute at startup() time right after storage has been loaded. May throw.
     void dumpScriptHashes(const QString &fileName);
+
+    /// Progressive Phase A manifest/checkpoint helpers. The manifest lives in datadir/phase_manifest.json
+    QString phaseAManifestPath() const;
+    void loadPhaseAManifestFromDisk();
+    void persistPhaseAManifest(const QString &state, std::optional<unsigned> checkpointHeight, bool phaseAReady,
+                               bool forceWrite = false);
+    QVariantMap phaseAManifestSnapshot() const;
+    mutable std::mutex phaseAManifestMut;
+    QVariantMap phaseAManifestCache;
 
     /// Stores ZMQ notification state for "hashblock" and "hashtx" ZMQ topics from remote bitcoind.
     struct ZmqPvt {
