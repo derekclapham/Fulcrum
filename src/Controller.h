@@ -289,6 +289,9 @@ private:
                                std::optional<quint64> mergedFiles = std::nullopt,
                                std::optional<quint64> ingestedRecords = std::nullopt,
                                std::optional<quint64> ingestedFiles = std::nullopt,
+                               std::optional<quint64> phaseASegmentFiles = std::nullopt,
+                               std::optional<quint64> phaseASegmentBytes = std::nullopt,
+                               std::optional<qint64> phaseASegmentMaxMtimeUtc = std::nullopt,
                                bool forceWrite = false);
     std::optional<unsigned> recoverPhaseBCheckpointFromSegments(quint64 *framesProcessedOut = nullptr,
                                                                 quint64 *txHashesSeenOut = nullptr);
@@ -385,6 +388,8 @@ private:
         unsigned adaptivePressureLevel = 0u; // 0=low, 1=medium, 2=high
         int lastLoggedInFlightTarget = 0;
         unsigned lastBackpressureHeightLogged = std::numeric_limits<unsigned>::max();
+        unsigned lastDrainBlockedHeightLogged = std::numeric_limits<unsigned>::max();
+        qint64 lastDrainBlockedLogMsec = 0;
     } phaseAFastCapture;
     std::atomic_size_t phaseAFastCaptureQueuedBytesAtomic = 0u;
 
