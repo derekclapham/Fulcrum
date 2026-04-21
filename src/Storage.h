@@ -427,10 +427,13 @@ public:
     /// These map to keys in the Meta DB:
     /// - "PHASE_A_READY"
     /// - "PHASE_B_READY"
+    /// - "PHASE_C_READY"
     bool isPhaseAReady() const;
     bool isPhaseBReady() const;
+    bool isPhaseCReady() const;
     void setPhaseAReady(bool val = true);
     void setPhaseBReady(bool val = true);
+    void setPhaseCReady(bool val = true);
     struct PhaseBTxHashHeightRecord {
         QByteArray txHash;
         quint32 height = 0;
