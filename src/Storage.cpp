@@ -1564,6 +1564,8 @@ void Storage::openOrCreateDB(bool bulkLoad)
         topts.cache_index_and_filter_blocks_with_high_priority = true;
         topts.pin_l0_filter_and_index_blocks_in_cache = true;
         topts.optimize_filters_for_memory = true;
+        topts.format_version = 7;
+        topts.separate_key_value_in_data_block = true;
     };
 
     if constexpr (TWO_LEVEL_INDEX)

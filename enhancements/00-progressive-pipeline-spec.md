@@ -773,6 +773,9 @@ This checklist is the build order for the first production implementation.
   - readiness monotonicity break after restart
   - `PHASE_A_READY` slower than strict baseline by more than `10%`
   - foreground latency regression under Phase D defaults greater than `10%`
+  - any restart where `PHASE_B_READY` is reached but startup emits `PeerMgr cannot be started until we have a valid genesis hash`
+  - any restart where progressive path emits `txnum2txhash ... out of range` lookups for normal startup flow
+  - uncontrolled readiness-loop log spam (for example repeating identical “Phase A capture already at tip ...” every few seconds without state change)
 
 ### B. Readiness Contract Finalization
 
@@ -902,6 +905,10 @@ This checklist is the build order for the first production implementation.
   - [x] startup now emits explicit transition logs (`PHASE_B_PARTIAL` / `PHASE_B_READY`) based on stage completion
   - [x] `PHASE_B_READY` meta marker is set only after successful Phase B bulk ingest completion with checkpoint
   - [x] `phase_b_manifest.json` state now persists partial/ready state explicitly
+- [ ] Harden post-`PHASE_B_READY` startup invariants.
+  - [ ] `PeerMgr` startup must not fail due to missing genesis hash state once progressive startup reaches serving path.
+  - [ ] progressive startup must not issue txnum2txhash reads before required index state is available (or must gate those calls with deterministic readiness errors).
+  - [ ] tip-capture “already at tip” skip logs must be state-aware and rate-limited (single transition log + periodic summary, not high-frequency repeats).
 
 ### G. Phase C Implementation (Spend-State Correctness)
 
@@ -951,6 +958,9 @@ This checklist is the build order for the first production implementation.
 - [ ] Implement strict/progressive/dual endpoint behavior exactly as specified.
   - [x] progressive startup no longer requires strict indexed tip parity before exposing the server
   - [ ] full strict/progressive/dual endpoint matrix still pending
+- [ ] Enforce readiness-safe internal call paths during startup.
+  - [ ] no method path may issue txnum-dependent reads before the corresponding readiness/index guarantees are satisfied.
+  - [ ] readiness failures must surface as deterministic contract errors, not backend DB-range errors.
 - [ ] Add operator docs for startup, tuning, and recovery procedures.
 
 ### J. Benchmark Harness and Validation
@@ -978,3 +988,7 @@ This checklist is the build order for the first production implementation.
 - [ ] Full wallet-correct readiness reached (`PHASE_C_READY`) with invariant parity.
 - [ ] No correctness regressions vs strict mode.
 - [ ] No unacceptable foreground latency regression with Phase D enabled under defaults.
+- [ ] Post-`PHASE_B_READY` restarts are operationally clean:
+  - [ ] no PeerMgr/genesis bootstrap failure
+  - [ ] no txnum2txhash out-of-range startup errors
+  - [ ] no uncontrolled repeated readiness/tip-skip log spam

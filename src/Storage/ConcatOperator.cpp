@@ -22,19 +22,32 @@ namespace StorageDetail {
 
 ConcatOperator::~ConcatOperator() {} // weak vtable warning prevention
 
-bool ConcatOperator::Merge(const rocksdb::Slice &key [[maybe_unused]], const rocksdb::Slice *existing_value,
-                           const rocksdb::Slice &value, std::string *new_value, rocksdb::Logger *) const
+bool ConcatOperator::FullMergeV2(const MergeOperationInput& merge_in,
+                                  MergeOperationOutput* merge_out) const
 {
     ++merges;
-    if (!existing_value) {
-        new_value->assign(value.data(), value.size());
-    } else {
-        new_value->clear();
-        const size_t evsz{existing_value->size()}, vsz{value.size()};
-        new_value->reserve(evsz + vsz);
-        new_value->append(existing_value->data(), evsz);
-        new_value->append(value.data(), vsz);
-    }
+    size_t total = merge_in.existing_value ? merge_in.existing_value->size() : 0;
+    for (const auto& op : merge_in.operand_list) total += op.size();
+    merge_out->new_value.clear();
+    merge_out->new_value.reserve(total);
+    if (merge_in.existing_value)
+        merge_out->new_value.append(merge_in.existing_value->data(), merge_in.existing_value->size());
+    for (const auto& op : merge_in.operand_list)
+        merge_out->new_value.append(op.data(), op.size());
+    return true;
+}
+
+bool ConcatOperator::PartialMergeMulti(const rocksdb::Slice& /*key*/,
+                                        const std::deque<rocksdb::Slice>& operand_list,
+                                        std::string* new_value,
+                                        rocksdb::Logger* /*logger*/) const
+{
+    size_t total = 0;
+    for (const auto& op : operand_list) total += op.size();
+    new_value->clear();
+    new_value->reserve(total);
+    for (const auto& op : operand_list)
+        new_value->append(op.data(), op.size());
     return true;
 }
 
