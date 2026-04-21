@@ -875,7 +875,11 @@ This checklist is the build order for the first production implementation.
   - [x] recover/reconcile Phase B checkpoint deterministically from durable Phase A shard segments on startup
   - [x] add startup logging for Phase B recovery scan/progress/summary
   - [x] stop legacy auto-flip of `PHASE_B_READY` in the generic `State::End` path so Phase B owns readiness semantics
-- [ ] Implement shard partitioning and external-sort run generation.
+- [x] Implement initial shard partitioning and external-sort run generation.
+  - [x] parse tx-hash payload from durable Phase A capture frames
+  - [x] partition tx-hash records into deterministic Phase B shards
+  - [x] emit sorted per-shard spill runs (`phase_b_runs/run-shard-*.pbrun`)
+  - [x] wire startup run-generation attempt in progressive mode when `PHASE_A_READY=1` and `PHASE_B_READY=0`
 - [ ] Implement k-way merge and bulk DB ingest path.
 - [ ] Implement compaction-aware adaptive throttle loop.
 - [ ] Implement per-shard durable progress markers and resume.

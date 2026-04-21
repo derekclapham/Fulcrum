@@ -44,8 +44,10 @@
 #include <QTimeZone>
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cmath>
+#include <cstring>
 #include <functional>
 #include <ios>
 #include <iterator>
@@ -54,6 +56,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <tuple>
 #include <type_traits>
 #include <unordered_set>
@@ -65,6 +68,8 @@ const QString kPhaseBManifestFileName = QStringLiteral("phase_b_manifest.json");
 const QString kPhaseASegmentDirName = QStringLiteral("phase_a_segments");
 const QString kPhaseASegmentFilePattern = QStringLiteral("segment-*.paseg");
 const QString kPhaseAShardFilePattern = QStringLiteral("segment-shard-*.paseg");
+const QString kPhaseBRunDirName = QStringLiteral("phase_b_runs");
+const QString kPhaseBRunFilePattern = QStringLiteral("run-shard-*-*.pbrun");
 const QString kPhaseManifestStateBootstrap = QStringLiteral("BOOTSTRAP");
 const QString kPhaseManifestStateRunning = QStringLiteral("A_RUNNING");
 const QString kPhaseManifestStateReady = QStringLiteral("PHASE_A_READY");
@@ -82,6 +87,10 @@ constexpr unsigned kPhaseAAdaptiveExtraThrottleHighPressureMsec = 40u;
 constexpr unsigned kPhaseAAdaptiveExtraThrottleMediumPressureMsec = 20u;
 constexpr unsigned kPhaseAAdaptiveAdjustEveryNCompletions = 64u;
 constexpr int kPhaseAFastCaptureAutoShardCap = 16;
+constexpr quint32 kPhaseBRunFileMagic = 0x50425231u; // "PBR1"
+constexpr quint32 kPhaseBRunFileVersion = 1u;
+constexpr size_t kPhaseBDefaultShardCount = 64u;
+constexpr size_t kPhaseBFlushRecordsThreshold = 500000u; // ~18 MiB payload plus overhead
 const QString inconsistentStateSorry("\n\nThe database is now likely in an inconsistent state. "
                                      "To recover, you will need to delete the datadir and do a full resynch. "
                                      "Sorry!\n");
@@ -255,6 +264,7 @@ using PhaseARecoverProgressFn = std::function<void(const QString &path, quint64 
                                                     quint64 validFrames)>;
 using PhaseARecoverAbortFn = std::function<bool()>;
 using PhaseARecoverFrameMetaFn = std::function<void(unsigned height, quint32 nTx)>;
+using PhaseARecoverPayloadFn = std::function<void(const QByteArray &payload)>;
 
 struct PhaseAFrameMeta {
     unsigned height = 0u;
@@ -288,10 +298,56 @@ std::optional<PhaseAFrameMeta> parsePhaseAFrameMeta(const QByteArray &payload)
     return out;
 }
 
+bool parsePhaseAFrameTxHashes(const QByteArray &payload, unsigned *heightOut, std::vector<QByteArray> *txHashesOut)
+{
+    if (!heightOut || !txHashesOut)
+        return false;
+    constexpr qint64 kMin = qint64(sizeof(quint32) + sizeof(quint64)
+                                   + sizeof(quint64) + sizeof(quint64)
+                                   + sizeof(quint32) * 5);
+    if (payload.size() < kMin)
+        return false;
+    QDataStream ps(payload);
+    ps.setByteOrder(QDataStream::LittleEndian);
+    quint32 payloadVersion = 0, nTx = 0, nIns = 0, nOuts = 0, nSH = 0, headerLen = 0;
+    quint64 height = 0, sizeBytes = 0, estSizeBytes = 0;
+    ps >> payloadVersion >> height >> sizeBytes >> estSizeBytes
+       >> nTx >> nIns >> nOuts >> nSH >> headerLen;
+    Q_UNUSED(sizeBytes);
+    Q_UNUSED(estSizeBytes);
+    Q_UNUSED(nIns);
+    Q_UNUSED(nOuts);
+    Q_UNUSED(nSH);
+    if (ps.status() != QDataStream::Ok || payloadVersion != kPhaseAFrameVersion
+        || height > std::numeric_limits<unsigned>::max()) {
+        return false;
+    }
+
+    constexpr qint64 kPrefix = qint64(sizeof(quint32) + sizeof(quint64)
+                                      + sizeof(quint64) + sizeof(quint64)
+                                      + sizeof(quint32) * 5);
+    constexpr qint64 kBlockHashBytes = 32;
+    constexpr qint64 kTxHashBytes = 32;
+    const qint64 need = kPrefix + kBlockHashBytes + qint64(headerLen) + (qint64(nTx) * kTxHashBytes);
+    if (payload.size() < need)
+        return false;
+
+    const char *ptr = payload.constData() + kPrefix + kBlockHashBytes + qint64(headerLen);
+    txHashesOut->clear();
+    txHashesOut->reserve(nTx);
+    for (quint32 i = 0; i < nTx; ++i) {
+        txHashesOut->emplace_back(ptr, int(kTxHashBytes));
+        ptr += kTxHashBytes;
+    }
+    *heightOut = unsigned(height);
+    return true;
+}
+
 PhaseAFrameRecoverStats recoverPhaseAFrameFile(const QString &path, std::vector<unsigned> *heightsOut = nullptr,
                                                const PhaseARecoverProgressFn &progressFn = {},
                                                const PhaseARecoverAbortFn &abortFn = {},
-                                               const PhaseARecoverFrameMetaFn &frameMetaFn = {})
+                                               const PhaseARecoverFrameMetaFn &frameMetaFn = {},
+                                               const PhaseARecoverPayloadFn &payloadFn = {})
 {
     PhaseAFrameRecoverStats stats;
     QFile file(path);
@@ -341,6 +397,8 @@ PhaseAFrameRecoverStats recoverPhaseAFrameFile(const QString &path, std::vector<
             heightsOut->push_back(meta->height);
         if (frameMetaFn)
             frameMetaFn(meta->height, meta->nTx);
+        if (payloadFn)
+            payloadFn(payload);
         validEnd += frameHeaderSize + qint64(payloadSize);
         ++stats.validFrames;
 
@@ -477,6 +535,169 @@ void Controller::persistPhaseBManifest(const QString &state, const std::optional
     if (sf.write(json) != json.size() || !sf.commit()) {
         Warning() << "Unable to persist Phase B manifest: " << sf.fileName() << ": " << sf.errorString();
     }
+}
+
+QString Controller::phaseBRunDirPath() const
+{
+    return options->datadir + QDir::separator() + kPhaseBRunDirName;
+}
+
+bool Controller::runPhaseBRunGeneration(std::optional<unsigned> *checkpointOut,
+                                        quint64 *runRecordsOut, quint64 *runFilesOut)
+{
+    if (!storage || !storage->isPhaseAReady() || storage->isPhaseBReady())
+        return false;
+
+    QDir runDir(phaseBRunDirPath());
+    if (!runDir.exists() && !QDir().mkpath(runDir.path())) {
+        Warning() << "Phase B run generation: unable to create run dir: " << runDir.path();
+        return false;
+    }
+
+    const auto existingRuns = runDir.entryList({kPhaseBRunFilePattern}, QDir::Files, QDir::Name);
+    if (!existingRuns.isEmpty()) {
+        Log() << "Phase B run generation: found " << qulonglong(existingRuns.size())
+              << " existing run files in " << runDir.path() << ", skipping generation.";
+        return true;
+    }
+
+    QDir segDir(phaseASegmentDirPath());
+    if (!segDir.exists())
+        return false;
+
+    QStringList files = segDir.entryList({kPhaseASegmentFilePattern, kPhaseAShardFilePattern}, QDir::Files, QDir::Name);
+    files.removeDuplicates();
+    if (files.isEmpty())
+        return false;
+
+    struct PhaseBRunRecord {
+        quint32 height = 0;
+        std::array<char, 32> txhash{};
+    };
+
+    std::vector<std::vector<PhaseBRunRecord>> shardBuffers(kPhaseBDefaultShardCount);
+    std::vector<quint64> shardRunIndex(kPhaseBDefaultShardCount, 0u);
+    quint64 bufferedRecords = 0;
+    quint64 totalRunRecords = 0;
+    quint64 totalRunFiles = 0;
+    std::optional<unsigned> maxHeightSeen;
+    bool generationFailed = false;
+
+    const auto flushShard = [&](const size_t shard) -> bool {
+        auto &buf = shardBuffers[shard];
+        if (buf.empty())
+            return true;
+        std::sort(buf.begin(), buf.end(), [](const PhaseBRunRecord &a, const PhaseBRunRecord &b) {
+            const auto cmp = std::memcmp(a.txhash.data(), b.txhash.data(), a.txhash.size());
+            if (cmp != 0)
+                return cmp < 0;
+            return a.height < b.height;
+        });
+        const QString fileName = QStringLiteral("run-shard-%1-%2.pbrun")
+                                     .arg(qulonglong(shard), 3, 10, QLatin1Char('0'))
+                                     .arg(shardRunIndex[shard]++, 6, 10, QLatin1Char('0'));
+        QSaveFile sf(runDir.filePath(fileName));
+        if (!sf.open(QIODevice::WriteOnly)) {
+            Warning() << "Phase B run generation: unable to open run file: " << sf.fileName() << ": " << sf.errorString();
+            return false;
+        }
+        QDataStream ds(&sf);
+        ds.setByteOrder(QDataStream::LittleEndian);
+        ds << quint32(kPhaseBRunFileMagic);
+        ds << quint32(kPhaseBRunFileVersion);
+        ds << quint64(buf.size());
+        for (const auto &rec : buf) {
+            ds << quint32(rec.height);
+            if (sf.write(rec.txhash.data(), qint64(rec.txhash.size())) != qint64(rec.txhash.size())) {
+                Warning() << "Phase B run generation: short write for run file: " << sf.fileName();
+                return false;
+            }
+        }
+        if (!sf.commit()) {
+            Warning() << "Phase B run generation: failed to commit run file: " << sf.fileName() << ": " << sf.errorString();
+            return false;
+        }
+        totalRunRecords += quint64(buf.size());
+        ++totalRunFiles;
+        bufferedRecords -= quint64(buf.size());
+        buf.clear();
+        return true;
+    };
+
+    const auto flushAll = [&]() -> bool {
+        for (size_t shard = 0; shard < shardBuffers.size(); ++shard) {
+            if (!flushShard(shard))
+                return false;
+        }
+        return true;
+    };
+
+    Log() << "Phase B run generation: building sharded/sorted runs from " << qulonglong(files.size())
+          << " capture files, shards=" << qulonglong(kPhaseBDefaultShardCount)
+          << ", flush_threshold_records=" << qulonglong(kPhaseBFlushRecordsThreshold);
+
+    std::vector<QByteArray> txHashesScratch;
+    for (int i = 0; i < files.size(); ++i) {
+        if (stopFlag) {
+            Log() << "Phase B run generation: cancelled";
+            return false;
+        }
+        const auto fileName = files.at(i);
+        const auto path = segDir.filePath(fileName);
+        Log() << "Phase B run generation: [" << (i + 1) << "/" << files.size()
+              << "] scanning " << fileName;
+
+        auto payloadCb = [&](const QByteArray &payload) {
+            if (generationFailed)
+                return;
+            unsigned h = 0u;
+            if (!parsePhaseAFrameTxHashes(payload, &h, &txHashesScratch))
+                return;
+            if (!maxHeightSeen.has_value() || h > *maxHeightSeen)
+                maxHeightSeen = h;
+            for (const auto &txh : txHashesScratch) {
+                if (txh.size() != 32)
+                    continue;
+                const auto shard = size_t(crc32_ieee(txh.constData(), size_t(txh.size())) % kPhaseBDefaultShardCount);
+                PhaseBRunRecord rec;
+                rec.height = quint32(h);
+                std::memcpy(rec.txhash.data(), txh.constData(), rec.txhash.size());
+                shardBuffers[shard].push_back(std::move(rec));
+                ++bufferedRecords;
+            }
+            if (bufferedRecords >= quint64(kPhaseBFlushRecordsThreshold)) {
+                if (!flushAll())
+                    generationFailed = true;
+            }
+        };
+
+        const auto stats = recoverPhaseAFrameFile(path, nullptr, {}, [this] { return stopFlag.load(); }, {}, payloadCb);
+        if (stats.aborted || stopFlag) {
+            Log() << "Phase B run generation: cancelled while scanning " << fileName;
+            return false;
+        }
+        if (generationFailed)
+            return false;
+        if (!stats.ok) {
+            Warning() << "Phase B run generation: unable to recover " << fileName << ", aborting run build";
+            return false;
+        }
+    }
+
+    if (!flushAll())
+        return false;
+
+    if (checkpointOut && maxHeightSeen.has_value())
+        *checkpointOut = *maxHeightSeen;
+    if (runRecordsOut)
+        *runRecordsOut = totalRunRecords;
+    if (runFilesOut)
+        *runFilesOut = totalRunFiles;
+
+    Log() << "Phase B run generation complete: run_files=" << qulonglong(totalRunFiles)
+          << ", run_records=" << qulonglong(totalRunRecords)
+          << ", checkpoint=" << (maxHeightSeen.has_value() ? QString::number(*maxHeightSeen) : QStringLiteral("<none>"));
+    return true;
 }
 
 Controller::PhaseARecoveryCheckpointSummary
@@ -1448,20 +1669,25 @@ void Controller::startup()
     if (options->progressiveBootMode == Options::ProgressiveBootMode::Progressive) {
         if (phaseAReady && !phaseBReady) {
             quint64 phaseBFrames = 0, phaseBTxHashes = 0;
+            std::optional<unsigned> phaseBCp;
             if (const auto recoveredBCp = recoverPhaseBCheckpointFromSegments(&phaseBFrames, &phaseBTxHashes);
                 recoveredBCp.has_value()) {
+                phaseBCp = *recoveredBCp;
                 const auto priorCp = phaseBManifestCheckpointHeight();
                 if (!priorCp.has_value() || *priorCp != *recoveredBCp) {
                     Log() << "Phase B checkpoint reconciled from segment replay: "
                           << (priorCp.has_value() ? QString::number(*priorCp) : QStringLiteral("<none>"))
                           << " -> " << *recoveredBCp;
                 }
-                persistPhaseBManifest(kPhaseManifestStateBRunning, *recoveredBCp, false,
-                                      phaseBFrames, phaseBTxHashes, true);
-            } else {
-                persistPhaseBManifest(kPhaseManifestStateBBootstrap, phaseBManifestCheckpointHeight(),
-                                      false, std::nullopt, std::nullopt, true);
             }
+            quint64 runRecords = 0, runFiles = 0;
+            if (runPhaseBRunGeneration(&phaseBCp, &runRecords, &runFiles)) {
+                Log() << "Phase B startup run generation status: run_files=" << qulonglong(runFiles)
+                      << ", run_records=" << qulonglong(runRecords)
+                      << ", checkpoint=" << (phaseBCp.has_value() ? QString::number(*phaseBCp) : QStringLiteral("<none>"));
+            }
+            persistPhaseBManifest(phaseBCp.has_value() ? kPhaseManifestStateBRunning : kPhaseManifestStateBBootstrap,
+                                  phaseBCp, false, phaseBFrames, phaseBTxHashes, true);
         } else if (phaseBReady) {
             const auto tip = storage->latestTip().first;
             persistPhaseBManifest(kPhaseManifestStateBReady,

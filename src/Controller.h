@@ -285,6 +285,9 @@ private:
                                std::optional<quint64> txHashesSeen = std::nullopt, bool forceWrite = false);
     std::optional<unsigned> recoverPhaseBCheckpointFromSegments(quint64 *framesProcessedOut = nullptr,
                                                                 quint64 *txHashesSeenOut = nullptr);
+    QString phaseBRunDirPath() const;
+    bool runPhaseBRunGeneration(std::optional<unsigned> *checkpointOut = nullptr,
+                                quint64 *runRecordsOut = nullptr, quint64 *runFilesOut = nullptr);
     bool shouldUseProgressivePhaseAFastPath() const;
     bool isProgressivePhaseACaughtUpTo(int daemonTipHeight) const;
     mutable std::mutex phaseAManifestMut;
