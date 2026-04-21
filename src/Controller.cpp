@@ -158,6 +158,29 @@ QByteArray buildPhaseAFrame(const PreProcessedBlock &ppb)
     return frame;
 }
 
+QByteArray buildPhaseATestFrame(const unsigned height)
+{
+    QByteArray payload;
+    payload.reserve(int(sizeof(quint32) + sizeof(quint64)));
+    QDataStream ps(&payload, QIODevice::WriteOnly);
+    ps.setByteOrder(QDataStream::LittleEndian);
+    ps << quint32(kPhaseAFrameVersion);
+    ps << quint64(height);
+
+    const quint32 payloadSize = quint32(payload.size());
+    const quint32 payloadCrc = crc32_ieee(payload.constData(), payload.size());
+    QByteArray frame;
+    frame.reserve(16 + payload.size());
+    QDataStream ds(&frame, QIODevice::WriteOnly);
+    ds.setByteOrder(QDataStream::LittleEndian);
+    ds << quint32(kPhaseAFrameMagic);
+    ds << quint32(payloadSize);
+    ds << quint32(payloadCrc);
+    ds << quint32(kPhaseAFrameVersion);
+    frame.append(payload);
+    return frame;
+}
+
 struct PhaseAFrameRecoverStats {
     bool ok = true;
     bool truncated = false;
@@ -323,6 +346,24 @@ Controller::computePhaseARecoveryCheckpoint(std::vector<unsigned> heights, const
         out.checkpoint = unsigned(contiguous);
     return out;
 }
+
+#ifdef ENABLE_TESTS
+QByteArray Controller::buildPhaseATestFrame(const unsigned height)
+{
+    return ::buildPhaseATestFrame(height);
+}
+
+Controller::PhaseAFrameRecoverResult Controller::recoverPhaseAFrameFileForTest(const QString &path)
+{
+    PhaseAFrameRecoverResult out;
+    auto stats = recoverPhaseAFrameFile(path, &out.recoveredHeights);
+    out.ok = stats.ok;
+    out.truncated = stats.truncated;
+    out.validBytes = stats.validBytes;
+    out.validFrames = stats.validFrames;
+    return out;
+}
+#endif
 
 std::optional<unsigned> Controller::recoverPhaseACheckpointFromSegments()
 {

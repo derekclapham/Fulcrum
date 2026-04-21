@@ -83,6 +83,20 @@ public:
     static PhaseARecoveryCheckpointSummary computePhaseARecoveryCheckpoint(std::vector<unsigned> heights,
                                                                            unsigned baseFloor);
 
+#ifdef ENABLE_TESTS
+    struct PhaseAFrameRecoverResult {
+        bool ok = true;
+        bool truncated = false;
+        quint64 validBytes = 0;
+        quint64 validFrames = 0;
+        std::vector<unsigned> recoveredHeights;
+    };
+    /// Test-only helper that builds a minimal valid Phase A frame for a given block height.
+    static QByteArray buildPhaseATestFrame(unsigned height);
+    /// Test-only helper that runs the same frame recovery/truncation logic used at startup.
+    static PhaseAFrameRecoverResult recoverPhaseAFrameFileForTest(const QString &path);
+#endif
+
     /// Helper for log printing mempool status. Called this instance (from a timer), also called from the SynchMempoolTask
     /// for debug printing when it receives new mempool tx's.
     static void printMempoolStatusToLog(size_t newSize, size_t numAddresses, double msec, bool useDebugLogger, bool force = false);

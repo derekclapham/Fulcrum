@@ -20,10 +20,99 @@
 #include "Tests.h"
 #include "Controller.h"
 
+#include <QDir>
+#include <QFile>
+#include <QTemporaryDir>
+
 #include <algorithm>
 #include <numeric>
 #include <random>
 #include <vector>
+
+namespace {
+
+std::vector<unsigned> makeRange(const unsigned begin, const unsigned endInclusive)
+{
+    std::vector<unsigned> out;
+    if (endInclusive < begin)
+        return out;
+    out.reserve(size_t(endInclusive - begin + 1));
+    for (unsigned h = begin; h <= endInclusive; ++h)
+        out.push_back(h);
+    return out;
+}
+
+void appendFrames(const QString &path, const std::vector<unsigned> &heights)
+{
+    QFile f(path);
+    const auto mode = QFile::exists(path) ? (QIODevice::ReadWrite | QIODevice::Append) : QIODevice::WriteOnly;
+    if (!f.open(mode))
+        throw std::runtime_error(QString("Unable to open test segment file for append: %1").arg(path).toStdString());
+    for (const auto h : heights) {
+        const auto frame = Controller::buildPhaseATestFrame(h);
+        if (f.write(frame) != frame.size())
+            throw std::runtime_error(QString("Unable to append test frame to: %1").arg(path).toStdString());
+    }
+}
+
+void appendTruncatedFrameTail(const QString &path, const unsigned height, const int tailBytes)
+{
+    const auto frame = Controller::buildPhaseATestFrame(height);
+    const int n = std::clamp(tailBytes, 1, int(frame.size() - 1));
+    QFile f(path);
+    if (!f.open(QIODevice::ReadWrite | QIODevice::Append))
+        throw std::runtime_error(QString("Unable to append test frame tail to: %1").arg(path).toStdString());
+    if (f.write(frame.constData(), n) != n)
+        throw std::runtime_error(QString("Unable to append test frame tail bytes to: %1").arg(path).toStdString());
+}
+
+void corruptLastByte(const QString &path)
+{
+    QFile f(path);
+    if (!f.open(QIODevice::ReadWrite))
+        throw std::runtime_error(QString("Unable to open file for corruption: %1").arg(path).toStdString());
+    if (f.size() <= 0)
+        throw std::runtime_error(QString("Cannot corrupt empty file: %1").arg(path).toStdString());
+    if (!f.seek(f.size() - 1))
+        throw std::runtime_error(QString("Unable to seek file for corruption: %1").arg(path).toStdString());
+    const auto b = f.read(1);
+    if (b.size() != 1)
+        throw std::runtime_error(QString("Unable to read tail byte for corruption: %1").arg(path).toStdString());
+    const char flipped = char(quint8(b[0]) ^ quint8(0x5A));
+    if (!f.seek(f.size() - 1) || f.write(&flipped, 1) != 1)
+        throw std::runtime_error(QString("Unable to write corrupted tail byte: %1").arg(path).toStdString());
+}
+
+struct ReplayScanResult {
+    Controller::PhaseARecoveryCheckpointSummary summary;
+    size_t truncatedFiles = 0;
+    size_t failedFiles = 0;
+    quint64 totalValidFrames = 0;
+};
+
+ReplayScanResult replaySummaryFromDir(const QString &dirPath, const unsigned baseFloor)
+{
+    ReplayScanResult out;
+    QDir dir(dirPath);
+    QStringList files = dir.entryList({QStringLiteral("segment-*.paseg"), QStringLiteral("segment-shard-*.paseg")},
+                                      QDir::Files, QDir::Name);
+    std::vector<unsigned> heights;
+    for (const auto &f : files) {
+        const auto res = Controller::recoverPhaseAFrameFileForTest(dir.filePath(f));
+        if (!res.ok) {
+            ++out.failedFiles;
+            continue;
+        }
+        if (res.truncated)
+            ++out.truncatedFiles;
+        out.totalValidFrames += res.validFrames;
+        heights.insert(heights.end(), res.recoveredHeights.begin(), res.recoveredHeights.end());
+    }
+    out.summary = Controller::computePhaseARecoveryCheckpoint(std::move(heights), baseFloor);
+    return out;
+}
+
+} // namespace
 
 TEST_SUITE(phasea_recovery_checkpoint)
 
@@ -100,6 +189,100 @@ TEST_CASE(deterministic_under_permutations) {
         TEST_CHECK_EQUAL(got.uniqueHeights, expected.uniqueHeights);
         TEST_CHECK_EQUAL(got.duplicateHeights, expected.duplicateHeights);
     }
+};
+
+TEST_CASE(frame_recovery_truncates_partial_tail_and_is_idempotent) {
+    QTemporaryDir tmp;
+    TEST_CHECK(tmp.isValid());
+    const auto filePath = QDir(tmp.path()).filePath(QStringLiteral("segment-000001.paseg"));
+
+    appendFrames(filePath, makeRange(100u, 104u));
+    appendTruncatedFrameTail(filePath, 105u, 7); // simulate crash mid-frame write
+
+    const auto first = Controller::recoverPhaseAFrameFileForTest(filePath);
+    TEST_CHECK(first.ok);
+    TEST_CHECK(first.truncated);
+    TEST_CHECK_EQUAL(first.validFrames, quint64(5));
+    TEST_CHECK_EQUAL(first.recoveredHeights.size(), size_t(5));
+    TEST_CHECK_EQUAL(first.recoveredHeights.front(), 100u);
+    TEST_CHECK_EQUAL(first.recoveredHeights.back(), 104u);
+
+    const auto sizeAfterFirst = QFileInfo(filePath).size();
+    TEST_CHECK_EQUAL(quint64(sizeAfterFirst), first.validBytes);
+
+    const auto second = Controller::recoverPhaseAFrameFileForTest(filePath);
+    TEST_CHECK(second.ok);
+    TEST_CHECK(!second.truncated);
+    TEST_CHECK_EQUAL(second.validFrames, first.validFrames);
+    TEST_CHECK_EQUAL(second.recoveredHeights, first.recoveredHeights);
+    TEST_CHECK_EQUAL(QFileInfo(filePath).size(), sizeAfterFirst);
+};
+
+TEST_CASE(frame_recovery_stops_at_crc_corruption) {
+    QTemporaryDir tmp;
+    TEST_CHECK(tmp.isValid());
+    const auto filePath = QDir(tmp.path()).filePath(QStringLiteral("segment-000001.paseg"));
+
+    appendFrames(filePath, makeRange(200u, 203u));
+    corruptLastByte(filePath); // flips payload byte in final frame; recovery should truncate that frame
+
+    const auto res = Controller::recoverPhaseAFrameFileForTest(filePath);
+    TEST_CHECK(res.ok);
+    TEST_CHECK(res.truncated);
+    TEST_CHECK_EQUAL(res.validFrames, quint64(3));
+    TEST_CHECK_EQUAL(res.recoveredHeights.size(), size_t(3));
+    TEST_CHECK_EQUAL(res.recoveredHeights.back(), 202u);
+};
+
+TEST_CASE(restart_recovery_keeps_checkpoint_stable_after_truncation) {
+    QTemporaryDir tmp;
+    TEST_CHECK(tmp.isValid());
+    QDir dir(tmp.path());
+
+    const auto seg1 = dir.filePath(QStringLiteral("segment-000001.paseg"));
+    const auto seg2 = dir.filePath(QStringLiteral("segment-000002.paseg"));
+    appendFrames(seg1, makeRange(300u, 399u));
+    appendFrames(seg2, makeRange(400u, 449u));
+    appendTruncatedFrameTail(seg2, 450u, 13); // crash during tail write in later segment
+
+    const auto firstRun = replaySummaryFromDir(tmp.path(), 300u);
+    TEST_CHECK(firstRun.summary.checkpoint.has_value());
+    TEST_CHECK_EQUAL(*firstRun.summary.checkpoint, 449u);
+    TEST_CHECK(firstRun.truncatedFiles >= 1u);
+
+    const auto secondRun = replaySummaryFromDir(tmp.path(), 300u);
+    TEST_CHECK(secondRun.summary.checkpoint.has_value());
+    TEST_CHECK_EQUAL(*secondRun.summary.checkpoint, 449u);
+    TEST_CHECK_EQUAL(secondRun.truncatedFiles, size_t(0));
+    TEST_CHECK_EQUAL(secondRun.summary.checkpoint, firstRun.summary.checkpoint);
+};
+
+TEST_CASE(shard_generation_change_with_gap_does_not_fast_forward_checkpoint) {
+    QTemporaryDir tmp;
+    TEST_CHECK(tmp.isValid());
+    QDir dir(tmp.path());
+
+    // "Old" shard generation
+    appendFrames(dir.filePath(QStringLiteral("segment-shard-00.paseg")), makeRange(500u, 560u));
+
+    // "New" shard generation with overlap + a deliberate gap at 575
+    std::vector<unsigned> newer;
+    newer.reserve(80);
+    for (unsigned h = 540u; h <= 620u; ++h) {
+        if (h == 575u)
+            continue;
+        newer.push_back(h);
+    }
+    appendFrames(dir.filePath(QStringLiteral("segment-shard-01.paseg")), newer);
+
+    const auto run = replaySummaryFromDir(tmp.path(), 500u);
+    TEST_CHECK(run.summary.checkpoint.has_value());
+    TEST_CHECK_EQUAL(*run.summary.checkpoint, 574u);
+    TEST_CHECK(run.summary.firstGapHeight.has_value());
+    TEST_CHECK_EQUAL(*run.summary.firstGapHeight, 575u);
+    TEST_CHECK(run.summary.maxRecoveredHeight.has_value());
+    TEST_CHECK_EQUAL(*run.summary.maxRecoveredHeight, 620u);
+    TEST_CHECK(run.summary.duplicateHeights > 0u);
 };
 
 TEST_SUITE_END()

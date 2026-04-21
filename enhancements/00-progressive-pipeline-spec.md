@@ -852,7 +852,12 @@ This checklist is the build order for the first production implementation.
   - [x] deterministic checkpoint summary helper is now isolated in code (`computePhaseARecoveryCheckpoint`) with explicit duplicate/gap semantics
   - [x] startup replay now runs an order-invariance guard (equivalent inputs must yield identical recovered checkpoint summaries)
   - [x] new focused test suite `phasea_recovery_checkpoint` added and wired into `ENABLE_TESTS` with permutation/gap/base-floor coverage
-  - [ ] remaining work: end-to-end fault-injection matrix (crash timing across shard writers + mixed truncation scenarios) is still pending
+  - [x] fault-injection test matrix added for replay/truncation behavior:
+    - partial-tail crash truncation (idempotent on second restart),
+    - CRC corruption truncation boundary,
+    - multi-segment restart checkpoint stability,
+    - mixed shard-generation overlap with deliberate gap (no unsafe fast-forward).
+  - [ ] remaining work: full end-to-end chaos/fault matrix in live controller mode (signal/crash timing during active shard writers) is still pending
   - [x] regression checkpoint captured on 2026-04-21 with rollback to stable downloader path before further optimization work
 
 ### F. Phase B Implementation (History Build)
