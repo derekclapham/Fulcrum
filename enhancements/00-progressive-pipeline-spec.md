@@ -856,7 +856,8 @@ This checklist is the build order for the first production implementation.
     - partial-tail crash truncation (idempotent on second restart),
     - CRC corruption truncation boundary,
     - multi-segment restart checkpoint stability,
-    - mixed shard-generation overlap with deliberate gap (no unsafe fast-forward).
+    - mixed shard-generation overlap with deliberate gap (no unsafe fast-forward),
+    - randomized multi-file corruption/tail profile with restart idempotence assertions.
   - [ ] remaining work: full end-to-end chaos/fault matrix in live controller mode (signal/crash timing during active shard writers) is still pending
   - [x] regression checkpoint captured on 2026-04-21 with rollback to stable downloader path before further optimization work
 

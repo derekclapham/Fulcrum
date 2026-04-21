@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <numeric>
 #include <random>
+#include <stdexcept>
 #include <vector>
 
 namespace {
@@ -83,11 +84,33 @@ void corruptLastByte(const QString &path)
         throw std::runtime_error(QString("Unable to write corrupted tail byte: %1").arg(path).toStdString());
 }
 
+void corruptFramePayloadByte(const QString &path, const size_t frameIndex)
+{
+    const auto frameSize = Controller::buildPhaseATestFrame(0u).size();
+    if (frameSize <= 20)
+        throw std::runtime_error("Unexpected test frame size; cannot corrupt payload byte");
+    const qint64 offset = qint64(frameIndex) * qint64(frameSize) + 20; // payload byte inside frame
+    QFile f(path);
+    if (!f.open(QIODevice::ReadWrite))
+        throw std::runtime_error(QString("Unable to open file for frame corruption: %1").arg(path).toStdString());
+    if (offset < 0 || offset >= f.size())
+        throw std::runtime_error(QString("Frame corruption offset out-of-range for: %1").arg(path).toStdString());
+    if (!f.seek(offset))
+        throw std::runtime_error(QString("Unable to seek file for frame corruption: %1").arg(path).toStdString());
+    const auto b = f.read(1);
+    if (b.size() != 1)
+        throw std::runtime_error(QString("Unable to read frame payload byte for corruption: %1").arg(path).toStdString());
+    const char flipped = char(quint8(b[0]) ^ quint8(0xA5));
+    if (!f.seek(offset) || f.write(&flipped, 1) != 1)
+        throw std::runtime_error(QString("Unable to write corrupted frame payload byte: %1").arg(path).toStdString());
+}
+
 struct ReplayScanResult {
     Controller::PhaseARecoveryCheckpointSummary summary;
     size_t truncatedFiles = 0;
     size_t failedFiles = 0;
     quint64 totalValidFrames = 0;
+    std::vector<unsigned> recoveredHeights;
 };
 
 ReplayScanResult replaySummaryFromDir(const QString &dirPath, const unsigned baseFloor)
@@ -106,6 +129,7 @@ ReplayScanResult replaySummaryFromDir(const QString &dirPath, const unsigned bas
         if (res.truncated)
             ++out.truncatedFiles;
         out.totalValidFrames += res.validFrames;
+        out.recoveredHeights.insert(out.recoveredHeights.end(), res.recoveredHeights.begin(), res.recoveredHeights.end());
         heights.insert(heights.end(), res.recoveredHeights.begin(), res.recoveredHeights.end());
     }
     out.summary = Controller::computePhaseARecoveryCheckpoint(std::move(heights), baseFloor);
@@ -283,6 +307,88 @@ TEST_CASE(shard_generation_change_with_gap_does_not_fast_forward_checkpoint) {
     TEST_CHECK(run.summary.maxRecoveredHeight.has_value());
     TEST_CHECK_EQUAL(*run.summary.maxRecoveredHeight, 620u);
     TEST_CHECK(run.summary.duplicateHeights > 0u);
+};
+
+TEST_CASE(randomized_fault_matrix_recovery_matches_expected_and_is_idempotent) {
+    constexpr unsigned kBaseFloor = 700u;
+    constexpr unsigned kTip = 789u;
+    constexpr int kFiles = 5;
+    constexpr int kIters = 48;
+    std::mt19937_64 prng(0xC0FFEEULL);
+
+    for (int iter = 0; iter < kIters; ++iter) {
+        QTemporaryDir tmp;
+        TEST_CHECK(tmp.isValid());
+        QDir dir(tmp.path());
+
+        std::vector<QString> filePaths;
+        filePaths.reserve(kFiles);
+        std::vector<std::vector<unsigned>> fileHeights(kFiles);
+        for (int i = 0; i < kFiles; ++i) {
+            filePaths.push_back(dir.filePath(QStringLiteral("segment-shard-%1.paseg").arg(i, 2, 10, QLatin1Char('0'))));
+        }
+
+        // Base contiguous dataset, sharded by height modulo file-count.
+        for (unsigned h = kBaseFloor; h <= kTip; ++h) {
+            fileHeights[size_t(h % kFiles)].push_back(h);
+        }
+
+        // Add random overlap/duplication across shards to mimic shard-count changes and restarts.
+        for (unsigned h = kBaseFloor; h <= kTip; ++h) {
+            if ((prng() % 100u) < 18u) { // 18% duplicated into a second random shard
+                const size_t shard = size_t(prng() % kFiles);
+                fileHeights[shard].push_back(h);
+            }
+        }
+
+        for (int i = 0; i < kFiles; ++i) {
+            std::sort(fileHeights[i].begin(), fileHeights[i].end());
+            appendFrames(filePaths[i], fileHeights[i]);
+        }
+
+        std::vector<size_t> expectedCutoffs;
+        expectedCutoffs.reserve(kFiles);
+        for (int i = 0; i < kFiles; ++i)
+            expectedCutoffs.push_back(fileHeights[i].size());
+
+        // Apply randomized crash/corruption profile per file and update expected prefix accordingly.
+        size_t expectedTruncatedFiles = 0;
+        for (int i = 0; i < kFiles; ++i) {
+            const auto mode = int(prng() % 3u); // 0=clean, 1=partial tail, 2=mid-stream corruption
+            if (mode == 1) {
+                appendTruncatedFrameTail(filePaths[i], unsigned(kTip + 1u + unsigned(i)), 5 + int(prng() % 12u));
+                ++expectedTruncatedFiles;
+                continue;
+            }
+            if (mode == 2 && !fileHeights[i].empty()) {
+                const size_t badIdx = size_t(prng() % fileHeights[i].size());
+                corruptFramePayloadByte(filePaths[i], badIdx);
+                ++expectedTruncatedFiles;
+                expectedCutoffs[size_t(i)] = std::min(expectedCutoffs[size_t(i)], badIdx);
+            }
+        }
+
+        std::vector<unsigned> expectedRecovered;
+        for (int i = 0; i < kFiles; ++i)
+            expectedRecovered.insert(expectedRecovered.end(), fileHeights[i].begin(), fileHeights[i].begin() + qlonglong(expectedCutoffs[size_t(i)]));
+
+        auto sortVec = [](std::vector<unsigned> v) {
+            std::sort(v.begin(), v.end());
+            return v;
+        };
+
+        const auto firstRun = replaySummaryFromDir(tmp.path(), kBaseFloor);
+        TEST_CHECK_EQUAL(firstRun.failedFiles, size_t(0));
+        TEST_CHECK(firstRun.truncatedFiles == expectedTruncatedFiles);
+        TEST_CHECK_EQUAL(sortVec(firstRun.recoveredHeights), sortVec(expectedRecovered));
+
+        const auto secondRun = replaySummaryFromDir(tmp.path(), kBaseFloor);
+        TEST_CHECK_EQUAL(secondRun.failedFiles, size_t(0));
+        TEST_CHECK_EQUAL(secondRun.truncatedFiles, size_t(0));
+        TEST_CHECK_EQUAL(sortVec(secondRun.recoveredHeights), sortVec(expectedRecovered));
+        TEST_CHECK_EQUAL(secondRun.summary.checkpoint, firstRun.summary.checkpoint);
+        TEST_CHECK_EQUAL(secondRun.summary.firstGapHeight, firstRun.summary.firstGapHeight);
+    }
 };
 
 TEST_SUITE_END()
