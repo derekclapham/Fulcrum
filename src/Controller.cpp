@@ -83,6 +83,7 @@ const QString kPhaseManifestStateRunning = QStringLiteral("A_RUNNING");
 const QString kPhaseManifestStateReady = QStringLiteral("PHASE_A_READY");
 const QString kPhaseManifestStateBBootstrap = QStringLiteral("B_BOOTSTRAP");
 const QString kPhaseManifestStateBRunning = QStringLiteral("B_RUNNING");
+const QString kPhaseManifestStateBPartial = QStringLiteral("PHASE_B_PARTIAL");
 const QString kPhaseManifestStateBReady = QStringLiteral("PHASE_B_READY");
 constexpr unsigned kPhaseManifestCheckpointInterval = 1000;
 constexpr quint32 kPhaseAFrameMagic = 0x50414631u; // "PAF1"
@@ -2386,7 +2387,7 @@ void Controller::startup()
     }
     persistPhaseAManifest(startupState, startupCheckpoint, phaseAReady, true);
 
-    const bool phaseBReady = storage->isPhaseBReady();
+    bool phaseBReady = storage->isPhaseBReady();
     if (options->progressiveBootMode == Options::ProgressiveBootMode::Progressive) {
         if (phaseAReady && !phaseBReady) {
             quint64 phaseBFrames = 0, phaseBTxHashes = 0;
@@ -2402,14 +2403,17 @@ void Controller::startup()
                 }
             }
             quint64 runRecords = 0, runFiles = 0;
-            if (runPhaseBRunGeneration(&phaseBCp, &runRecords, &runFiles)) {
+            const bool runGenOk = runPhaseBRunGeneration(&phaseBCp, &runRecords, &runFiles);
+            if (runGenOk) {
                 Log() << "Phase B startup run generation status: run_files=" << qulonglong(runFiles)
                       << ", run_records=" << qulonglong(runRecords)
                       << ", checkpoint=" << (phaseBCp.has_value() ? QString::number(*phaseBCp) : QStringLiteral("<none>"));
             }
             quint64 mergedRecords = 0, mergedFiles = 0;
+            bool mergeOk = false;
             if (options->phaseBMergeEnable) {
-                if (runPhaseBShardMerge(&phaseBCp, &mergedRecords, &mergedFiles)) {
+                mergeOk = runPhaseBShardMerge(&phaseBCp, &mergedRecords, &mergedFiles);
+                if (mergeOk) {
                     Log() << "Phase B startup shard-merge status: merged_files=" << qulonglong(mergedFiles)
                           << ", merged_records=" << qulonglong(mergedRecords)
                           << ", checkpoint=" << (phaseBCp.has_value() ? QString::number(*phaseBCp) : QStringLiteral("<none>"));
@@ -2418,13 +2422,28 @@ void Controller::startup()
                 Log() << "Phase B startup shard-merge skipped (phase_b_merge_enable=0)";
             }
             quint64 ingestedRecords = 0, ingestedFiles = 0;
-            if (runPhaseBBulkIngest(&phaseBCp, &ingestedRecords, &ingestedFiles)) {
+            const bool ingestOk = runPhaseBBulkIngest(&phaseBCp, &ingestedRecords, &ingestedFiles);
+            if (ingestOk) {
                 Log() << "Phase B startup bulk-ingest status: ingested_files=" << qulonglong(ingestedFiles)
                       << ", ingested_records=" << qulonglong(ingestedRecords)
                       << ", checkpoint=" << (phaseBCp.has_value() ? QString::number(*phaseBCp) : QStringLiteral("<none>"));
             }
-            persistPhaseBManifest(phaseBCp.has_value() ? kPhaseManifestStateBRunning : kPhaseManifestStateBBootstrap,
-                                  phaseBCp, false, phaseBFrames, phaseBTxHashes,
+
+            const bool phaseBPartial = runGenOk || mergeOk || ingestOk;
+            const bool phaseBReadyNow = ingestOk && phaseBCp.has_value();
+            if (phaseBReadyNow && !storage->isPhaseBReady()) {
+                storage->setPhaseBReady(true);
+                phaseBReady = true;
+                Log() << "Phase B transition: " << kPhaseManifestStateBReady;
+            } else if (phaseBPartial) {
+                Log() << "Phase B transition: " << kPhaseManifestStateBPartial;
+            }
+
+            const QString phaseBState = phaseBReadyNow ? kPhaseManifestStateBReady
+                                    : (phaseBPartial ? kPhaseManifestStateBPartial
+                                                     : (phaseBCp.has_value() ? kPhaseManifestStateBRunning
+                                                                             : kPhaseManifestStateBBootstrap));
+            persistPhaseBManifest(phaseBState, phaseBCp, phaseBReadyNow, phaseBFrames, phaseBTxHashes,
                                   runRecords, runFiles, mergedRecords, mergedFiles,
                                   ingestedRecords, ingestedFiles, true);
         } else if (phaseBReady) {
@@ -2439,7 +2458,7 @@ void Controller::startup()
 
     Log() << "Progressive boot mode: " << options->progressiveBootModeString()
           << ", PHASE_A_READY=" << storage->isPhaseAReady()
-          << ", PHASE_B_READY=" << phaseBReady;
+          << ", PHASE_B_READY=" << storage->isPhaseBReady();
 
     // check that the coin from DB is known and supported
     {

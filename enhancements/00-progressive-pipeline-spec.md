@@ -898,7 +898,10 @@ This checklist is the build order for the first production implementation.
 - [x] Implement tip-first backfill policy option for fastest user-visible utility.
   - [x] new config `phase_b_tip_first` prioritizes newer Phase A segment files first during run generation
   - [x] startup/log output now reports run-generation ordering mode (`tip-first` vs `oldest-first`)
-- [ ] Implement `PHASE_B_PARTIAL` then `PHASE_B_READY` transitions.
+- [x] Implement `PHASE_B_PARTIAL` then `PHASE_B_READY` transitions.
+  - [x] startup now emits explicit transition logs (`PHASE_B_PARTIAL` / `PHASE_B_READY`) based on stage completion
+  - [x] `PHASE_B_READY` meta marker is set only after successful Phase B bulk ingest completion with checkpoint
+  - [x] `phase_b_manifest.json` state now persists partial/ready state explicitly
 
 ### G. Phase C Implementation (Spend-State Correctness)
 
