@@ -773,7 +773,10 @@ This checklist is the build order for the first production implementation.
 - [x] Freeze `phase_manifest` schema and versioning strategy.
   - [x] initial v1 manifest persisted at `datadir/phase_manifest.json`
   - [x] fields: `schema_version`, `phase`, `state`, `phase_a_checkpoint_height`, `phase_a_ready`, `storage_tip_height`, `updated_at_utc`
-- [ ] Freeze Phase A segment/frame schema and checksum model.
+- [x] Freeze Phase A segment/frame schema and checksum model.
+  - [x] frame header: `magic/version/size/crc`
+  - [x] payload includes block identity/header + coarse counters + tx hash list
+  - [x] append path now supports segment rollover (`segment-000001.paseg`, `segment-000002.paseg`, ...)
 - [ ] Freeze per-phase checkpoint marker schemas (A/B/C/D).
 - [x] Add persistent readiness markers in Meta DB for:
   - `PHASE_A_READY`
@@ -790,16 +793,27 @@ This checklist is the build order for the first production implementation.
 ### E. Phase A Implementation (Fast Capture)
 
 - [ ] Implement `Fetch -> Decode -> Pack -> Flush` pipeline with bounded queues.
-- [x] Add initial append-only frame capture path in Controller:
-  - records are appended to `datadir/phase_a_segments/segment-000001.paseg`
+- [x] Add append-only frame capture path in Controller:
+  - records are appended to `datadir/phase_a_segments/segment-*.paseg`
   - each frame has magic/version/size/crc + payload
   - payload currently includes height/hash/header + coarse block counters + tx hash list
+- [x] Enable progressive Phase A fast path:
+  - in `progressive` mode before `PHASE_A_READY`, block processing uses append-only capture (skips strict `storage->addBlock` path)
+  - download base can resume from manifest checkpoint (`phase_a_checkpoint_height`) to avoid reprocessing loops
 - [ ] Implement fixed memory pools and global watermark backpressure.
-- [ ] Implement large chunked segment writes and checkpoint cadence.
+- [x] Implement large chunked segment writes and checkpoint cadence.
+  - [x] keep active segment file open for streaming append
+  - [x] periodic flush cadence (`kPhaseAFlushEveryBytes`)
+  - [x] flush-before-manifest-checkpoint writes
 - [x] Implement startup recovery/truncate to last valid Phase A frame.
+  - [x] active segment recovery validates frame CRC and truncates partial/corrupt tail
 - [ ] Implement full crash-safe truncate/replay from last durable frame (including multi-segment rollover).
+  - [x] segment rollover implemented
+  - [ ] full multi-segment replay orchestration still pending
 - [ ] Validate `PHASE_A_READY` transition and replay determinism.
   - [x] `PHASE_A_READY` transition now persists durable manifest state (`state=PHASE_A_READY`) at download completion.
+  - [x] progressive mode avoids strict re-download loops once capture checkpoint is at tip
+  - [x] progressive serving can start once `PHASE_A_READY` is reached (without waiting for strict DB tip)
 
 ### F. Phase B Implementation (History Build)
 
@@ -845,6 +859,8 @@ This checklist is the build order for the first production implementation.
   - [x] `Server` stats now expose `progressiveReadiness.current` and `progressiveReadiness.required_by_method`.
   - [ ] still pending: explicit `phase`, `phase_tip_height`, and `fully_indexed_height`.
 - [ ] Implement strict/progressive/dual endpoint behavior exactly as specified.
+  - [x] progressive startup no longer requires strict indexed tip parity before exposing the server
+  - [ ] full strict/progressive/dual endpoint matrix still pending
 - [ ] Add operator docs for startup, tuning, and recovery procedures.
 
 ### J. Benchmark Harness and Validation
