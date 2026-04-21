@@ -912,7 +912,19 @@ This checklist is the build order for the first production implementation.
 
 ### G. Phase C Implementation (Spend-State Correctness)
 
-- [ ] Implement deterministic spend-state build in height order.
+- [x] Implement progressive-only Phase C orchestration and strict-replay entry.
+  - [x] Phase C orchestration now runs only when `progressive_boot_mode=progressive`.
+  - [x] startup and Phase B completion paths now trigger Phase C startup when `PHASE_B_READY=1` and `PHASE_C_READY=0`.
+  - [x] startup logs now include Phase C trigger/replay lines and `PHASE_C_READY` in the progressive readiness summary.
+- [x] Add durable Phase C readiness/manifest state for restart-safe progression.
+  - [x] persistent meta marker: `PHASE_C_READY` (Storage Meta DB key).
+  - [x] persistent manifest: `phase_c_manifest.json` with `phase_c_checkpoint_height`, `state`, and `updated_at_utc`.
+  - [x] manifest states added: `C_BOOTSTRAP`, `C_RUNNING`, `PHASE_C_READY`.
+  - [x] Phase C readiness resets to bootstrap if Phase B is rebuilt (prevents stale full-ready semantics).
+- [x] Route spend-state completion through strict replay once Phase B is complete.
+  - [x] progressive Phase A append-only fast path now disables automatically after `PHASE_B_READY`.
+  - [x] node re-enters strict `addBlock` replay path for spend-state/full-table parity construction.
+  - [x] `PHASE_C_READY` transition now occurs on strict catch-up completion (`tip-already-synced` and `strict-replay-catchup` triggers).
 - [ ] Implement large batch write path and idempotent commit boundaries.
 - [ ] Implement rollback delta windows and bounded reorg rewind.
 - [ ] Implement invariants:
@@ -947,16 +959,19 @@ This checklist is the build order for the first production implementation.
     - `phase_b_compaction_throttle`
   - [ ] add Phase D promotion config surface (including enable/disable for automatic strict promotion after `PHASE_D_READY`).
 - [x] Surface readiness in startup and stats:
-  - startup log includes mode + `PHASE_A_READY`/`PHASE_B_READY`
+  - startup log includes mode + `PHASE_A_READY`/`PHASE_B_READY`/`PHASE_C_READY`
   - `/stats` includes `Controller.Progressive Boot` map
   - startup log includes effective worker-thread selection and bitcoind RPC client count
   - startup capture log includes effective `shards` + `inflight` selections
+  - `Controller.Progressive Boot` now includes `phase_b_checkpoint_height` and `phase_c_checkpoint_height`
 - [x] Implement progressive-mode RPC readiness gate for the main Electrum server:
   - pre-ready calls now return `METHOD_NOT_READY` (`Code_App_MethodNotReady`)
   - payload includes `method`, `current_readiness`, `required_readiness` (JSON string in error message)
-  - current implementation intentionally uses a minimal contract while Phase A is in progress:
+  - current implementation now enforces a staged readiness contract:
     - `server.*` available at `BOOTSTRAP`
-    - all other Electrum methods require `PHASE_A_READY`
+    - core chain/tx/header/mempool and broadcast methods require `PHASE_A_READY`
+    - history/status/subscription/mempool-per-script methods require `PHASE_B_READY`
+    - balance/listunspent/utxo/rpa/reusable methods require `PHASE_C_READY`
 - [ ] Implement full status API fields for readiness, phase, indexed coverage, and required readiness map.
   - [x] `Server` stats now expose `progressiveReadiness.current` and `progressiveReadiness.required_by_method`.
   - [ ] still pending: explicit `phase`, `phase_tip_height`, and `fully_indexed_height`.
