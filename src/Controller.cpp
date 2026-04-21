@@ -1437,6 +1437,9 @@ bool Controller::runPhaseBBulkIngest(std::optional<unsigned> *checkpointOut,
                                                  : Options::defaultPhaseBCompactionThrottle;
     size_t effectiveBatchTarget = batchTargetRecords;
     quint64 throttleEvents = 0u;
+    QString lastThrottleReason;
+    unsigned lastThrottleSleepMsec = 0u;
+    double lastThrottleLogTs = 0.0;
     std::vector<Storage::PhaseBTxHashHeightRecord> batch;
     batch.reserve(batchTargetRecords);
 
@@ -1448,22 +1451,49 @@ bool Controller::runPhaseBBulkIngest(std::optional<unsigned> *checkpointOut,
         const quint64 highPendingMiB = quint64(512u) * quint64(std::max(1u, compactionThrottle));
         const quint64 medPendingMiB = highPendingMiB / 2ull;
         unsigned sleepMsec = 0u;
+        QString throttleReason;
         if (s.writeStopped) {
             sleepMsec = std::min(500u, 40u + compactionThrottle * 40u);
             effectiveBatchTarget = std::max<size_t>(1000u, effectiveBatchTarget / 2u);
+            throttleReason = QStringLiteral("write_stopped");
         } else if (s.memtableFlushPending || s.level0Files >= quint64(8u + compactionThrottle)) {
             sleepMsec = std::min(300u, 15u + compactionThrottle * 20u);
             effectiveBatchTarget = std::max<size_t>(1000u, effectiveBatchTarget * 2u / 3u);
+            throttleReason = s.memtableFlushPending ? QStringLiteral("memtable_flush_pending")
+                                                    : QStringLiteral("level0_files_high");
         } else if (pendingMiB >= highPendingMiB) {
             sleepMsec = std::min(220u, 10u + compactionThrottle * 12u);
             effectiveBatchTarget = std::max<size_t>(1000u, effectiveBatchTarget * 3u / 4u);
+            throttleReason = QStringLiteral("pending_compaction_high");
         } else if (pendingMiB >= medPendingMiB) {
             sleepMsec = std::min(120u, 5u + compactionThrottle * 6u);
+            throttleReason = QStringLiteral("pending_compaction_medium");
         } else if (effectiveBatchTarget < batchTargetRecords) {
             effectiveBatchTarget = std::min(batchTargetRecords, effectiveBatchTarget + std::max<size_t>(1000u, batchTargetRecords / 10u));
         }
         if (sleepMsec) {
             ++throttleEvents;
+            const double now = Util::getTimeSecs();
+            const bool shouldLog = throttleReason != lastThrottleReason
+                                   || sleepMsec != lastThrottleSleepMsec
+                                   || (now - lastThrottleLogTs) >= 5.0;
+            if (shouldLog) {
+                Log() << "Phase B bulk ingest: compaction throttle triggered "
+                      << "(reason=" << throttleReason
+                      << ", sleep_ms=" << sleepMsec
+                      << ", pending_mib=" << qulonglong(pendingMiB)
+                      << ", pending_high_mib=" << qulonglong(highPendingMiB)
+                      << ", pending_med_mib=" << qulonglong(medPendingMiB)
+                      << ", level0_files=" << qulonglong(s.level0Files)
+                      << ", memtable_flush_pending=" << s.memtableFlushPending
+                      << ", write_stopped=" << s.writeStopped
+                      << ", effective_batch_records=" << qulonglong(effectiveBatchTarget)
+                      << ", configured_batch_records=" << qulonglong(batchTargetRecords)
+                      << ")";
+                lastThrottleReason = throttleReason;
+                lastThrottleSleepMsec = sleepMsec;
+                lastThrottleLogTs = now;
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds(sleepMsec));
         }
     };
