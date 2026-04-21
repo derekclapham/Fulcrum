@@ -75,11 +75,7 @@ constexpr unsigned kPhaseAAdaptiveBacklogCapHighPressure = 96u;
 constexpr unsigned kPhaseAAdaptiveBacklogCapMediumPressure = 160u;
 constexpr unsigned kPhaseAAdaptiveExtraThrottleHighPressureMsec = 40u;
 constexpr unsigned kPhaseAAdaptiveExtraThrottleMediumPressureMsec = 20u;
-constexpr double kPhaseAAdaptiveWriteLatencyHighMsec = 18.0;
-constexpr double kPhaseAAdaptiveWriteLatencyLowMsec = 6.0;
 constexpr unsigned kPhaseAAdaptiveAdjustEveryNCompletions = 64u;
-constexpr size_t kPhaseAAdaptiveQueuedBytesHigh = 128ull * 1024ull * 1024ull; // 128 MiB
-constexpr size_t kPhaseAAdaptiveQueuedBytesLow = 32ull * 1024ull * 1024ull;   // 32 MiB
 constexpr int kPhaseAFastCaptureAutoShardCap = 16;
 const QString inconsistentStateSorry("\n\nThe database is now likely in an inconsistent state. "
                                      "To recover, you will need to delete the datadir and do a full resynch. "
@@ -189,19 +185,25 @@ bool buildPhaseAFrameFromRawBlock(const Controller::PhaseABlockData &rawBlockDat
     const auto cblock = BTC::Deserialize<bitcoin::CBlock>(rawBlockData.rawBlock, 0, allowSegWit, allowMimble,
                                                           allowCashTokens,
                                                           allowMimble /* throw if junk at end if Litecoin */);
+    // Reuse thread-local containers to avoid repeated heap churn on the hot Phase A decode/pack path.
+    struct PhaseAFrameScratch {
+        std::vector<QByteArray> txHashes;
+    };
+    thread_local PhaseAFrameScratch scratch;
+
     size_t nTx = cblock.vtx.size(), nIns = 0u, nOuts = 0u;
-    std::vector<QByteArray> txHashes;
-    txHashes.reserve(nTx);
+    scratch.txHashes.clear();
+    scratch.txHashes.reserve(nTx);
     for (const auto &tx : cblock.vtx) {
         nIns += tx->vin.size();
         nOuts += tx->vout.size();
-        txHashes.push_back(BTC::Hash2ByteArrayRev(tx->GetHash()));
+        scratch.txHashes.push_back(BTC::Hash2ByteArrayRev(tx->GetHash()));
     }
 
     const QByteArray payload = buildPhaseAFramePayload(
         unsigned(rawBlockData.height), rawBlockData.rawBlockSizeBytes, rawBlockData.rawBlockSizeBytes,
         nTx, nIns, nOuts, 0u /* Phase A raw path defers address/script-hash indexing to later phases */,
-        rawBlockData.hash, rawBlockData.rawBlock.left(headerSize), txHashes
+        rawBlockData.hash, rawBlockData.rawBlock.left(headerSize), scratch.txHashes
     );
     *frameOut = buildPhaseAFrameFromPayload(payload);
     if (nTxOut) *nTxOut = nTx;
@@ -2002,6 +2004,11 @@ void Controller::onPhaseAFastCaptureComplete(const bool ok, const unsigned heigh
     int maxInFlight = 0;
     int minInFlight = 0;
     double writeEwmaMsec = 0.0;
+    const bool adaptiveEnabled = options && options->phaseAAdaptiveEnable;
+    const auto queuedBytesHigh = size_t(options ? options->phaseAQueuedBytesHighMiB : Options::defaultPhaseAQueuedBytesHighMiB) * 1024ull * 1024ull;
+    const auto queuedBytesLow = size_t(options ? options->phaseAQueuedBytesLowMiB : Options::defaultPhaseAQueuedBytesLowMiB) * 1024ull * 1024ull;
+    const auto flushHighMsec = options ? options->phaseAFlushHighMsec : Options::defaultPhaseAFlushHighMsec;
+    const auto flushLowMsec = options ? options->phaseAFlushLowMsec : Options::defaultPhaseAFlushLowMsec;
     {
         std::lock_guard g(fc.queueMut);
         if (writeMsec >= 0.0) {
@@ -2014,17 +2021,17 @@ void Controller::onPhaseAFastCaptureComplete(const bool ok, const unsigned heigh
             }
         }
         ++fc.adjustCounter;
-        if (fc.adjustCounter >= kPhaseAAdaptiveAdjustEveryNCompletions) {
+        if (adaptiveEnabled && fc.adjustCounter >= kPhaseAAdaptiveAdjustEveryNCompletions) {
             fc.adjustCounter = 0u;
             const size_t currentPending = fc.queue.size() + fc.activeJobs;
             const bool highPressure = fc.haveWriteLatencySample
-                                      && (fc.writeLatencyEwmaMsec >= kPhaseAAdaptiveWriteLatencyHighMsec
+                                      && (fc.writeLatencyEwmaMsec >= flushHighMsec
                                           || currentPending >= size_t(std::max(1, fc.inFlightTarget)) * 9u / 10u
-                                          || fc.queuedBytes >= kPhaseAAdaptiveQueuedBytesHigh);
+                                          || fc.queuedBytes >= queuedBytesHigh);
             const bool lowPressure = fc.haveWriteLatencySample
-                                     && (fc.writeLatencyEwmaMsec <= kPhaseAAdaptiveWriteLatencyLowMsec
+                                     && (fc.writeLatencyEwmaMsec <= flushLowMsec
                                          && currentPending <= size_t(std::max(1, fc.inFlightTarget)) / 3u
-                                         && fc.queuedBytes <= kPhaseAAdaptiveQueuedBytesLow);
+                                         && fc.queuedBytes <= queuedBytesLow);
             if (highPressure) {
                 fc.inFlightTarget = std::max(fc.minInFlight, fc.inFlightTarget - 1);
             } else if (lowPressure) {
@@ -2041,10 +2048,10 @@ void Controller::onPhaseAFastCaptureComplete(const bool ok, const unsigned heigh
     }
 
     // Feed adaptive downloader throttling knobs consumed by DownloadBlocksTask.
-    const bool adaptiveHigh = pendingJobs >= size_t(std::max(1, inflightTarget)) * 9u / 10u
-                              || queuedBytes >= kPhaseAAdaptiveQueuedBytesHigh;
-    const bool adaptiveMedium = pendingJobs >= size_t(std::max(1, inflightTarget)) * 2u / 3u
-                                || queuedBytes >= kPhaseAAdaptiveQueuedBytesLow;
+    const bool adaptiveHigh = adaptiveEnabled && (pendingJobs >= size_t(std::max(1, inflightTarget)) * 9u / 10u
+                                                  || queuedBytes >= queuedBytesHigh);
+    const bool adaptiveMedium = adaptiveEnabled && (pendingJobs >= size_t(std::max(1, inflightTarget)) * 2u / 3u
+                                                    || queuedBytes >= queuedBytesLow);
     if (adaptiveHigh) {
         phaseAAdaptiveBacklogCap.store(kPhaseAAdaptiveBacklogCapHighPressure, std::memory_order_relaxed);
         phaseAAdaptiveExtraThrottleMsec.store(kPhaseAAdaptiveExtraThrottleHighPressureMsec, std::memory_order_relaxed);
@@ -2116,6 +2123,9 @@ unsigned Controller::downloadTaskRecommendedThrottleTimeMsec(unsigned bnum) cons
 
         const unsigned adaptiveCap = phaseAAdaptiveBacklogCap.load(std::memory_order_relaxed);
         const unsigned adaptiveExtraMsec = phaseAAdaptiveExtraThrottleMsec.load(std::memory_order_relaxed);
+        const bool adaptiveEnabled = options && options->phaseAAdaptiveEnable;
+        const auto queuedBytesHigh = size_t(options ? options->phaseAQueuedBytesHighMiB : Options::defaultPhaseAQueuedBytesHighMiB) * 1024ull * 1024ull;
+        const auto queuedBytesLow = size_t(options ? options->phaseAQueuedBytesLowMiB : Options::defaultPhaseAQueuedBytesLowMiB) * 1024ull * 1024ull;
         if (phaseAFastCapture.enabled && adaptiveCap > 0u)
             maxBackLog = std::min(maxBackLog, int(adaptiveCap));
 
@@ -2134,6 +2144,12 @@ unsigned Controller::downloadTaskRecommendedThrottleTimeMsec(unsigned bnum) cons
                 maxBackLog = std::min(maxBackLog, 48);
             }
         }
+        if (phaseAFastCapture.enabled && adaptiveEnabled) {
+            if (phaseAQueueBytes >= queuedBytesHigh)
+                maxBackLog = std::min(maxBackLog, 32);
+            else if (phaseAQueueBytes >= queuedBytesLow)
+                maxBackLog = std::min(maxBackLog, 64);
+        }
 
         const int diff = int(bnum) - int(sm->dlResultsHtNext.load()); // note: dlResultsHtNext is not guarded by the lock but it is an atomic value, so that's fine.
         if ( diff > maxBackLog ) {
@@ -2143,7 +2159,7 @@ unsigned Controller::downloadTaskRecommendedThrottleTimeMsec(unsigned bnum) cons
             const auto base = std::min(10u + 5u*unsigned(diff - maxBackLog - 1), 50u); // TODO: also have this be tuneable
             return std::min(base + adaptiveExtraMsec, 200u);
         }
-        if (phaseAFastCapture.enabled && adaptiveExtraMsec > 0u && diff > (maxBackLog / 2)) {
+        if (phaseAFastCapture.enabled && adaptiveEnabled && adaptiveExtraMsec > 0u && diff > (maxBackLog / 2)) {
             return std::min(adaptiveExtraMsec, 50u);
         }
     }

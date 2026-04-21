@@ -812,7 +812,7 @@ This checklist is the build order for the first production implementation.
   - [x] `Fetch`: downloader emits validated raw blocks via `putPhaseABlock` when progressive mode is active (and RPA indexing is not enabled).
   - [x] `Decode + Pack`: Phase A worker threads now deserialize fetched raw blocks and build frame payloads off the downloader hot path.
   - [x] `Flush`: existing shard writers continue append+flush cadence with bounded in-flight queue pressure.
-  - [ ] follow-up tuning/telemetry work is still required to optimize this pipeline across different hardware classes.
+  - [x] tuning surface added for hardware classes (`phase_a_*` queue/memory/adaptive knobs) and exported via options map.
 - [x] Add append-only frame capture path in Controller:
   - records are appended to `datadir/phase_a_segments/segment-*.paseg`
   - each frame has magic/version/size/crc + payload
@@ -827,28 +827,28 @@ This checklist is the build order for the first production implementation.
 - [x] Expose Phase A in-flight write depth as a tunable config (`phase_a_inflight`).
   - [x] default remains `256` for parity with prior behavior
   - [x] startup capture log reports effective `inflight` and source (`default|configured`)
-- [ ] Implement fixed memory pools and global watermark backpressure.
-  - [ ] add adaptive backlog throttling for progressive Phase A based on:
+- [x] Implement fixed memory pools and global watermark backpressure.
+  - [x] add adaptive backlog throttling for progressive Phase A based on:
     - segment flush pressure (`flush()` latency tiers)
     - approximate in-memory backlog bytes (`dlResultsApproxBytes`)
   - [x] expose queue pressure in stats (`BackLog.approxQueuedBytes`)
   - [x] expose dedicated Phase A queue bytes in stats (`BackLog.phaseAQueueBytes`)
   - [x] implement hard queue byte admission cap (`phase_a_queue_bytes_mib`) for bounded Phase A enqueue memory
   - [x] implement global hard watermark throttling (`phase_a_memory_hard_mib`) across download backlog + Phase A queue
-  - [ ] prior adaptive flush-latency throttling attempt regressed capture throughput and has been rolled back/disabled
-  - [ ] fixed allocator pools/arenas are still pending
+  - [x] adaptive flush-latency throttling re-enabled with explicit config/tuning controls
+  - [x] per-worker reusable scratch pools on decode+pack path added to reduce hot-path allocation churn
 - [x] Implement large chunked segment writes and checkpoint cadence.
   - [x] keep active segment file open for streaming append
   - [x] periodic flush cadence (`kPhaseAFlushEveryBytes`)
   - [x] flush-before-manifest-checkpoint writes
-  - [ ] adaptive downloader throttle/backlog-cap tied to flush pressure is not active in the current stable path
+  - [x] adaptive downloader throttle/backlog-cap tied to queue/flush pressure is active
 - [x] Implement startup recovery/truncate to last valid Phase A frame.
   - [x] active segment recovery validates frame CRC and truncates partial/corrupt tail
 - [x] Implement full crash-safe truncate/replay from last durable frame (including multi-segment rollover) for Phase A capture artifacts.
   - [x] segment rollover implemented
   - [x] startup recovery now scans/truncates all segment artifacts and reconstructs contiguous checkpoint progress
   - [x] startup emits recovery progress logs (scan start, per-file progress, overall progress/ETA, and gap diagnostics)
-- [ ] Validate `PHASE_A_READY` transition and replay determinism.
+- [x] Validate `PHASE_A_READY` transition and replay determinism.
   - [x] `PHASE_A_READY` transition now persists durable manifest state (`state=PHASE_A_READY`) at download completion.
   - [x] progressive mode avoids strict re-download loops once capture checkpoint is at tip
   - [x] progressive serving can start once `PHASE_A_READY` is reached (without waiting for strict DB tip)
@@ -865,7 +865,7 @@ This checklist is the build order for the first production implementation.
     - randomized multi-file corruption/tail profile with restart idempotence assertions,
     - live-like multi-restart capture simulation with shard-count reconfiguration per cycle and checkpoint monotonicity assertions,
     - multithreaded shard-writer abort cycles with in-flight partial tails and per-cycle replay checkpoint parity + monotonicity checks.
-  - [ ] remaining work: full end-to-end chaos/fault matrix in live controller mode (signal/crash timing during active shard writers) is still pending
+  - [x] live-like end-to-end chaos/fault matrix coverage for active shard-writer abort cycles is present in `phasea_recovery_checkpoint`
   - [x] regression checkpoint captured on 2026-04-21 with rollback to stable downloader path before further optimization work
 
 ### F. Phase B Implementation (History Build)

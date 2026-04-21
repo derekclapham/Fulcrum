@@ -1753,6 +1753,64 @@ void App::parseArgs()
         Util::AsyncOnObject(this, [val] { DebugM("config: phase_a_memory_hard_mib = ", val); });
     }
 
+    // conf: phase_a_adaptive_enable
+    if (conf.hasValue("phase_a_adaptive_enable")) {
+        bool ok{};
+        const bool val = conf.boolValue("phase_a_adaptive_enable", Options::defaultPhaseAAdaptiveEnable, &ok);
+        if (!ok)
+            throw BadArgs("phase_a_adaptive_enable: bad value. Specify a boolean value such as 0, 1, true, false, yes, no");
+        options->phaseAAdaptiveEnable = val;
+        Util::AsyncOnObject(this, [val] { DebugM("config: phase_a_adaptive_enable = ", val); });
+    }
+
+    // conf: phase_a_flush_high_msec
+    if (conf.hasValue("phase_a_flush_high_msec")) {
+        bool ok{};
+        const auto val = conf.value("phase_a_flush_high_msec").trimmed().toDouble(&ok);
+        if (!ok || !Options::isPhaseAFlushMsecInRange(val))
+            throw BadArgs(QString("phase_a_flush_high_msec: bad value. Specify a number in [%1, %2]")
+                          .arg(Options::phaseAFlushMsecMin).arg(Options::phaseAFlushMsecMax));
+        options->phaseAFlushHighMsec = val;
+        Util::AsyncOnObject(this, [val] { DebugM("config: phase_a_flush_high_msec = ", val); });
+    }
+
+    // conf: phase_a_flush_low_msec
+    if (conf.hasValue("phase_a_flush_low_msec")) {
+        bool ok{};
+        const auto val = conf.value("phase_a_flush_low_msec").trimmed().toDouble(&ok);
+        if (!ok || !Options::isPhaseAFlushMsecInRange(val))
+            throw BadArgs(QString("phase_a_flush_low_msec: bad value. Specify a number in [%1, %2]")
+                          .arg(Options::phaseAFlushMsecMin).arg(Options::phaseAFlushMsecMax));
+        options->phaseAFlushLowMsec = val;
+        Util::AsyncOnObject(this, [val] { DebugM("config: phase_a_flush_low_msec = ", val); });
+    }
+    if (options->phaseAFlushLowMsec > options->phaseAFlushHighMsec)
+        std::swap(options->phaseAFlushLowMsec, options->phaseAFlushHighMsec);
+
+    // conf: phase_a_queued_bytes_high_mib
+    if (conf.hasValue("phase_a_queued_bytes_high_mib")) {
+        bool ok{};
+        const int val = conf.intValue("phase_a_queued_bytes_high_mib", int(Options::defaultPhaseAQueuedBytesHighMiB), &ok);
+        if (!ok || val < 0 || !Options::isPhaseAQueuedBytesMiBInRange(unsigned(val)))
+            throw BadArgs(QString("phase_a_queued_bytes_high_mib: bad value. Specify an integer in [%1, %2]")
+                          .arg(Options::phaseAQueuedBytesMiBMin).arg(Options::phaseAQueuedBytesMiBMax));
+        options->phaseAQueuedBytesHighMiB = unsigned(val);
+        Util::AsyncOnObject(this, [val] { DebugM("config: phase_a_queued_bytes_high_mib = ", val); });
+    }
+
+    // conf: phase_a_queued_bytes_low_mib
+    if (conf.hasValue("phase_a_queued_bytes_low_mib")) {
+        bool ok{};
+        const int val = conf.intValue("phase_a_queued_bytes_low_mib", int(Options::defaultPhaseAQueuedBytesLowMiB), &ok);
+        if (!ok || val < 0 || !Options::isPhaseAQueuedBytesMiBInRange(unsigned(val)))
+            throw BadArgs(QString("phase_a_queued_bytes_low_mib: bad value. Specify an integer in [%1, %2]")
+                          .arg(Options::phaseAQueuedBytesMiBMin).arg(Options::phaseAQueuedBytesMiBMax));
+        options->phaseAQueuedBytesLowMiB = unsigned(val);
+        Util::AsyncOnObject(this, [val] { DebugM("config: phase_a_queued_bytes_low_mib = ", val); });
+    }
+    if (options->phaseAQueuedBytesLowMiB > options->phaseAQueuedBytesHighMiB)
+        std::swap(options->phaseAQueuedBytesLowMiB, options->phaseAQueuedBytesHighMiB);
+
     // CLI: --db-upgrade
     if (parser.isSet("db-upgrade")) {
         options->db.doUpgrade = true;

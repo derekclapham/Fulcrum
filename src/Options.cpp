@@ -220,6 +220,14 @@ QVariantMap Options::toMap() const
     m["phase_a_queue_bytes_mib"] = phaseAQueueBytesMiB;
     // phase_a_memory_hard_mib
     m["phase_a_memory_hard_mib"] = phaseAMemoryHardMiB;
+    // phase_a_adaptive_enable
+    m["phase_a_adaptive_enable"] = phaseAAdaptiveEnable;
+    // phase_a_flush_high_msec / phase_a_flush_low_msec
+    m["phase_a_flush_high_msec"] = phaseAFlushHighMsec;
+    m["phase_a_flush_low_msec"] = phaseAFlushLowMsec;
+    // phase_a_queued_bytes_high_mib / phase_a_queued_bytes_low_mib
+    m["phase_a_queued_bytes_high_mib"] = phaseAQueuedBytesHighMiB;
+    m["phase_a_queued_bytes_low_mib"] = phaseAQueuedBytesLowMiB;
 
     return m;
 }

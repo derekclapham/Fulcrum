@@ -395,6 +395,31 @@ public:
         return n >= phaseAMemoryHardMiBMin && n <= phaseAMemoryHardMiBMax;
     }
     unsigned phaseAMemoryHardMiB = defaultPhaseAMemoryHardMiB;
+
+    // config: phase_a_adaptive_enable
+    // Enable adaptive Phase A queue/backpressure tuning based on writer latency + queue pressure.
+    static constexpr bool defaultPhaseAAdaptiveEnable = true;
+    bool phaseAAdaptiveEnable = defaultPhaseAAdaptiveEnable;
+
+    // config: phase_a_flush_high_msec / phase_a_flush_low_msec
+    // Writer latency thresholds (EWMA) used by adaptive backpressure logic.
+    static constexpr double defaultPhaseAFlushHighMsec = 18.0, defaultPhaseAFlushLowMsec = 6.0;
+    static constexpr double phaseAFlushMsecMin = 0.1, phaseAFlushMsecMax = 2000.0;
+    static constexpr bool isPhaseAFlushMsecInRange(double n) {
+        return n >= phaseAFlushMsecMin && n <= phaseAFlushMsecMax;
+    }
+    double phaseAFlushHighMsec = defaultPhaseAFlushHighMsec;
+    double phaseAFlushLowMsec = defaultPhaseAFlushLowMsec;
+
+    // config: phase_a_queued_bytes_high_mib / phase_a_queued_bytes_low_mib
+    // Queue pressure thresholds used by adaptive backpressure logic.
+    static constexpr unsigned defaultPhaseAQueuedBytesHighMiB = 128, defaultPhaseAQueuedBytesLowMiB = 32;
+    static constexpr unsigned phaseAQueuedBytesMiBMin = 1, phaseAQueuedBytesMiBMax = 65536;
+    static constexpr bool isPhaseAQueuedBytesMiBInRange(unsigned n) {
+        return n >= phaseAQueuedBytesMiBMin && n <= phaseAQueuedBytesMiBMax;
+    }
+    unsigned phaseAQueuedBytesHighMiB = defaultPhaseAQueuedBytesHighMiB;
+    unsigned phaseAQueuedBytesLowMiB = defaultPhaseAQueuedBytesLowMiB;
 };
 
 /// A class encapsulating a simple read-only config file format.  The format is similar to the bitcoin.conf format
