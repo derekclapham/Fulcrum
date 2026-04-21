@@ -827,6 +827,9 @@ This checklist is the build order for the first production implementation.
 - [x] Surface readiness in startup and stats:
   - startup log includes mode + `PHASE_A_READY`/`PHASE_B_READY`
   - `/stats` includes `Controller.Progressive Boot` map
+- [x] Implement progressive-mode RPC readiness gate for the main Electrum server:
+  - pre-ready calls now return `METHOD_NOT_READY` (`Code_App_MethodNotReady`)
+  - payload includes `method`, `current_readiness`, `required_readiness` (JSON string in error message)
 - [ ] Implement full status API fields for readiness, phase, indexed coverage, and required readiness map.
 - [ ] Implement strict/progressive/dual endpoint behavior exactly as specified.
 - [ ] Add operator docs for startup, tuning, and recovery procedures.

@@ -38,6 +38,7 @@
 #include <QCoreApplication>
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonDocument>
 #include <QtNetwork>
 #include <QSslCertificate>
 #include <QSslKey>
@@ -403,6 +404,80 @@ ServerBase::ServerBase(SrvMgr *sm,
 }
 ServerBase::~ServerBase() { stop(); }
 
+/*static*/
+QString ServerBase::progressiveReadinessToString(const ProgressiveReadiness readiness)
+{
+    switch (readiness) {
+    case ProgressiveReadiness::Bootstrap: return "BOOTSTRAP";
+    case ProgressiveReadiness::PhaseAReady: return "PHASE_A_READY";
+    case ProgressiveReadiness::PhaseBReady: return "PHASE_B_READY";
+    case ProgressiveReadiness::PhaseCReady: return "PHASE_C_READY";
+    }
+    return "BOOTSTRAP";
+}
+
+ServerBase::ProgressiveReadiness ServerBase::currentProgressiveReadiness() const
+{
+    // NOTE: the current implementation only has durable A/B markers.
+    // We conservatively map PHASE_B_READY to PHASE_C_READY here because the legacy controller flips PHASE_B_READY
+    // only once it reaches the normal steady-state path.
+    if (storage->isPhaseBReady())
+        return ProgressiveReadiness::PhaseCReady;
+    if (storage->isPhaseAReady())
+        return ProgressiveReadiness::PhaseAReady;
+    return ProgressiveReadiness::Bootstrap;
+}
+
+bool ServerBase::methodIsReadyForProgressiveMode(QStringView method, ProgressiveReadiness *requiredOut) const
+{
+    using PR = ProgressiveReadiness;
+    PR required = PR::Bootstrap;
+
+    if (method.startsWith(u"server.")) {
+        required = PR::Bootstrap;
+    } else if (method == u"blockchain.block.header" || method == u"blockchain.block.headers"
+               || method == u"blockchain.header.get" || method == u"blockchain.headers.get_tip"
+               || method == u"blockchain.headers.subscribe" || method == u"blockchain.headers.unsubscribe"
+               || method == u"blockchain.estimatefee" || method == u"blockchain.relayfee"
+               || method == u"mempool.get_fee_histogram" || method == u"mempool.get_info"
+               || method == u"daemon.passthrough"
+               || method.startsWith(u"blockchain.transaction.dsproof.")
+               || method.startsWith(u"blockchain.transaction.")) {
+        required = PR::PhaseAReady;
+    } else if (method == u"blockchain.scripthash.get_balance" || method == u"blockchain.scripthash.listunspent"
+               || method == u"blockchain.address.get_balance" || method == u"blockchain.address.listunspent"
+               || method == u"blockchain.utxo.get_info"
+               || method.startsWith(u"blockchain.rpa.")
+               || method.startsWith(u"blockchain.reusable.")) {
+        required = PR::PhaseCReady;
+    } else if (method.startsWith(u"blockchain.scripthash.")
+               || method.startsWith(u"blockchain.address.")) {
+        required = PR::PhaseBReady;
+    }
+
+    if (requiredOut)
+        *requiredOut = required;
+
+    const auto current = currentProgressiveReadiness();
+    return int(current) >= int(required);
+}
+
+QString ServerBase::buildMethodNotReadyMessage(QStringView method, const ProgressiveReadiness current,
+                                               const ProgressiveReadiness required) const
+{
+    const QString requiredStr = progressiveReadinessToString(required);
+    const QVariantMap payload{
+        { "code", "METHOD_NOT_READY" },
+        { "message", QString("Method requires %1").arg(requiredStr) },
+        { "data", QVariantMap{
+            { "method", method.toString() },
+            { "current_readiness", progressiveReadinessToString(current) },
+            { "required_readiness", requiredStr },
+        }},
+    };
+    return QString::fromUtf8(QJsonDocument::fromVariant(payload).toJson(QJsonDocument::Compact));
+}
+
 // this must be called in the thread context of this thread
 QVariant ServerBase::stats() const
 {
@@ -696,6 +771,17 @@ void ServerBase::onMessage(IdMixin::Id clientId, RPC::BatchId batchId, const RPC
         if (!member)
             Error() << "Unknown method: \"" << m.method << "\". This shouldn't happen. FIXME! Json: " << m.toJsonUtf8();
         else {
+            if (shouldApplyProgressiveReadinessGate()
+                && options->progressiveBootMode == Options::ProgressiveBootMode::Progressive) {
+                ProgressiveReadiness required{};
+                const auto current = currentProgressiveReadiness();
+                if (!methodIsReadyForProgressiveMode(QStringView{m.method}, &required)) {
+                    emit c->sendError(false, RPC::ErrorCodes::Code_App_MethodNotReady,
+                                      buildMethodNotReadyMessage(QStringView{m.method}, current, required),
+                                      batchId, m.id);
+                    return;
+                }
+            }
             // indicate a good request, accepted request
             ++c->info.nRequestsRcv;
             try {

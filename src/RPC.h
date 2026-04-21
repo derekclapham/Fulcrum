@@ -69,6 +69,10 @@ namespace RPC {
         Code_App_ExcessiveFlood = 3,
         /// Limit exceeded
         Code_App_LimitExceeded = 4,
+        /// Method exists but is not yet available for the node's current progressive readiness level.
+        Code_App_MethodNotReady = 5,
+        /// Method/query range is not yet indexed for the requested height window.
+        Code_App_RangeNotReady = 6,
     };
 
     using KeySet = QSet<QString>;
