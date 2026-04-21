@@ -441,6 +441,16 @@ public:
     // Enables/disables Phase B shard-run merge stage on startup.
     static constexpr bool defaultPhaseBMergeEnable = true;
     bool phaseBMergeEnable = defaultPhaseBMergeEnable;
+
+    // config: phase_b_ingest_batch_records
+    // Target number of merged records per RocksDB batch write during Phase B bulk ingest.
+    static constexpr unsigned defaultPhaseBIngestBatchRecords = 20000,
+                              phaseBIngestBatchRecordsMin = 100,
+                              phaseBIngestBatchRecordsMax = 2000000;
+    static constexpr bool isPhaseBIngestBatchRecordsInRange(unsigned n) {
+        return n >= phaseBIngestBatchRecordsMin && n <= phaseBIngestBatchRecordsMax;
+    }
+    unsigned phaseBIngestBatchRecords = defaultPhaseBIngestBatchRecords;
 };
 
 /// A class encapsulating a simple read-only config file format.  The format is similar to the bitcoin.conf format

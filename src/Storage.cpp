@@ -167,6 +167,7 @@ namespace {
                                 kPhaseAReady{"PHASE_A_READY"}, kPhaseBReady{"PHASE_B_READY"},
                                 kTrue(reinterpret_cast<const char *>(&trueMem), sizeof(trueMem)),
                                 kFalse(reinterpret_cast<const char *>(&falseMem), sizeof(falseMem));
+    static const QByteArray kPhaseBTxHashHeightPrefix{"phase_b_txh:"};
 
     static constexpr QByteArray::size_type kRpaShortBlockHashLen = 4; // Changing this will cause RPA DB format incompatibility
     static_assert(kRpaShortBlockHashLen <= HashLen);
@@ -4283,6 +4284,49 @@ void Storage::setPhaseBReady(const bool val)
     GenericDBPut(p->db, p->db.meta, kPhaseBReady, slice, errPrefix, p->db.defWriteOpts);
     p->progressiveReadiness.phaseBReadyCachedVal = int(val);
     DebugM("Wrote PHASE_B_READY = ", val, " to db");
+}
+
+bool Storage::ingestPhaseBTxHashHeightBatch(const std::vector<PhaseBTxHashHeightRecord> &records,
+                                            quint64 *rowsWrittenOut, QString *errorOut)
+{
+    if (rowsWrittenOut)
+        *rowsWrittenOut = 0u;
+    if (!p->db.meta)
+        return false;
+    if (records.empty())
+        return true;
+
+    static const QString errPrefix("Error writing phase_b txhash->height batch");
+    try {
+        ExclusiveLockGuard g(p->blocksLock);
+        rocksdb::WriteBatch batch;
+        quint64 rows = 0u;
+        QByteArray key;
+        key.reserve(kPhaseBTxHashHeightPrefix.size() + HashLen);
+        for (const auto &row : records) {
+            if (row.txHash.size() != HashLen)
+                continue;
+            key = kPhaseBTxHashHeightPrefix;
+            key.append(row.txHash);
+            GenericBatchPut(batch, p->db.meta, key, SerializeScalar<false>(row.height), errPrefix);
+            ++rows;
+        }
+        if (!rows)
+            return true;
+        const auto status = p->db->Write(p->db.defWriteOpts, &batch);
+        if (!status.ok()) {
+            if (errorOut)
+                *errorOut = StatusString(status);
+            return false;
+        }
+        if (rowsWrittenOut)
+            *rowsWrittenOut = rows;
+        return true;
+    } catch (const std::exception &e) {
+        if (errorOut)
+            *errorOut = e.what();
+        return false;
+    }
 }
 
 bool Storage::isPhaseAReady() const

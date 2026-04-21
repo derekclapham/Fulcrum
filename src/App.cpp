@@ -1843,6 +1843,17 @@ void App::parseArgs()
         Util::AsyncOnObject(this, [val] { DebugM("config: phase_b_merge_enable = ", val); });
     }
 
+    // conf: phase_b_ingest_batch_records
+    if (conf.hasValue("phase_b_ingest_batch_records")) {
+        bool ok{};
+        const int val = conf.intValue("phase_b_ingest_batch_records", int(Options::defaultPhaseBIngestBatchRecords), &ok);
+        if (!ok || val < 0 || !Options::isPhaseBIngestBatchRecordsInRange(unsigned(val)))
+            throw BadArgs(QString("phase_b_ingest_batch_records: bad value. Specify an integer in [%1, %2]")
+                          .arg(Options::phaseBIngestBatchRecordsMin).arg(Options::phaseBIngestBatchRecordsMax));
+        options->phaseBIngestBatchRecords = unsigned(val);
+        Util::AsyncOnObject(this, [val] { DebugM("config: phase_b_ingest_batch_records = ", val); });
+    }
+
     // CLI: --db-upgrade
     if (parser.isSet("db-upgrade")) {
         options->db.doUpgrade = true;

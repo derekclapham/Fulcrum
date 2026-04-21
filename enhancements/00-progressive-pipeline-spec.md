@@ -883,11 +883,15 @@ This checklist is the build order for the first production implementation.
 - [x] Implement initial k-way merge of shard run files into deterministic merged outputs.
   - [x] merge per-shard sorted runs into `phase_b_merged/merged-shard-*.pbmrun`
   - [x] wire startup merge attempt in progressive mode after run generation
-- [ ] Implement bulk DB ingest path from merged shard outputs.
+- [x] Implement bulk DB ingest path from merged shard outputs.
+  - [x] ingest merged shard records in large batches into RocksDB (`phase_b_txh:*` keys in Meta CF for initial pipeline cut)
+  - [x] persist durable ingest progress in `phase_b_ingest_manifest.json` with per-shard completion markers
+  - [x] wire startup ingest attempt in progressive mode after merge
 - [ ] Implement compaction-aware adaptive throttle loop.
 - [x] Implement initial per-shard durable progress markers and resume for merge stage.
   - [x] persist shard completion journal in `phase_b_merge_manifest.json`
   - [x] skip/reuse already merged shard outputs on restart when manifest entries are valid
+  - [x] persist run-generation replay state in `phase_b_run_manifest.json` (`completed_source_files`, checkpoint, run file counters)
 - [ ] Implement tip-first backfill policy option for fastest user-visible utility.
 - [ ] Implement `PHASE_B_PARTIAL` then `PHASE_B_READY` transitions.
 
@@ -919,6 +923,7 @@ This checklist is the build order for the first production implementation.
     - `phase_b_shards`
     - `phase_b_run_flush_records`
     - `phase_b_merge_enable`
+    - `phase_b_ingest_batch_records`
 - [x] Surface readiness in startup and stats:
   - startup log includes mode + `PHASE_A_READY`/`PHASE_B_READY`
   - `/stats` includes `Controller.Progressive Boot` map

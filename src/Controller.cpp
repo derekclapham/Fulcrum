@@ -72,8 +72,10 @@ const QString kPhaseAShardFilePattern = QStringLiteral("segment-shard-*.paseg");
 const QString kPhaseBRunDirName = QStringLiteral("phase_b_runs");
 const QString kPhaseBRunFilePattern = QStringLiteral("run-shard-*-*.pbrun");
 const QString kPhaseBMergedDirName = QStringLiteral("phase_b_merged");
+const QString kPhaseBMergedFilePattern = QStringLiteral("merged-shard-*.pbmrun");
 const QString kPhaseBRunManifestFileName = QStringLiteral("phase_b_run_manifest.json");
 const QString kPhaseBMergeManifestFileName = QStringLiteral("phase_b_merge_manifest.json");
+const QString kPhaseBIngestManifestFileName = QStringLiteral("phase_b_ingest_manifest.json");
 const QString kPhaseManifestStateBootstrap = QStringLiteral("BOOTSTRAP");
 const QString kPhaseManifestStateRunning = QStringLiteral("A_RUNNING");
 const QString kPhaseManifestStateReady = QStringLiteral("PHASE_A_READY");
@@ -144,6 +146,19 @@ std::optional<std::pair<size_t, size_t>> parsePhaseBRunShardAndIndex(const QStri
     return std::make_pair(size_t(s), size_t(i));
 }
 
+std::optional<size_t> parsePhaseBMergedShardIndex(const QString &fileName)
+{
+    static const QRegularExpression re(QStringLiteral("^merged-shard-(\\d+)\\.pbmrun$"));
+    const auto m = re.match(fileName);
+    if (!m.hasMatch())
+        return std::nullopt;
+    bool ok = false;
+    const auto idx = m.capturedView(1).toULongLong(&ok);
+    if (!ok || idx > std::numeric_limits<size_t>::max())
+        return std::nullopt;
+    return size_t(idx);
+}
+
 int comparePhaseBRunRecord(const PhaseBRunRecord &a, const PhaseBRunRecord &b)
 {
     const auto cmp = std::memcmp(a.txhash.data(), b.txhash.data(), a.txhash.size());
@@ -159,7 +174,8 @@ int comparePhaseBRunRecord(const PhaseBRunRecord &a, const PhaseBRunRecord &b)
 class PhaseBRunReader
 {
 public:
-    bool open(const QString &path)
+    bool open(const QString &path, const quint32 expectedMagic = kPhaseBRunFileMagic,
+              const quint32 expectedVersion = kPhaseBRunFileVersion)
     {
         file.setFileName(path);
         if (!file.open(QIODevice::ReadOnly))
@@ -168,7 +184,7 @@ public:
         ds.setByteOrder(QDataStream::LittleEndian);
         quint32 magic = 0, version = 0;
         ds >> magic >> version >> remaining;
-        if (ds.status() != QDataStream::Ok || magic != kPhaseBRunFileMagic || version != kPhaseBRunFileVersion)
+        if (ds.status() != QDataStream::Ok || magic != expectedMagic || version != expectedVersion)
             return false;
         return readNext();
     }
@@ -595,6 +611,8 @@ void Controller::persistPhaseBManifest(const QString &state, const std::optional
                                        const std::optional<quint64> runFiles,
                                        const std::optional<quint64> mergedRecords,
                                        const std::optional<quint64> mergedFiles,
+                                       const std::optional<quint64> ingestedRecords,
+                                       const std::optional<quint64> ingestedFiles,
                                        const bool forceWrite)
 {
     QVariantMap existing;
@@ -627,6 +645,10 @@ void Controller::persistPhaseBManifest(const QString &state, const std::optional
         toWrite["phase_b_merged_records"] = qulonglong(*mergedRecords);
     if (mergedFiles.has_value())
         toWrite["phase_b_merged_files"] = qulonglong(*mergedFiles);
+    if (ingestedRecords.has_value())
+        toWrite["phase_b_ingested_records"] = qulonglong(*ingestedRecords);
+    if (ingestedFiles.has_value())
+        toWrite["phase_b_ingested_files"] = qulonglong(*ingestedFiles);
     if (storage) {
         const auto tip = storage->latestTip().first;
         if (tip >= 0)
@@ -1162,6 +1184,188 @@ bool Controller::runPhaseBShardMerge(std::optional<unsigned> *checkpointOut,
 
     Log() << "Phase B shard merge complete: merged_files=" << qulonglong(totalMergedFiles)
           << ", merged_records=" << qulonglong(totalMergedRecords)
+          << ", checkpoint=" << (effectiveCheckpoint.has_value() ? QString::number(*effectiveCheckpoint)
+                                                                 : QStringLiteral("<none>"));
+    return true;
+}
+
+bool Controller::runPhaseBBulkIngest(std::optional<unsigned> *checkpointOut,
+                                     quint64 *ingestedRecordsOut, quint64 *ingestedFilesOut)
+{
+    if (!storage || !storage->isPhaseAReady() || storage->isPhaseBReady())
+        return false;
+
+    QDir mergedDir(phaseBMergedDirPath());
+    if (!mergedDir.exists())
+        return false;
+    const auto mergedFiles = mergedDir.entryInfoList({kPhaseBMergedFilePattern}, QDir::Files, QDir::Name);
+    if (mergedFiles.isEmpty())
+        return false;
+
+    const QString ingestManifestPath = options->datadir + QDir::separator() + kPhaseBIngestManifestFileName;
+    std::unordered_set<size_t> completedShards;
+    {
+        QFile file(ingestManifestPath);
+        if (file.exists() && file.open(QIODevice::ReadOnly)) {
+            QJsonParseError err;
+            const auto doc = QJsonDocument::fromJson(file.readAll(), &err);
+            if (err.error == QJsonParseError::NoError && doc.isObject()) {
+                const auto m = doc.object().toVariantMap();
+                const auto lst = m.value("completed_shards").toList();
+                for (const auto &v : lst) {
+                    bool ok = false;
+                    const auto n = v.toULongLong(&ok);
+                    if (ok && n <= std::numeric_limits<size_t>::max())
+                        completedShards.insert(size_t(n));
+                }
+            }
+        }
+    }
+
+    quint64 totalIngestedRecords = 0u, totalIngestedFiles = 0u;
+    std::optional<unsigned> effectiveCheckpoint = checkpointOut && checkpointOut->has_value()
+                                                      ? *checkpointOut
+                                                      : phaseBManifestCheckpointHeight();
+
+    const auto readMergedCount = [](const QString &path) -> std::optional<quint64> {
+        QFile f(path);
+        if (!f.exists() || !f.open(QIODevice::ReadOnly))
+            return std::nullopt;
+        QDataStream ds(&f);
+        ds.setByteOrder(QDataStream::LittleEndian);
+        quint32 magic = 0, version = 0;
+        quint64 n = 0;
+        ds >> magic >> version >> n;
+        if (ds.status() != QDataStream::Ok || magic != kPhaseBMergedFileMagic || version != kPhaseBMergedFileVersion)
+            return std::nullopt;
+        return n;
+    };
+
+    const auto persistIngestManifest = [&](const bool complete) {
+        QVariantList done;
+        {
+            std::vector<size_t> sorted(completedShards.begin(), completedShards.end());
+            std::sort(sorted.begin(), sorted.end());
+            done.reserve(int(sorted.size()));
+            for (const auto s : sorted)
+                done.push_back(qulonglong(s));
+        }
+        QVariantMap m{
+            { "schema_version", kPhaseManifestSchemaVersion },
+            { "phase", "B" },
+            { "state", complete ? "B_INGESTED" : "B_INGESTING_MERGED" },
+            { "ingest_complete", complete },
+            { "completed_shards", done },
+            { "total_shards", qulonglong(mergedFiles.size()) },
+            { "ingested_records", qulonglong(totalIngestedRecords) },
+            { "ingested_files", qulonglong(totalIngestedFiles) },
+            { "updated_at_utc", QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs) },
+        };
+        if (effectiveCheckpoint.has_value())
+            m["phase_b_checkpoint_height"] = qulonglong(*effectiveCheckpoint);
+        QSaveFile sf(ingestManifestPath);
+        if (!sf.open(QIODevice::WriteOnly | QIODevice::Text)) {
+            Warning() << "Phase B bulk ingest: unable to write ingest manifest: " << sf.fileName() << ": " << sf.errorString();
+            return false;
+        }
+        const auto json = QJsonDocument::fromVariant(m).toJson(QJsonDocument::Indented);
+        if (sf.write(json) != json.size() || !sf.commit()) {
+            Warning() << "Phase B bulk ingest: failed to persist ingest manifest: " << sf.fileName() << ": " << sf.errorString();
+            return false;
+        }
+        return true;
+    };
+
+    const size_t batchTargetRecords = std::max<size_t>(
+        1u, options ? size_t(options->phaseBIngestBatchRecords) : size_t(Options::defaultPhaseBIngestBatchRecords));
+    std::vector<Storage::PhaseBTxHashHeightRecord> batch;
+    batch.reserve(batchTargetRecords);
+
+    const auto flushBatch = [&]() -> bool {
+        if (batch.empty())
+            return true;
+        quint64 wrote = 0u;
+        QString err;
+        if (!storage->ingestPhaseBTxHashHeightBatch(batch, &wrote, &err)) {
+            Warning() << "Phase B bulk ingest: failed writing batch of "
+                      << qulonglong(batch.size()) << " rows: " << err;
+            return false;
+        }
+        totalIngestedRecords += wrote;
+        batch.clear();
+        return true;
+    };
+
+    Log() << "Phase B bulk ingest: ingesting merged shard outputs into RocksDB "
+          << "(files=" << qulonglong(mergedFiles.size())
+          << ", batch_records=" << qulonglong(batchTargetRecords) << ")";
+
+    for (const auto &fi : mergedFiles) {
+        if (stopFlag) {
+            Log() << "Phase B bulk ingest: cancelled";
+            return false;
+        }
+        const auto shardOpt = parsePhaseBMergedShardIndex(fi.fileName());
+        if (!shardOpt.has_value())
+            continue;
+        const auto shard = *shardOpt;
+        const auto path = fi.absoluteFilePath();
+
+        if (completedShards.contains(shard)) {
+            if (const auto c = readMergedCount(path); c.has_value()) {
+                totalIngestedRecords += *c;
+                ++totalIngestedFiles;
+                continue;
+            }
+            // stale manifest entry: drop and rebuild shard
+            completedShards.erase(shard);
+        }
+
+        PhaseBRunReader reader;
+        if (!reader.open(path, kPhaseBMergedFileMagic, kPhaseBMergedFileVersion)) {
+            Warning() << "Phase B bulk ingest: unable to open merged shard file: " << path;
+            return false;
+        }
+
+        quint64 shardRows = 0u;
+        while (reader.hasCurrent()) {
+            const auto &rec = reader.current();
+            Storage::PhaseBTxHashHeightRecord row;
+            row.height = rec.height;
+            row.txHash = QByteArray(rec.txhash.data(), int(rec.txhash.size()));
+            batch.push_back(std::move(row));
+            ++shardRows;
+            if (batch.size() >= batchTargetRecords && !flushBatch())
+                return false;
+            if (!reader.advance()) {
+                Warning() << "Phase B bulk ingest: corrupt/short merged input while reading shard "
+                          << qulonglong(shard);
+                return false;
+            }
+        }
+        if (!flushBatch())
+            return false;
+
+        ++totalIngestedFiles;
+        completedShards.insert(shard);
+        Log() << "Phase B bulk ingest: completed shard " << qulonglong(shard)
+              << ", records=" << qulonglong(shardRows);
+        if (!persistIngestManifest(false))
+            return false;
+    }
+
+    if (!persistIngestManifest(true))
+        return false;
+
+    if (checkpointOut)
+        *checkpointOut = effectiveCheckpoint;
+    if (ingestedRecordsOut)
+        *ingestedRecordsOut = totalIngestedRecords;
+    if (ingestedFilesOut)
+        *ingestedFilesOut = totalIngestedFiles;
+
+    Log() << "Phase B bulk ingest complete: ingested_files=" << qulonglong(totalIngestedFiles)
+          << ", ingested_records=" << qulonglong(totalIngestedRecords)
           << ", checkpoint=" << (effectiveCheckpoint.has_value() ? QString::number(*effectiveCheckpoint)
                                                                  : QStringLiteral("<none>"));
     return true;
@@ -2163,15 +2367,23 @@ void Controller::startup()
             } else {
                 Log() << "Phase B startup shard-merge skipped (phase_b_merge_enable=0)";
             }
+            quint64 ingestedRecords = 0, ingestedFiles = 0;
+            if (runPhaseBBulkIngest(&phaseBCp, &ingestedRecords, &ingestedFiles)) {
+                Log() << "Phase B startup bulk-ingest status: ingested_files=" << qulonglong(ingestedFiles)
+                      << ", ingested_records=" << qulonglong(ingestedRecords)
+                      << ", checkpoint=" << (phaseBCp.has_value() ? QString::number(*phaseBCp) : QStringLiteral("<none>"));
+            }
             persistPhaseBManifest(phaseBCp.has_value() ? kPhaseManifestStateBRunning : kPhaseManifestStateBBootstrap,
                                   phaseBCp, false, phaseBFrames, phaseBTxHashes,
-                                  runRecords, runFiles, mergedRecords, mergedFiles, true);
+                                  runRecords, runFiles, mergedRecords, mergedFiles,
+                                  ingestedRecords, ingestedFiles, true);
         } else if (phaseBReady) {
             const auto tip = storage->latestTip().first;
             persistPhaseBManifest(kPhaseManifestStateBReady,
                                   tip >= 0 ? std::make_optional<unsigned>(unsigned(tip)) : std::nullopt,
                                   true, std::nullopt, std::nullopt,
-                                  std::nullopt, std::nullopt, std::nullopt, std::nullopt, true);
+                                  std::nullopt, std::nullopt, std::nullopt, std::nullopt,
+                                  std::nullopt, std::nullopt, true);
         }
     }
 

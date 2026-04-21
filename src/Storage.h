@@ -428,6 +428,14 @@ public:
     bool isPhaseBReady() const;
     void setPhaseAReady(bool val = true);
     void setPhaseBReady(bool val = true);
+    struct PhaseBTxHashHeightRecord {
+        QByteArray txHash;
+        quint32 height = 0;
+    };
+    /// Initial Phase B bulk-ingest API: batch ingest txhash->height rows emitted from merged shard outputs.
+    /// Returns true on successful DB write (or no-op empty input), false on failure.
+    bool ingestPhaseBTxHashHeightBatch(const std::vector<PhaseBTxHashHeightRecord> &records,
+                                       quint64 *rowsWrittenOut = nullptr, QString *errorOut = nullptr);
 
 signals:
     /// Emitted as one of the last things in startup(), after the DB has been fully opened and is ready to go.

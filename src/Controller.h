@@ -287,6 +287,8 @@ private:
                                std::optional<quint64> runFiles = std::nullopt,
                                std::optional<quint64> mergedRecords = std::nullopt,
                                std::optional<quint64> mergedFiles = std::nullopt,
+                               std::optional<quint64> ingestedRecords = std::nullopt,
+                               std::optional<quint64> ingestedFiles = std::nullopt,
                                bool forceWrite = false);
     std::optional<unsigned> recoverPhaseBCheckpointFromSegments(quint64 *framesProcessedOut = nullptr,
                                                                 quint64 *txHashesSeenOut = nullptr);
@@ -296,6 +298,8 @@ private:
                                 quint64 *runRecordsOut = nullptr, quint64 *runFilesOut = nullptr);
     bool runPhaseBShardMerge(std::optional<unsigned> *checkpointOut = nullptr,
                              quint64 *mergedRecordsOut = nullptr, quint64 *mergedFilesOut = nullptr);
+    bool runPhaseBBulkIngest(std::optional<unsigned> *checkpointOut = nullptr,
+                             quint64 *ingestedRecordsOut = nullptr, quint64 *ingestedFilesOut = nullptr);
     bool shouldUseProgressivePhaseAFastPath() const;
     bool isProgressivePhaseACaughtUpTo(int daemonTipHeight) const;
     mutable std::mutex phaseAManifestMut;
