@@ -1543,7 +1543,13 @@ void Storage::openOrCreateDB(bool bulkLoad)
 
     // setup shared block cache
     rocksdb::BlockBasedTableOptions tableOptions;
-    tableOptions.block_cache = rocksdb::NewLRUCache(options->db.maxMem /* capacity limit */, -1, false /* strict capacity limit=off, turning it on made db writes sometimes fail */);
+    {
+        rocksdb::HyperClockCacheOptions hcOpts(
+            options->db.maxMem,
+            0 /* estimated_entry_charge=0: auto-sizing, production-ready since v10.7 */);
+        hcOpts.strict_capacity_limit = false; // turning it on made db writes sometimes fail
+        tableOptions.block_cache = hcOpts.MakeSharedCache();
+    }
     p->db.blockCache = tableOptions.block_cache; // save shared_ptr to weak_ptr
     tableOptions.cache_index_and_filter_blocks = true; // from the docs: this may be a large consumer of memory, which is why we do the two-level index below
 
