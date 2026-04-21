@@ -511,6 +511,7 @@ TEST_CASE(multithreaded_live_capture_abort_cycles_recover_durable_prefix) {
     std::vector<unsigned> committedHeights;
     committedHeights.reserve(size_t(kTip - kBaseFloor + 1u) * 2u);
     std::mutex committedMut;
+    std::optional<unsigned> prevCheckpoint;
 
     for (size_t cycle = 0; cycle < kMaxCycles; ++cycle) {
         size_t remaining = 0u;
@@ -593,6 +594,11 @@ TEST_CASE(multithreaded_live_capture_abort_cycles_recover_durable_prefix) {
         TEST_CHECK_EQUAL(second.truncatedFiles, size_t(0));
         TEST_CHECK_EQUAL(second.summary.checkpoint, first.summary.checkpoint);
         TEST_CHECK_EQUAL(second.summary.firstGapHeight, first.summary.firstGapHeight);
+        if (second.summary.checkpoint.has_value()) {
+            if (prevCheckpoint.has_value())
+                TEST_CHECK(*second.summary.checkpoint >= *prevCheckpoint);
+            prevCheckpoint = second.summary.checkpoint;
+        }
     }
 
     const auto final = replaySummaryFromDir(tmp.path(), kBaseFloor);
