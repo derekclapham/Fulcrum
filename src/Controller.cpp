@@ -70,6 +70,8 @@ const QString kPhaseASegmentFilePattern = QStringLiteral("segment-*.paseg");
 const QString kPhaseAShardFilePattern = QStringLiteral("segment-shard-*.paseg");
 const QString kPhaseBRunDirName = QStringLiteral("phase_b_runs");
 const QString kPhaseBRunFilePattern = QStringLiteral("run-shard-*-*.pbrun");
+const QString kPhaseBMergedDirName = QStringLiteral("phase_b_merged");
+const QString kPhaseBMergeManifestFileName = QStringLiteral("phase_b_merge_manifest.json");
 const QString kPhaseManifestStateBootstrap = QStringLiteral("BOOTSTRAP");
 const QString kPhaseManifestStateRunning = QStringLiteral("A_RUNNING");
 const QString kPhaseManifestStateReady = QStringLiteral("PHASE_A_READY");
@@ -89,8 +91,8 @@ constexpr unsigned kPhaseAAdaptiveAdjustEveryNCompletions = 64u;
 constexpr int kPhaseAFastCaptureAutoShardCap = 16;
 constexpr quint32 kPhaseBRunFileMagic = 0x50425231u; // "PBR1"
 constexpr quint32 kPhaseBRunFileVersion = 1u;
-constexpr size_t kPhaseBDefaultShardCount = 64u;
-constexpr size_t kPhaseBFlushRecordsThreshold = 500000u; // ~18 MiB payload plus overhead
+constexpr quint32 kPhaseBMergedFileMagic = 0x50424D31u; // "PBM1"
+constexpr quint32 kPhaseBMergedFileVersion = 1u;
 const QString inconsistentStateSorry("\n\nThe database is now likely in an inconsistent state. "
                                      "To recover, you will need to delete the datadir and do a full resynch. "
                                      "Sorry!\n");
@@ -107,6 +109,86 @@ std::optional<quint32> parsePhaseASegmentIndex(const QString &fileName)
         return std::nullopt;
     return idx;
 }
+
+struct PhaseBRunRecord {
+    quint32 height = 0;
+    std::array<char, 32> txhash{};
+};
+
+std::optional<size_t> parsePhaseBRunShardIndex(const QString &fileName)
+{
+    static const QRegularExpression re(QStringLiteral("^run-shard-(\\d+)-\\d+\\.pbrun$"));
+    const auto m = re.match(fileName);
+    if (!m.hasMatch())
+        return std::nullopt;
+    bool ok = false;
+    const auto idx = m.capturedView(1).toULongLong(&ok);
+    if (!ok || idx > std::numeric_limits<size_t>::max())
+        return std::nullopt;
+    return size_t(idx);
+}
+
+int comparePhaseBRunRecord(const PhaseBRunRecord &a, const PhaseBRunRecord &b)
+{
+    const auto cmp = std::memcmp(a.txhash.data(), b.txhash.data(), a.txhash.size());
+    if (cmp != 0)
+        return cmp;
+    if (a.height < b.height)
+        return -1;
+    if (a.height > b.height)
+        return 1;
+    return 0;
+}
+
+class PhaseBRunReader
+{
+public:
+    bool open(const QString &path)
+    {
+        file.setFileName(path);
+        if (!file.open(QIODevice::ReadOnly))
+            return false;
+        ds.setDevice(&file);
+        ds.setByteOrder(QDataStream::LittleEndian);
+        quint32 magic = 0, version = 0;
+        ds >> magic >> version >> remaining;
+        if (ds.status() != QDataStream::Ok || magic != kPhaseBRunFileMagic || version != kPhaseBRunFileVersion)
+            return false;
+        return readNext();
+    }
+
+    bool hasCurrent() const { return currentValid; }
+    const PhaseBRunRecord &current() const { return rec; }
+
+    bool advance() { return readNext(); }
+
+private:
+    bool readNext()
+    {
+        if (remaining == 0) {
+            currentValid = false;
+            return true;
+        }
+        ds >> rec.height;
+        if (ds.status() != QDataStream::Ok) {
+            currentValid = false;
+            return false;
+        }
+        if (file.read(rec.txhash.data(), qint64(rec.txhash.size())) != qint64(rec.txhash.size())) {
+            currentValid = false;
+            return false;
+        }
+        --remaining;
+        currentValid = true;
+        return true;
+    }
+
+    QFile file;
+    QDataStream ds;
+    quint64 remaining = 0;
+    PhaseBRunRecord rec{};
+    bool currentValid = false;
+};
 
 quint32 crc32_ieee(const char *data, const size_t len)
 {
@@ -492,7 +574,12 @@ std::optional<unsigned> Controller::phaseBManifestCheckpointHeight() const
 
 void Controller::persistPhaseBManifest(const QString &state, const std::optional<unsigned> checkpointHeight,
                                        const bool phaseBReady, const std::optional<quint64> framesProcessed,
-                                       const std::optional<quint64> txHashesSeen, const bool forceWrite)
+                                       const std::optional<quint64> txHashesSeen,
+                                       const std::optional<quint64> runRecords,
+                                       const std::optional<quint64> runFiles,
+                                       const std::optional<quint64> mergedRecords,
+                                       const std::optional<quint64> mergedFiles,
+                                       const bool forceWrite)
 {
     QVariantMap existing;
     {
@@ -516,6 +603,14 @@ void Controller::persistPhaseBManifest(const QString &state, const std::optional
         toWrite["phase_b_frames_processed"] = qulonglong(*framesProcessed);
     if (txHashesSeen.has_value())
         toWrite["phase_b_txhashes_seen"] = qulonglong(*txHashesSeen);
+    if (runRecords.has_value())
+        toWrite["phase_b_run_records"] = qulonglong(*runRecords);
+    if (runFiles.has_value())
+        toWrite["phase_b_run_files"] = qulonglong(*runFiles);
+    if (mergedRecords.has_value())
+        toWrite["phase_b_merged_records"] = qulonglong(*mergedRecords);
+    if (mergedFiles.has_value())
+        toWrite["phase_b_merged_files"] = qulonglong(*mergedFiles);
     if (storage) {
         const auto tip = storage->latestTip().first;
         if (tip >= 0)
@@ -540,6 +635,11 @@ void Controller::persistPhaseBManifest(const QString &state, const std::optional
 QString Controller::phaseBRunDirPath() const
 {
     return options->datadir + QDir::separator() + kPhaseBRunDirName;
+}
+
+QString Controller::phaseBMergedDirPath() const
+{
+    return options->datadir + QDir::separator() + kPhaseBMergedDirName;
 }
 
 bool Controller::runPhaseBRunGeneration(std::optional<unsigned> *checkpointOut,
@@ -570,13 +670,13 @@ bool Controller::runPhaseBRunGeneration(std::optional<unsigned> *checkpointOut,
     if (files.isEmpty())
         return false;
 
-    struct PhaseBRunRecord {
-        quint32 height = 0;
-        std::array<char, 32> txhash{};
-    };
+    const size_t shardCount = std::max<size_t>(1u, options ? size_t(options->phaseBShards)
+                                                            : size_t(Options::defaultPhaseBShards));
+    const size_t flushThresholdRecords = std::max<size_t>(
+        1u, options ? size_t(options->phaseBRunFlushRecords) : size_t(Options::defaultPhaseBRunFlushRecords));
 
-    std::vector<std::vector<PhaseBRunRecord>> shardBuffers(kPhaseBDefaultShardCount);
-    std::vector<quint64> shardRunIndex(kPhaseBDefaultShardCount, 0u);
+    std::vector<std::vector<PhaseBRunRecord>> shardBuffers(shardCount);
+    std::vector<quint64> shardRunIndex(shardCount, 0u);
     quint64 bufferedRecords = 0;
     quint64 totalRunRecords = 0;
     quint64 totalRunFiles = 0;
@@ -588,10 +688,7 @@ bool Controller::runPhaseBRunGeneration(std::optional<unsigned> *checkpointOut,
         if (buf.empty())
             return true;
         std::sort(buf.begin(), buf.end(), [](const PhaseBRunRecord &a, const PhaseBRunRecord &b) {
-            const auto cmp = std::memcmp(a.txhash.data(), b.txhash.data(), a.txhash.size());
-            if (cmp != 0)
-                return cmp < 0;
-            return a.height < b.height;
+            return comparePhaseBRunRecord(a, b) < 0;
         });
         const QString fileName = QStringLiteral("run-shard-%1-%2.pbrun")
                                      .arg(qulonglong(shard), 3, 10, QLatin1Char('0'))
@@ -633,8 +730,8 @@ bool Controller::runPhaseBRunGeneration(std::optional<unsigned> *checkpointOut,
     };
 
     Log() << "Phase B run generation: building sharded/sorted runs from " << qulonglong(files.size())
-          << " capture files, shards=" << qulonglong(kPhaseBDefaultShardCount)
-          << ", flush_threshold_records=" << qulonglong(kPhaseBFlushRecordsThreshold);
+          << " capture files, shards=" << qulonglong(shardCount)
+          << ", flush_threshold_records=" << qulonglong(flushThresholdRecords);
 
     std::vector<QByteArray> txHashesScratch;
     for (int i = 0; i < files.size(); ++i) {
@@ -658,14 +755,14 @@ bool Controller::runPhaseBRunGeneration(std::optional<unsigned> *checkpointOut,
             for (const auto &txh : txHashesScratch) {
                 if (txh.size() != 32)
                     continue;
-                const auto shard = size_t(crc32_ieee(txh.constData(), size_t(txh.size())) % kPhaseBDefaultShardCount);
+                const auto shard = size_t(crc32_ieee(txh.constData(), size_t(txh.size())) % shardCount);
                 PhaseBRunRecord rec;
                 rec.height = quint32(h);
                 std::memcpy(rec.txhash.data(), txh.constData(), rec.txhash.size());
                 shardBuffers[shard].push_back(std::move(rec));
                 ++bufferedRecords;
             }
-            if (bufferedRecords >= quint64(kPhaseBFlushRecordsThreshold)) {
+            if (bufferedRecords >= quint64(flushThresholdRecords)) {
                 if (!flushAll())
                     generationFailed = true;
             }
@@ -697,6 +794,225 @@ bool Controller::runPhaseBRunGeneration(std::optional<unsigned> *checkpointOut,
     Log() << "Phase B run generation complete: run_files=" << qulonglong(totalRunFiles)
           << ", run_records=" << qulonglong(totalRunRecords)
           << ", checkpoint=" << (maxHeightSeen.has_value() ? QString::number(*maxHeightSeen) : QStringLiteral("<none>"));
+    return true;
+}
+
+bool Controller::runPhaseBShardMerge(std::optional<unsigned> *checkpointOut,
+                                     quint64 *mergedRecordsOut, quint64 *mergedFilesOut)
+{
+    if (!storage || !storage->isPhaseAReady() || storage->isPhaseBReady())
+        return false;
+
+    QDir runDir(phaseBRunDirPath());
+    if (!runDir.exists())
+        return false;
+    const auto runFiles = runDir.entryInfoList({kPhaseBRunFilePattern}, QDir::Files, QDir::Name);
+    if (runFiles.isEmpty())
+        return false;
+
+    QDir mergedDir(phaseBMergedDirPath());
+    if (!mergedDir.exists() && !QDir().mkpath(mergedDir.path())) {
+        Warning() << "Phase B shard merge: unable to create merged dir: " << mergedDir.path();
+        return false;
+    }
+
+    std::map<size_t, QStringList> runsByShard;
+    for (const auto &fi : runFiles) {
+        if (const auto shard = parsePhaseBRunShardIndex(fi.fileName()); shard.has_value())
+            runsByShard[*shard].push_back(fi.absoluteFilePath());
+    }
+    if (runsByShard.empty())
+        return false;
+
+    const QString mergeManifestPath = options->datadir + QDir::separator() + kPhaseBMergeManifestFileName;
+    std::unordered_set<size_t> completedShards;
+    {
+        QFile file(mergeManifestPath);
+        if (file.exists() && file.open(QIODevice::ReadOnly)) {
+            QJsonParseError err;
+            const auto doc = QJsonDocument::fromJson(file.readAll(), &err);
+            if (err.error == QJsonParseError::NoError && doc.isObject()) {
+                const auto m = doc.object().toVariantMap();
+                const auto lst = m.value("completed_shards").toList();
+                for (const auto &v : lst) {
+                    bool ok = false;
+                    const auto n = v.toULongLong(&ok);
+                    if (ok && n <= std::numeric_limits<size_t>::max())
+                        completedShards.insert(size_t(n));
+                }
+            }
+        }
+    }
+
+    quint64 totalMergedRecords = 0u, totalMergedFiles = 0u;
+    std::optional<unsigned> effectiveCheckpoint = checkpointOut && checkpointOut->has_value()
+                                                      ? *checkpointOut
+                                                      : phaseBManifestCheckpointHeight();
+
+    const auto mergedFilePathForShard = [&](const size_t shard) {
+        return mergedDir.filePath(QStringLiteral("merged-shard-%1.pbmrun")
+                                      .arg(qulonglong(shard), 3, 10, QLatin1Char('0')));
+    };
+
+    const auto readMergedCount = [&](const QString &path) -> std::optional<quint64> {
+        QFile f(path);
+        if (!f.exists() || !f.open(QIODevice::ReadOnly))
+            return std::nullopt;
+        QDataStream ds(&f);
+        ds.setByteOrder(QDataStream::LittleEndian);
+        quint32 magic = 0, version = 0;
+        quint64 n = 0;
+        ds >> magic >> version >> n;
+        if (ds.status() != QDataStream::Ok || magic != kPhaseBMergedFileMagic || version != kPhaseBMergedFileVersion)
+            return std::nullopt;
+        return n;
+    };
+
+    const auto persistMergeManifest = [&](const bool forceWrite) {
+        QVariantList done;
+        {
+            std::vector<size_t> sorted(completedShards.begin(), completedShards.end());
+            std::sort(sorted.begin(), sorted.end());
+            done.reserve(int(sorted.size()));
+            for (const auto s : sorted)
+                done.push_back(qulonglong(s));
+        }
+        QVariantMap m{
+            { "schema_version", kPhaseManifestSchemaVersion },
+            { "phase", "B" },
+            { "state", "B_MERGING_RUNS" },
+            { "completed_shards", done },
+            { "total_shards", qulonglong(runsByShard.size()) },
+            { "merged_records", qulonglong(totalMergedRecords) },
+            { "merged_files", qulonglong(totalMergedFiles) },
+            { "updated_at_utc", QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs) },
+        };
+        if (effectiveCheckpoint.has_value())
+            m["phase_b_checkpoint_height"] = qulonglong(*effectiveCheckpoint);
+        QSaveFile sf(mergeManifestPath);
+        if (!sf.open(QIODevice::WriteOnly | QIODevice::Text)) {
+            Warning() << "Phase B shard merge: unable to write merge manifest: " << sf.fileName() << ": " << sf.errorString();
+            return false;
+        }
+        const auto json = QJsonDocument::fromVariant(m).toJson(QJsonDocument::Indented);
+        if (sf.write(json) != json.size() || !sf.commit()) {
+            Warning() << "Phase B shard merge: failed to persist merge manifest: " << sf.fileName() << ": " << sf.errorString();
+            return false;
+        }
+        Q_UNUSED(forceWrite);
+        return true;
+    };
+
+    Log() << "Phase B shard merge: merging " << qulonglong(runFiles.size())
+          << " run files across " << qulonglong(runsByShard.size()) << " shards";
+
+    for (const auto &[shard, files] : runsByShard) {
+        if (stopFlag) {
+            Log() << "Phase B shard merge: cancelled";
+            return false;
+        }
+        const auto outPath = mergedFilePathForShard(shard);
+        if (completedShards.contains(shard) && QFile::exists(outPath)) {
+            if (const auto c = readMergedCount(outPath); c.has_value()) {
+                totalMergedRecords += *c;
+                ++totalMergedFiles;
+                continue;
+            }
+            // stale manifest entry; rebuild this shard
+            completedShards.erase(shard);
+        }
+
+        std::vector<std::unique_ptr<PhaseBRunReader>> readers;
+        readers.reserve(files.size());
+        for (const auto &path : files) {
+            auto rr = std::make_unique<PhaseBRunReader>();
+            if (!rr->open(path)) {
+                Warning() << "Phase B shard merge: unable to open run file: " << path;
+                return false;
+            }
+            if (rr->hasCurrent())
+                readers.push_back(std::move(rr));
+        }
+
+        QSaveFile sf(outPath);
+        if (!sf.open(QIODevice::WriteOnly)) {
+            Warning() << "Phase B shard merge: unable to open merged output: " << outPath << ": " << sf.errorString();
+            return false;
+        }
+        QDataStream ds(&sf);
+        ds.setByteOrder(QDataStream::LittleEndian);
+        ds << quint32(kPhaseBMergedFileMagic);
+        ds << quint32(kPhaseBMergedFileVersion);
+        const qint64 countPos = sf.pos();
+        ds << quint64(0);
+
+        quint64 shardCount = 0u;
+        for (;;) {
+            int best = -1;
+            for (int i = 0; i < int(readers.size()); ++i) {
+                if (!readers[size_t(i)]->hasCurrent())
+                    continue;
+                if (best < 0) {
+                    best = i;
+                    continue;
+                }
+                if (comparePhaseBRunRecord(readers[size_t(i)]->current(), readers[size_t(best)]->current()) < 0)
+                    best = i;
+            }
+            if (best < 0)
+                break;
+            const auto &rec = readers[size_t(best)]->current();
+            ds << quint32(rec.height);
+            if (sf.write(rec.txhash.data(), qint64(rec.txhash.size())) != qint64(rec.txhash.size())) {
+                Warning() << "Phase B shard merge: short write in merged output: " << outPath;
+                return false;
+            }
+            ++shardCount;
+            if (!readers[size_t(best)]->advance()) {
+                Warning() << "Phase B shard merge: corrupt/short run input while reading shard " << qulonglong(shard);
+                return false;
+            }
+        }
+
+        if (!sf.seek(countPos)) {
+            Warning() << "Phase B shard merge: failed to seek count in merged output: " << outPath;
+            return false;
+        }
+        QDataStream cds(&sf);
+        cds.setByteOrder(QDataStream::LittleEndian);
+        cds << quint64(shardCount);
+        if (cds.status() != QDataStream::Ok) {
+            Warning() << "Phase B shard merge: failed to write count in merged output: " << outPath;
+            return false;
+        }
+        if (!sf.commit()) {
+            Warning() << "Phase B shard merge: commit failed for merged output: " << outPath << ": " << sf.errorString();
+            return false;
+        }
+
+        totalMergedRecords += shardCount;
+        ++totalMergedFiles;
+        completedShards.insert(shard);
+        Log() << "Phase B shard merge: completed shard " << qulonglong(shard)
+              << " from " << qulonglong(files.size()) << " runs, merged_records=" << qulonglong(shardCount);
+        if (!persistMergeManifest(false))
+            return false;
+    }
+
+    if (!persistMergeManifest(true))
+        return false;
+
+    if (checkpointOut)
+        *checkpointOut = effectiveCheckpoint;
+    if (mergedRecordsOut)
+        *mergedRecordsOut = totalMergedRecords;
+    if (mergedFilesOut)
+        *mergedFilesOut = totalMergedFiles;
+
+    Log() << "Phase B shard merge complete: merged_files=" << qulonglong(totalMergedFiles)
+          << ", merged_records=" << qulonglong(totalMergedRecords)
+          << ", checkpoint=" << (effectiveCheckpoint.has_value() ? QString::number(*effectiveCheckpoint)
+                                                                 : QStringLiteral("<none>"));
     return true;
 }
 
@@ -1686,13 +2002,25 @@ void Controller::startup()
                       << ", run_records=" << qulonglong(runRecords)
                       << ", checkpoint=" << (phaseBCp.has_value() ? QString::number(*phaseBCp) : QStringLiteral("<none>"));
             }
+            quint64 mergedRecords = 0, mergedFiles = 0;
+            if (options->phaseBMergeEnable) {
+                if (runPhaseBShardMerge(&phaseBCp, &mergedRecords, &mergedFiles)) {
+                    Log() << "Phase B startup shard-merge status: merged_files=" << qulonglong(mergedFiles)
+                          << ", merged_records=" << qulonglong(mergedRecords)
+                          << ", checkpoint=" << (phaseBCp.has_value() ? QString::number(*phaseBCp) : QStringLiteral("<none>"));
+                }
+            } else {
+                Log() << "Phase B startup shard-merge skipped (phase_b_merge_enable=0)";
+            }
             persistPhaseBManifest(phaseBCp.has_value() ? kPhaseManifestStateBRunning : kPhaseManifestStateBBootstrap,
-                                  phaseBCp, false, phaseBFrames, phaseBTxHashes, true);
+                                  phaseBCp, false, phaseBFrames, phaseBTxHashes,
+                                  runRecords, runFiles, mergedRecords, mergedFiles, true);
         } else if (phaseBReady) {
             const auto tip = storage->latestTip().first;
             persistPhaseBManifest(kPhaseManifestStateBReady,
                                   tip >= 0 ? std::make_optional<unsigned>(unsigned(tip)) : std::nullopt,
-                                  true, std::nullopt, std::nullopt, true);
+                                  true, std::nullopt, std::nullopt,
+                                  std::nullopt, std::nullopt, std::nullopt, std::nullopt, true);
         }
     }
 

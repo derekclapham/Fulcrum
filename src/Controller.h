@@ -282,12 +282,20 @@ private:
     std::optional<unsigned> phaseBManifestCheckpointHeight() const;
     void persistPhaseBManifest(const QString &state, std::optional<unsigned> checkpointHeight,
                                bool phaseBReady, std::optional<quint64> framesProcessed = std::nullopt,
-                               std::optional<quint64> txHashesSeen = std::nullopt, bool forceWrite = false);
+                               std::optional<quint64> txHashesSeen = std::nullopt,
+                               std::optional<quint64> runRecords = std::nullopt,
+                               std::optional<quint64> runFiles = std::nullopt,
+                               std::optional<quint64> mergedRecords = std::nullopt,
+                               std::optional<quint64> mergedFiles = std::nullopt,
+                               bool forceWrite = false);
     std::optional<unsigned> recoverPhaseBCheckpointFromSegments(quint64 *framesProcessedOut = nullptr,
                                                                 quint64 *txHashesSeenOut = nullptr);
     QString phaseBRunDirPath() const;
+    QString phaseBMergedDirPath() const;
     bool runPhaseBRunGeneration(std::optional<unsigned> *checkpointOut = nullptr,
                                 quint64 *runRecordsOut = nullptr, quint64 *runFilesOut = nullptr);
+    bool runPhaseBShardMerge(std::optional<unsigned> *checkpointOut = nullptr,
+                             quint64 *mergedRecordsOut = nullptr, quint64 *mergedFilesOut = nullptr);
     bool shouldUseProgressivePhaseAFastPath() const;
     bool isProgressivePhaseACaughtUpTo(int daemonTipHeight) const;
     mutable std::mutex phaseAManifestMut;

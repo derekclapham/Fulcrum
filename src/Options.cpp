@@ -228,6 +228,12 @@ QVariantMap Options::toMap() const
     // phase_a_queued_bytes_high_mib / phase_a_queued_bytes_low_mib
     m["phase_a_queued_bytes_high_mib"] = phaseAQueuedBytesHighMiB;
     m["phase_a_queued_bytes_low_mib"] = phaseAQueuedBytesLowMiB;
+    // phase_b_shards
+    m["phase_b_shards"] = phaseBShards;
+    // phase_b_run_flush_records
+    m["phase_b_run_flush_records"] = phaseBRunFlushRecords;
+    // phase_b_merge_enable
+    m["phase_b_merge_enable"] = phaseBMergeEnable;
 
     return m;
 }

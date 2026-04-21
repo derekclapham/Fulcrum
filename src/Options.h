@@ -420,6 +420,27 @@ public:
     }
     unsigned phaseAQueuedBytesHighMiB = defaultPhaseAQueuedBytesHighMiB;
     unsigned phaseAQueuedBytesLowMiB = defaultPhaseAQueuedBytesLowMiB;
+
+    // config: phase_b_shards
+    // Number of logical shard partitions used for Phase B run generation and merge.
+    static constexpr unsigned defaultPhaseBShards = 64, phaseBShardsMin = 1, phaseBShardsMax = 4096;
+    static constexpr bool isPhaseBShardsInRange(unsigned n) {
+        return n >= phaseBShardsMin && n <= phaseBShardsMax;
+    }
+    unsigned phaseBShards = defaultPhaseBShards;
+
+    // config: phase_b_run_flush_records
+    // Number of buffered Phase B records before spilling sorted shard runs to disk.
+    static constexpr unsigned defaultPhaseBRunFlushRecords = 500000, phaseBRunFlushRecordsMin = 1000, phaseBRunFlushRecordsMax = 50000000;
+    static constexpr bool isPhaseBRunFlushRecordsInRange(unsigned n) {
+        return n >= phaseBRunFlushRecordsMin && n <= phaseBRunFlushRecordsMax;
+    }
+    unsigned phaseBRunFlushRecords = defaultPhaseBRunFlushRecords;
+
+    // config: phase_b_merge_enable
+    // Enables/disables Phase B shard-run merge stage on startup.
+    static constexpr bool defaultPhaseBMergeEnable = true;
+    bool phaseBMergeEnable = defaultPhaseBMergeEnable;
 };
 
 /// A class encapsulating a simple read-only config file format.  The format is similar to the bitcoin.conf format

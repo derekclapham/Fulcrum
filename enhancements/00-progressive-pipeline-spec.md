@@ -880,9 +880,14 @@ This checklist is the build order for the first production implementation.
   - [x] partition tx-hash records into deterministic Phase B shards
   - [x] emit sorted per-shard spill runs (`phase_b_runs/run-shard-*.pbrun`)
   - [x] wire startup run-generation attempt in progressive mode when `PHASE_A_READY=1` and `PHASE_B_READY=0`
-- [ ] Implement k-way merge and bulk DB ingest path.
+- [x] Implement initial k-way merge of shard run files into deterministic merged outputs.
+  - [x] merge per-shard sorted runs into `phase_b_merged/merged-shard-*.pbmrun`
+  - [x] wire startup merge attempt in progressive mode after run generation
+- [ ] Implement bulk DB ingest path from merged shard outputs.
 - [ ] Implement compaction-aware adaptive throttle loop.
-- [ ] Implement per-shard durable progress markers and resume.
+- [x] Implement initial per-shard durable progress markers and resume for merge stage.
+  - [x] persist shard completion journal in `phase_b_merge_manifest.json`
+  - [x] skip/reuse already merged shard outputs on restart when manifest entries are valid
 - [ ] Implement tip-first backfill policy option for fastest user-visible utility.
 - [ ] Implement `PHASE_B_PARTIAL` then `PHASE_B_READY` transitions.
 
@@ -910,6 +915,10 @@ This checklist is the build order for the first production implementation.
 - [x] Implement Phase A shard-count config parsing (`phase_a_shards` with `0=auto`, bounded positive override).
 - [x] Implement Phase A inflight-window config parsing (`phase_a_inflight`, bounded positive integer).
 - [ ] Implement all `progressive_b_*`, `progressive_c_*`, `progressive_d_*` config parsing.
+  - [x] initial Phase B parsing now exists for:
+    - `phase_b_shards`
+    - `phase_b_run_flush_records`
+    - `phase_b_merge_enable`
 - [x] Surface readiness in startup and stats:
   - startup log includes mode + `PHASE_A_READY`/`PHASE_B_READY`
   - `/stats` includes `Controller.Progressive Boot` map

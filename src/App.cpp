@@ -1811,6 +1811,38 @@ void App::parseArgs()
     if (options->phaseAQueuedBytesLowMiB > options->phaseAQueuedBytesHighMiB)
         std::swap(options->phaseAQueuedBytesLowMiB, options->phaseAQueuedBytesHighMiB);
 
+    // conf: phase_b_shards
+    if (conf.hasValue("phase_b_shards")) {
+        bool ok{};
+        const int val = conf.intValue("phase_b_shards", int(Options::defaultPhaseBShards), &ok);
+        if (!ok || val < 0 || !Options::isPhaseBShardsInRange(unsigned(val)))
+            throw BadArgs(QString("phase_b_shards: bad value. Specify an integer in [%1, %2]")
+                          .arg(Options::phaseBShardsMin).arg(Options::phaseBShardsMax));
+        options->phaseBShards = unsigned(val);
+        Util::AsyncOnObject(this, [val] { DebugM("config: phase_b_shards = ", val); });
+    }
+
+    // conf: phase_b_run_flush_records
+    if (conf.hasValue("phase_b_run_flush_records")) {
+        bool ok{};
+        const int val = conf.intValue("phase_b_run_flush_records", int(Options::defaultPhaseBRunFlushRecords), &ok);
+        if (!ok || val < 0 || !Options::isPhaseBRunFlushRecordsInRange(unsigned(val)))
+            throw BadArgs(QString("phase_b_run_flush_records: bad value. Specify an integer in [%1, %2]")
+                          .arg(Options::phaseBRunFlushRecordsMin).arg(Options::phaseBRunFlushRecordsMax));
+        options->phaseBRunFlushRecords = unsigned(val);
+        Util::AsyncOnObject(this, [val] { DebugM("config: phase_b_run_flush_records = ", val); });
+    }
+
+    // conf: phase_b_merge_enable
+    if (conf.hasValue("phase_b_merge_enable")) {
+        bool ok{};
+        const bool val = conf.boolValue("phase_b_merge_enable", Options::defaultPhaseBMergeEnable, &ok);
+        if (!ok)
+            throw BadArgs("phase_b_merge_enable: bad value. Specify a boolean value such as 0, 1, true, false, yes, no");
+        options->phaseBMergeEnable = val;
+        Util::AsyncOnObject(this, [val] { DebugM("config: phase_b_merge_enable = ", val); });
+    }
+
     // CLI: --db-upgrade
     if (parser.isSet("db-upgrade")) {
         options->db.doUpgrade = true;
