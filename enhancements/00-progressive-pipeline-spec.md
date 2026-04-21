@@ -849,6 +849,10 @@ This checklist is the build order for the first production implementation.
   - [x] progressive mode avoids strict re-download loops once capture checkpoint is at tip
   - [x] progressive serving can start once `PHASE_A_READY` is reached (without waiting for strict DB tip)
   - [x] startup checkpoint reconciliation now explicitly logs manifest checkpoint changes after replay (old -> recovered)
+  - [x] deterministic checkpoint summary helper is now isolated in code (`computePhaseARecoveryCheckpoint`) with explicit duplicate/gap semantics
+  - [x] startup replay now runs an order-invariance guard (equivalent inputs must yield identical recovered checkpoint summaries)
+  - [x] new focused test suite `phasea_recovery_checkpoint` added and wired into `ENABLE_TESTS` with permutation/gap/base-floor coverage
+  - [ ] remaining work: end-to-end fault-injection matrix (crash timing across shard writers + mixed truncation scenarios) is still pending
   - [x] regression checkpoint captured on 2026-04-21 with rollback to stable downloader path before further optimization work
 
 ### F. Phase B Implementation (History Build)

@@ -70,6 +70,19 @@ public:
 
     QVariantMap statsDebug(const QMap<QString, QString> & params) const;
 
+    struct PhaseARecoveryCheckpointSummary {
+        std::optional<unsigned> checkpoint;
+        std::optional<unsigned> firstGapHeight;
+        std::optional<unsigned> maxRecoveredHeight;
+        size_t inputHeights = 0;
+        size_t uniqueHeights = 0;
+        size_t duplicateHeights = 0;
+    };
+    /// Deterministic helper used by Phase A recovery and tests. Computes the highest contiguous checkpoint at/above
+    /// baseFloor from the provided recovered block heights, while also reporting gap/duplicate metadata.
+    static PhaseARecoveryCheckpointSummary computePhaseARecoveryCheckpoint(std::vector<unsigned> heights,
+                                                                           unsigned baseFloor);
+
     /// Helper for log printing mempool status. Called this instance (from a timer), also called from the SynchMempoolTask
     /// for debug printing when it receives new mempool tx's.
     static void printMempoolStatusToLog(size_t newSize, size_t numAddresses, double msec, bool useDebugLogger, bool force = false);

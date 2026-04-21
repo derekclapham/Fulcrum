@@ -290,6 +290,40 @@ std::optional<unsigned> Controller::phaseAManifestCheckpointHeight() const
     return unsigned(std::min<qulonglong>(cp, std::numeric_limits<unsigned>::max()));
 }
 
+Controller::PhaseARecoveryCheckpointSummary
+Controller::computePhaseARecoveryCheckpoint(std::vector<unsigned> heights, const unsigned baseFloor)
+{
+    PhaseARecoveryCheckpointSummary out;
+    out.inputHeights = heights.size();
+    if (heights.empty())
+        return out;
+
+    std::sort(heights.begin(), heights.end());
+    heights.erase(std::unique(heights.begin(), heights.end()), heights.end());
+
+    out.uniqueHeights = heights.size();
+    out.duplicateHeights = out.inputHeights > out.uniqueHeights ? (out.inputHeights - out.uniqueHeights) : 0u;
+    out.maxRecoveredHeight = heights.back();
+
+    const auto it = std::lower_bound(heights.begin(), heights.end(), baseFloor);
+    qint64 contiguous = qint64(baseFloor) - 1;
+    for (auto iter = it; iter != heights.end(); ++iter) {
+        const qint64 h = qint64(*iter);
+        if (h <= contiguous)
+            continue;
+        if (h == contiguous + 1) {
+            contiguous = h;
+            continue;
+        }
+        out.firstGapHeight = unsigned(contiguous + 1);
+        break; // first gap ends contiguous replay range
+    }
+
+    if (contiguous >= qint64(baseFloor))
+        out.checkpoint = unsigned(contiguous);
+    return out;
+}
+
 std::optional<unsigned> Controller::recoverPhaseACheckpointFromSegments()
 {
     if (!storage || storage->isPhaseAReady())
@@ -374,22 +408,19 @@ std::optional<unsigned> Controller::recoverPhaseACheckpointFromSegments()
     if (heights.empty())
         return std::nullopt;
 
-    std::sort(heights.begin(), heights.end());
-    heights.erase(std::unique(heights.begin(), heights.end()), heights.end());
-
     const int tip = storage->latestTip().first;
     const unsigned baseFloor = tip >= 0 ? unsigned(tip + 1) : 0u;
-    const auto it = std::lower_bound(heights.begin(), heights.end(), baseFloor);
-    qint64 contiguous = qint64(baseFloor) - 1;
-    for (auto iter = it; iter != heights.end(); ++iter) {
-        const qint64 h = qint64(*iter);
-        if (h <= contiguous)
-            continue;
-        if (h == contiguous + 1) {
-            contiguous = h;
-            continue;
-        }
-        break; // first gap ends contiguous replay range
+    const auto summary = computePhaseARecoveryCheckpoint(heights, baseFloor);
+    // Determinism guard: checkpoint summary should be invariant to input order.
+    auto reversed = heights;
+    std::reverse(reversed.begin(), reversed.end());
+    const auto summaryReversed = computePhaseARecoveryCheckpoint(std::move(reversed), baseFloor);
+    if (summary.checkpoint != summaryReversed.checkpoint
+        || summary.firstGapHeight != summaryReversed.firstGapHeight
+        || summary.maxRecoveredHeight != summaryReversed.maxRecoveredHeight
+        || summary.uniqueHeights != summaryReversed.uniqueHeights
+        || summary.duplicateHeights != summaryReversed.duplicateHeights) {
+        Warning() << "Phase A recovery determinism check failed: checkpoint summaries differ across equivalent inputs";
     }
 
     Log() << "Phase A recovery scan: files=" << qulonglong(files.size())
@@ -398,17 +429,23 @@ std::optional<unsigned> Controller::recoverPhaseACheckpointFromSegments()
           << ", frames=" << qulonglong(totalFrames)
           << ", bytes=" << qulonglong(totalBytes)
           << ", base_floor=" << baseFloor
-          << ", recovered_checkpoint=" << (contiguous >= 0 ? QString::number(contiguous) : QStringLiteral("<none>"));
+          << ", unique_heights=" << qulonglong(summary.uniqueHeights)
+          << ", duplicate_heights=" << qulonglong(summary.duplicateHeights)
+          << ", recovered_checkpoint=" << (summary.checkpoint.has_value() ? QString::number(*summary.checkpoint)
+                                                                           : QStringLiteral("<none>"));
 
-    if (contiguous < 0 || contiguous < qint64(baseFloor))
+    if (!summary.checkpoint.has_value())
         return tip >= 0 ? std::make_optional<unsigned>(unsigned(tip)) : std::nullopt;
-    const unsigned maxRecoveredHeight = heights.back();
-    if (qint64(maxRecoveredHeight) > contiguous + 1) {
+    if (const auto cp = *summary.checkpoint; cp < baseFloor)
+        return tip >= 0 ? std::make_optional<unsigned>(unsigned(tip)) : std::nullopt;
+
+    if (summary.firstGapHeight.has_value() && summary.maxRecoveredHeight.has_value()
+        && *summary.maxRecoveredHeight > *summary.checkpoint) {
         Log() << "Phase A recovery: non-contiguous capture detected (gap starts at height "
-              << (contiguous + 1) << ", max_recovered_height=" << maxRecoveredHeight
+              << *summary.firstGapHeight << ", max_recovered_height=" << *summary.maxRecoveredHeight
               << "). Resuming from last contiguous checkpoint for correctness.";
     }
-    return unsigned(contiguous);
+    return summary.checkpoint;
 }
 
 bool Controller::shouldUseProgressivePhaseAFastPath() const

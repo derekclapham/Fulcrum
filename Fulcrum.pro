@@ -457,6 +457,7 @@ contains(DEFINES, ENABLE_TESTS) {
         tests/Tests.h
     SOURCES += \
         tests/ByteView_tests.cpp \
+        tests/Controller_phasea_recovery_tests.cpp \
         tests/Util_tests.cpp \
         tests/VarInt_tests.cpp
 }
