@@ -1550,13 +1550,14 @@ void Storage::openOrCreateDB(bool bulkLoad)
     static constexpr bool TWO_LEVEL_INDEX = true; // enabled for now -- appears to help with performance
     static constexpr auto SetupTwoLevelIndex [[maybe_unused]] = [](rocksdb::BlockBasedTableOptions &topts) {
         topts.index_type = rocksdb::BlockBasedTableOptions::IndexType::kTwoLevelIndexSearch;
-        topts.filter_policy.reset(rocksdb::NewBloomFilterPolicy(10));
+        topts.filter_policy.reset(rocksdb::NewRibbonFilterPolicy(10, /*bloom_before_level=*/1));
         topts.partition_filters = true;
         topts.metadata_block_size = 4096;
         topts.cache_index_and_filter_blocks = true;
         topts.pin_top_level_index_and_filter = true;
         topts.cache_index_and_filter_blocks_with_high_priority = true;
         topts.pin_l0_filter_and_index_blocks_in_cache = true;
+        topts.optimize_filters_for_memory = true;
     };
 
     if constexpr (TWO_LEVEL_INDEX)
@@ -1585,10 +1586,12 @@ void Storage::openOrCreateDB(bool bulkLoad)
         rocksdb::BlockBasedTableOptions block_based_options;
         block_based_options.data_block_index_type = rocksdb::BlockBasedTableOptions::kDataBlockBinaryAndHash;
         block_based_options.data_block_hash_table_util_ratio = 0.75;
-        if constexpr (TWO_LEVEL_INDEX)
-            SetupTwoLevelIndex(block_based_options);
-        else
-            block_based_options.filter_policy.reset(rocksdb::NewBloomFilterPolicy(10));
+        if constexpr (TWO_LEVEL_INDEX) {
+            SetupTwoLevelIndex(block_based_options); // sets filter_policy and optimize_filters_for_memory
+        } else {
+            block_based_options.filter_policy.reset(rocksdb::NewRibbonFilterPolicy(10, /*bloom_before_level=*/1));
+            block_based_options.optimize_filters_for_memory = true;
+        }
         block_based_options.block_cache = p->db.blockCache.lock();
         block_based_options.cache_index_and_filter_blocks = true;
         cfopts.table_factory.reset(rocksdb::NewBlockBasedTableFactory(block_based_options));
