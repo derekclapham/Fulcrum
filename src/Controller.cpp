@@ -73,8 +73,6 @@ constexpr unsigned kPhaseAAdaptiveBacklogCapHighPressure = 96u;
 constexpr unsigned kPhaseAAdaptiveBacklogCapMediumPressure = 160u;
 constexpr unsigned kPhaseAAdaptiveExtraThrottleHighPressureMsec = 40u;
 constexpr unsigned kPhaseAAdaptiveExtraThrottleMediumPressureMsec = 20u;
-constexpr size_t kPhaseAProgressiveBacklogSoftBytes = 512ull * 1024ull * 1024ull; // 512 MiB
-constexpr size_t kPhaseAProgressiveBacklogHardBytes = 768ull * 1024ull * 1024ull; // 768 MiB
 
 std::optional<quint32> parsePhaseASegmentIndex(const QString &fileName)
 {
@@ -1358,8 +1356,6 @@ unsigned Controller::downloadTaskRecommendedThrottleTimeMsec(unsigned bnum) cons
 {
     std::shared_lock g(smLock); // this lock guarantees that 'sm' won't be deleted from underneath us
     if (sm) {
-        const bool progressivePhaseA = options->progressiveBootMode == Options::ProgressiveBootMode::Progressive
-                                       && !storage->isPhaseAReady();
         int maxBackLog = 1000; // <--- TODO: have this be a more dynamic value based on current average blocksize.
         if (sm->net == BTC::Net::MainNet) {
             // mainnet
@@ -1378,33 +1374,13 @@ unsigned Controller::downloadTaskRecommendedThrottleTimeMsec(unsigned bnum) cons
                 maxBackLog = isSegWitCoin() ? 250 : 100;
         }
 
-        if (progressivePhaseA) {
-            if (const auto cap = phaseAAdaptiveBacklogCap.load(std::memory_order_relaxed); cap > 0u)
-                maxBackLog = std::min(maxBackLog, int(cap));
-        }
-
-        const auto approxBacklogBytes = sm->dlResultsApproxBytes.load(std::memory_order_relaxed);
-        unsigned bytesBackoff = 0;
-        if (progressivePhaseA) {
-            if (approxBacklogBytes >= kPhaseAProgressiveBacklogHardBytes)
-                bytesBackoff = 75u;
-            else if (approxBacklogBytes >= kPhaseAProgressiveBacklogSoftBytes)
-                bytesBackoff = 35u;
-        }
-
         const int diff = int(bnum) - int(sm->dlResultsHtNext.load()); // note: dlResultsHtNext is not guarded by the lock but it is an atomic value, so that's fine.
-        unsigned countBackoff = 0;
         if ( diff > maxBackLog ) {
             // Make the backoff time be from 10ms to 50ms, depending on how far in the future this block height is from
             // what we are processing.  The hope is that this enforces some order on future block arrivals and also
             // prevents excessive polling for blocks that are too far ahead of us.
-            countBackoff = std::min(10u + 5u*unsigned(diff - maxBackLog - 1), 50u); // TODO: also have this be tuneable
+            return std::min(10u + 5u*unsigned(diff - maxBackLog - 1), 50u); // TODO: also have this be tuneable
         }
-        unsigned backoff = std::max(bytesBackoff, countBackoff);
-        if (progressivePhaseA && backoff > 0u)
-            backoff += phaseAAdaptiveExtraThrottleMsec.load(std::memory_order_relaxed);
-        if (backoff > 0u)
-            return backoff;
     }
     return 0u;
 }

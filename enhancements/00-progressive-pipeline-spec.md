@@ -793,6 +793,9 @@ This checklist is the build order for the first production implementation.
 ### E. Phase A Implementation (Fast Capture)
 
 - [ ] Implement `Fetch -> Decode -> Pack -> Flush` pipeline with bounded queues.
+  - [ ] a local prototype was implemented and benchmarked, but was rolled back on 2026-04-21
+  - [ ] reproduced severe throughput cliff in capture near `150k-152k` heights (for example: `150000 ~ 778.8 blk/s`, `151000 ~ 53.3 blk/s`)
+  - [ ] current branch intentionally keeps the stable downloader path until the bounded pipeline is redesigned with stronger telemetry and guardrails
 - [x] Add append-only frame capture path in Controller:
   - records are appended to `datadir/phase_a_segments/segment-*.paseg`
   - each frame has magic/version/size/crc + payload
@@ -801,16 +804,17 @@ This checklist is the build order for the first production implementation.
   - in `progressive` mode before `PHASE_A_READY`, block processing uses append-only capture (skips strict `storage->addBlock` path)
   - download base can resume from manifest checkpoint (`phase_a_checkpoint_height`) to avoid reprocessing loops
 - [ ] Implement fixed memory pools and global watermark backpressure.
-  - [x] add adaptive backlog throttling for progressive Phase A based on:
+  - [ ] add adaptive backlog throttling for progressive Phase A based on:
     - segment flush pressure (`flush()` latency tiers)
     - approximate in-memory backlog bytes (`dlResultsApproxBytes`)
   - [x] expose queue pressure in stats (`BackLog.approxQueuedBytes`)
+  - [ ] prior adaptive throttling attempt regressed capture throughput and has been rolled back/disabled
   - [ ] fixed allocator pools/arenas and hard global watermark enforcement still pending
 - [x] Implement large chunked segment writes and checkpoint cadence.
   - [x] keep active segment file open for streaming append
   - [x] periodic flush cadence (`kPhaseAFlushEveryBytes`)
   - [x] flush-before-manifest-checkpoint writes
-  - [x] adaptive downloader throttle/backlog-cap reacts to flush pressure to stabilize sustained capture
+  - [ ] adaptive downloader throttle/backlog-cap tied to flush pressure is not active in the current stable path
 - [x] Implement startup recovery/truncate to last valid Phase A frame.
   - [x] active segment recovery validates frame CRC and truncates partial/corrupt tail
 - [ ] Implement full crash-safe truncate/replay from last durable frame (including multi-segment rollover).
@@ -820,6 +824,7 @@ This checklist is the build order for the first production implementation.
   - [x] `PHASE_A_READY` transition now persists durable manifest state (`state=PHASE_A_READY`) at download completion.
   - [x] progressive mode avoids strict re-download loops once capture checkpoint is at tip
   - [x] progressive serving can start once `PHASE_A_READY` is reached (without waiting for strict DB tip)
+  - [x] regression checkpoint captured on 2026-04-21 with rollback to stable downloader path before further optimization work
 
 ### F. Phase B Implementation (History Build)
 
