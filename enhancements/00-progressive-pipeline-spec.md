@@ -808,10 +808,11 @@ This checklist is the build order for the first production implementation.
 
 ### E. Phase A Implementation (Fast Capture)
 
-- [ ] Implement `Fetch -> Decode -> Pack -> Flush` pipeline with bounded queues.
-  - [ ] a local prototype was implemented and benchmarked, but was rolled back on 2026-04-21
-  - [ ] reproduced severe throughput cliff in capture near `150k-152k` heights (for example: `150000 ~ 778.8 blk/s`, `151000 ~ 53.3 blk/s`)
-  - [ ] current branch intentionally keeps the stable downloader path until the bounded pipeline is redesigned with stronger telemetry and guardrails
+- [x] Implement `Fetch -> Decode -> Pack -> Flush` pipeline with bounded queues (Phase A progressive path).
+  - [x] `Fetch`: downloader emits validated raw blocks via `putPhaseABlock` when progressive mode is active (and RPA indexing is not enabled).
+  - [x] `Decode + Pack`: Phase A worker threads now deserialize fetched raw blocks and build frame payloads off the downloader hot path.
+  - [x] `Flush`: existing shard writers continue append+flush cadence with bounded in-flight queue pressure.
+  - [ ] follow-up tuning/telemetry work is still required to optimize this pipeline across different hardware classes.
 - [x] Add append-only frame capture path in Controller:
   - records are appended to `datadir/phase_a_segments/segment-*.paseg`
   - each frame has magic/version/size/crc + payload
@@ -831,8 +832,11 @@ This checklist is the build order for the first production implementation.
     - segment flush pressure (`flush()` latency tiers)
     - approximate in-memory backlog bytes (`dlResultsApproxBytes`)
   - [x] expose queue pressure in stats (`BackLog.approxQueuedBytes`)
-  - [ ] prior adaptive throttling attempt regressed capture throughput and has been rolled back/disabled
-  - [ ] fixed allocator pools/arenas and hard global watermark enforcement still pending
+  - [x] expose dedicated Phase A queue bytes in stats (`BackLog.phaseAQueueBytes`)
+  - [x] implement hard queue byte admission cap (`phase_a_queue_bytes_mib`) for bounded Phase A enqueue memory
+  - [x] implement global hard watermark throttling (`phase_a_memory_hard_mib`) across download backlog + Phase A queue
+  - [ ] prior adaptive flush-latency throttling attempt regressed capture throughput and has been rolled back/disabled
+  - [ ] fixed allocator pools/arenas are still pending
 - [x] Implement large chunked segment writes and checkpoint cadence.
   - [x] keep active segment file open for streaming append
   - [x] periodic flush cadence (`kPhaseAFlushEveryBytes`)

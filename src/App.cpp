@@ -1731,6 +1731,28 @@ void App::parseArgs()
         Util::AsyncOnObject(this, [val] { DebugM("config: phase_a_inflight_min = ", val); });
     }
 
+    // conf: phase_a_queue_bytes_mib
+    if (conf.hasValue("phase_a_queue_bytes_mib")) {
+        bool ok{};
+        const int val = conf.intValue("phase_a_queue_bytes_mib", int(Options::defaultPhaseAQueueBytesMiB), &ok);
+        if (!ok || val < 0 || !Options::isPhaseAQueueBytesMiBInRange(unsigned(val)))
+            throw BadArgs(QString("phase_a_queue_bytes_mib: bad value. Specify an integer in [%1, %2]")
+                          .arg(Options::phaseAQueueBytesMiBMin).arg(Options::phaseAQueueBytesMiBMax));
+        options->phaseAQueueBytesMiB = unsigned(val);
+        Util::AsyncOnObject(this, [val] { DebugM("config: phase_a_queue_bytes_mib = ", val); });
+    }
+
+    // conf: phase_a_memory_hard_mib
+    if (conf.hasValue("phase_a_memory_hard_mib")) {
+        bool ok{};
+        const int val = conf.intValue("phase_a_memory_hard_mib", int(Options::defaultPhaseAMemoryHardMiB), &ok);
+        if (!ok || val < 0 || !Options::isPhaseAMemoryHardMiBInRange(unsigned(val)))
+            throw BadArgs(QString("phase_a_memory_hard_mib: bad value. Specify an integer in [%1, %2]")
+                          .arg(Options::phaseAMemoryHardMiBMin).arg(Options::phaseAMemoryHardMiBMax));
+        options->phaseAMemoryHardMiB = unsigned(val);
+        Util::AsyncOnObject(this, [val] { DebugM("config: phase_a_memory_hard_mib = ", val); });
+    }
+
     // CLI: --db-upgrade
     if (parser.isSet("db-upgrade")) {
         options->db.doUpgrade = true;

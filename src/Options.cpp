@@ -216,6 +216,10 @@ QVariantMap Options::toMap() const
     m["phase_a_inflight"] = phaseAInFlight;
     // phase_a_inflight_min
     m["phase_a_inflight_min"] = phaseAInFlightMinAuto;
+    // phase_a_queue_bytes_mib
+    m["phase_a_queue_bytes_mib"] = phaseAQueueBytesMiB;
+    // phase_a_memory_hard_mib
+    m["phase_a_memory_hard_mib"] = phaseAMemoryHardMiB;
 
     return m;
 }

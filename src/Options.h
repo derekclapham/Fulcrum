@@ -378,6 +378,23 @@ public:
         return n == 0 || isPhaseAInFlightInRange(n);
     }
     unsigned phaseAInFlightMinAuto = defaultPhaseAInFlightMin;
+
+    // config: phase_a_queue_bytes_mib
+    // Hard cap for queued Phase A payload bytes (bounded queue admission control).
+    static constexpr unsigned defaultPhaseAQueueBytesMiB = 512, phaseAQueueBytesMiBMin = 64, phaseAQueueBytesMiBMax = 65536;
+    static constexpr bool isPhaseAQueueBytesMiBInRange(unsigned n) {
+        return n >= phaseAQueueBytesMiBMin && n <= phaseAQueueBytesMiBMax;
+    }
+    unsigned phaseAQueueBytesMiB = defaultPhaseAQueueBytesMiB;
+
+    // config: phase_a_memory_hard_mib
+    // Global hard watermark for Phase A in-memory backlog (download + queue). Downloader throttles aggressively
+    // when this watermark is exceeded.
+    static constexpr unsigned defaultPhaseAMemoryHardMiB = 2048, phaseAMemoryHardMiBMin = 256, phaseAMemoryHardMiBMax = 131072;
+    static constexpr bool isPhaseAMemoryHardMiBInRange(unsigned n) {
+        return n >= phaseAMemoryHardMiBMin && n <= phaseAMemoryHardMiBMax;
+    }
+    unsigned phaseAMemoryHardMiB = defaultPhaseAMemoryHardMiB;
 };
 
 /// A class encapsulating a simple read-only config file format.  The format is similar to the bitcoin.conf format

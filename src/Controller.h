@@ -126,6 +126,14 @@ public:
         size_t nTx{}, nTxsIndexed{}, nIns{}, nInsIndexed{}, nOuts{}, rawBlockSizeBytes{};
     };
     using RpaOnlyModeDataPtr = std::shared_ptr<RpaOnlyModeData>;
+    /// Type used internally by the putPhaseABlock signal (progressive Phase A fast capture path).
+    struct PhaseABlockData {
+        BlockHeight height{};
+        BlockHash hash;
+        QByteArray rawBlock;
+        size_t rawBlockSizeBytes{};
+    };
+    using PhaseABlockDataPtr = std::shared_ptr<PhaseABlockData>;
 
 signals:
     /// Emitted in Storage::startup(), after successful DB open
@@ -155,6 +163,9 @@ signals:
     /// "Private" signal, not intended to be used by outside code. Used internally to send serialized processed prefix
     /// table data that is ready from any thread to to this object for processing in Controller's thread.
     void putRpaIndex(CtlTask *sender, Controller::RpaOnlyModeDataPtr);
+    /// "Private" signal, not intended to be used by outside code. Used internally in progressive mode to hand off
+    /// fetched raw blocks to the bounded Phase A worker pipeline.
+    void putPhaseABlock(CtlTask *sender, Controller::PhaseABlockDataPtr);
 
     /// Emitted only iff the user specified --dump-sh on the CLI. This is emitted once the script hash dump has completed.
     void dumpScriptHashesComplete();
@@ -189,6 +200,9 @@ protected slots:
 
     /// Slot for putRpaIndex signal. Runs in this thread, adds the supplied data to the RPA index.
     void on_putRpaIndex(CtlTask *, Controller::RpaOnlyModeDataPtr);
+    /// Slot for putPhaseABlock signal. Runs in this thread and queues the fetched raw block into the bounded
+    /// progressive Phase A decode/pack/flush pipeline.
+    void on_putPhaseABlock(CtlTask *, Controller::PhaseABlockDataPtr);
 
 private:
     friend class CtlTask;
@@ -280,6 +294,7 @@ private:
     void initPhaseAFastCapture(unsigned baseHeight, unsigned endHeight);
     void resetPhaseAFastCapture();
     void enqueuePhaseAFastCapture(const PreProcessedBlockPtr &ppb);
+    void enqueuePhaseAFastCapture(const PhaseABlockDataPtr &rawBlockData);
     bool appendPhaseAShardFrame(size_t shard, const QByteArray &frame);
     void onPhaseAFastCaptureComplete(bool ok, unsigned height, size_t nTx, size_t nIns, size_t nOuts, size_t nSH,
                                      size_t rawBlockSizeBytes, double writeMsec);
@@ -301,7 +316,11 @@ private:
             quint64 bytesSinceFlush = 0;
         };
         struct Job {
+            enum class Source : uint8_t { PreProcessed, RawFetched };
+            Source source = Source::PreProcessed;
             size_t shard = 0u;
+            BlockHash hash;
+            QByteArray rawBlock;
             QByteArray frame;
             unsigned height = 0u;
             size_t nTx = 0u;
@@ -320,6 +339,7 @@ private:
         int maxInFlight = 0;
         int minInFlight = 0;
         int inFlightTarget = 0;
+        size_t maxQueuedBytes = 0u;
         std::vector<unsigned char> seen; // 1 byte per height, indexed from baseHeight
         std::vector<std::unique_ptr<ShardWriter>> shards;
         std::mutex queueMut;
@@ -334,6 +354,7 @@ private:
         bool haveWriteLatencySample = false;
         unsigned adjustCounter = 0u;
     } phaseAFastCapture;
+    std::atomic_size_t phaseAFastCaptureQueuedBytesAtomic = 0u;
 
     /// Stores ZMQ notification state for "hashblock" and "hashtx" ZMQ topics from remote bitcoind.
     struct ZmqPvt {
@@ -480,4 +501,5 @@ protected:
 
 Q_DECLARE_METATYPE(CtlTask *);
 Q_DECLARE_METATYPE(PreProcessedBlockPtr);
+Q_DECLARE_METATYPE(Controller::PhaseABlockDataPtr);
 Q_DECLARE_METATYPE(Controller::RpaOnlyModeDataPtr);

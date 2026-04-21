@@ -117,33 +117,46 @@ quint32 crc32_ieee(const char *data, const size_t len)
     return c ^ 0xFFFFFFFFu;
 }
 
-QByteArray buildPhaseAFramePayload(const PreProcessedBlock &ppb)
+QByteArray buildPhaseAFramePayload(const unsigned height, const size_t sizeBytes, const size_t estimatedSizeBytes,
+                                   const size_t nTx, const size_t nIns, const size_t nOuts, const size_t nSH,
+                                   const QByteArray &blockHash, const QByteArray &headerSer,
+                                   const std::vector<QByteArray> &txHashes)
 {
-    QByteArray headerSer = BTC::Serialize(ppb.header);
     QByteArray payload;
-    payload.reserve(256 + int(ppb.txInfos.size()) * 32);
+    payload.reserve(256 + int(txHashes.size()) * 32);
     QDataStream ds(&payload, QIODevice::WriteOnly);
     ds.setByteOrder(QDataStream::LittleEndian);
     ds << quint32(kPhaseAFrameVersion);
-    ds << quint64(ppb.height);
-    ds << quint64(ppb.sizeBytes);
-    ds << quint64(ppb.estimatedThisSizeBytes);
-    ds << quint32(ppb.txInfos.size());
-    ds << quint32(ppb.inputs.size());
-    ds << quint32(ppb.outputs.size());
-    ds << quint32(ppb.hashXAggregated.size());
+    ds << quint64(height);
+    ds << quint64(sizeBytes);
+    ds << quint64(estimatedSizeBytes);
+    ds << quint32(nTx);
+    ds << quint32(nIns);
+    ds << quint32(nOuts);
+    ds << quint32(nSH);
     ds << quint32(headerSer.size());
-    ds.writeRawData(ppb.hash.constData(), ppb.hash.size());
+    ds.writeRawData(blockHash.constData(), blockHash.size());
     ds.writeRawData(headerSer.constData(), headerSer.size());
     // Include tx hashes so later phases can at least rebuild coarse boundaries without querying bitcoind.
-    for (const auto &txi : ppb.txInfos)
-        ds.writeRawData(txi.hash.constData(), txi.hash.size());
+    for (const auto &txHash : txHashes)
+        ds.writeRawData(txHash.constData(), txHash.size());
     return payload;
 }
 
-QByteArray buildPhaseAFrame(const PreProcessedBlock &ppb)
+QByteArray buildPhaseAFramePayload(const PreProcessedBlock &ppb)
 {
-    const QByteArray payload = buildPhaseAFramePayload(ppb);
+    QByteArray headerSer = BTC::Serialize(ppb.header);
+    std::vector<QByteArray> txHashes;
+    txHashes.reserve(ppb.txInfos.size());
+    for (const auto &txi : ppb.txInfos)
+        txHashes.push_back(txi.hash);
+    return buildPhaseAFramePayload(ppb.height, ppb.sizeBytes, ppb.estimatedThisSizeBytes, ppb.txInfos.size(),
+                                   ppb.inputs.size(), ppb.outputs.size(), ppb.hashXAggregated.size(), ppb.hash,
+                                   headerSer, txHashes);
+}
+
+QByteArray buildPhaseAFrameFromPayload(const QByteArray &payload)
+{
     const quint32 payloadSize = quint32(payload.size());
     const quint32 payloadCrc = crc32_ieee(payload.constData(), payload.size());
     QByteArray frame;
@@ -156,6 +169,46 @@ QByteArray buildPhaseAFrame(const PreProcessedBlock &ppb)
     ds << quint32(kPhaseAFrameVersion);
     frame.append(payload);
     return frame;
+}
+
+QByteArray buildPhaseAFrame(const PreProcessedBlock &ppb)
+{
+    return buildPhaseAFrameFromPayload(buildPhaseAFramePayload(ppb));
+}
+
+bool buildPhaseAFrameFromRawBlock(const Controller::PhaseABlockData &rawBlockData, const bool allowSegWit,
+                                  const bool allowMimble, const bool allowCashTokens, QByteArray *frameOut,
+                                  size_t *nTxOut, size_t *nInsOut, size_t *nOutsOut, size_t *nSHOut)
+{
+    if (!frameOut)
+        return false;
+    const int headerSize = BTC::GetBlockHeaderSize();
+    if (rawBlockData.rawBlock.size() < headerSize)
+        return false;
+
+    const auto cblock = BTC::Deserialize<bitcoin::CBlock>(rawBlockData.rawBlock, 0, allowSegWit, allowMimble,
+                                                          allowCashTokens,
+                                                          allowMimble /* throw if junk at end if Litecoin */);
+    size_t nTx = cblock.vtx.size(), nIns = 0u, nOuts = 0u;
+    std::vector<QByteArray> txHashes;
+    txHashes.reserve(nTx);
+    for (const auto &tx : cblock.vtx) {
+        nIns += tx->vin.size();
+        nOuts += tx->vout.size();
+        txHashes.push_back(BTC::Hash2ByteArrayRev(tx->GetHash()));
+    }
+
+    const QByteArray payload = buildPhaseAFramePayload(
+        unsigned(rawBlockData.height), rawBlockData.rawBlockSizeBytes, rawBlockData.rawBlockSizeBytes,
+        nTx, nIns, nOuts, 0u /* Phase A raw path defers address/script-hash indexing to later phases */,
+        rawBlockData.hash, rawBlockData.rawBlock.left(headerSize), txHashes
+    );
+    *frameOut = buildPhaseAFrameFromPayload(payload);
+    if (nTxOut) *nTxOut = nTx;
+    if (nInsOut) *nInsOut = nIns;
+    if (nOutsOut) *nOutsOut = nOuts;
+    if (nSHOut) *nSHOut = 0u;
+    return true;
 }
 
 QByteArray buildPhaseATestFrame(const unsigned height)
@@ -820,6 +873,7 @@ void Controller::resetPhaseAFastCapture()
     fc.maxInFlight = 0;
     fc.minInFlight = 0;
     fc.inFlightTarget = 0;
+    fc.maxQueuedBytes = 0u;
     fc.seen.clear();
     fc.shards.clear();
     {
@@ -832,6 +886,7 @@ void Controller::resetPhaseAFastCapture()
         fc.haveWriteLatencySample = false;
         fc.adjustCounter = 0u;
     }
+    phaseAFastCaptureQueuedBytesAtomic.store(0u, std::memory_order_relaxed);
 }
 
 void Controller::initPhaseAFastCapture(const unsigned baseHeight, const unsigned endHeight)
@@ -861,6 +916,7 @@ void Controller::initPhaseAFastCapture(const unsigned baseHeight, const unsigned
     const int autoMin = std::max(1, std::min(fc.maxInFlight, workerThreads * 2));
     fc.minInFlight = configuredInFlightMin > 0 ? std::min(fc.maxInFlight, std::max(1, configuredInFlightMin)) : autoMin;
     fc.inFlightTarget = fc.maxInFlight;
+    fc.maxQueuedBytes = size_t(options ? options->phaseAQueueBytesMiB : Options::defaultPhaseAQueueBytesMiB) * 1024ull * 1024ull;
     fc.seen.assign(fc.totalBlocks, 0u);
     fc.shards.reserve(fc.shardCount);
     for (size_t i = 0; i < fc.shardCount; ++i)
@@ -881,6 +937,7 @@ void Controller::initPhaseAFastCapture(const unsigned baseHeight, const unsigned
           << ", inflight_target=" << fc.inFlightTarget
           << ", inflight_max=" << fc.maxInFlight
           << ", inflight_min=" << fc.minInFlight
+          << ", queue_bytes_max=" << qulonglong(fc.maxQueuedBytes)
           << ", inflight_max_source=" << (inFlightMaxWasConfigured ? "configured" : "default")
           << ", inflight_min_source=" << (inFlightMinWasConfigured ? "configured" : "auto")
           << ", range=" << baseHeight << " -> " << endHeight;
@@ -933,12 +990,37 @@ void Controller::phaseAFastCaptureWorkerLoop()
             job = std::move(fc.queue.front());
             fc.queue.pop_front();
             ++fc.activeJobs;
-            const size_t sz = size_t(job.frame.size());
+            const size_t sz = (job.source == PhaseAFastCaptureState::Job::Source::RawFetched)
+                                  ? size_t(job.rawBlock.size())
+                                  : size_t(job.frame.size());
             fc.queuedBytes = fc.queuedBytes > sz ? (fc.queuedBytes - sz) : 0u;
+            phaseAFastCaptureQueuedBytesAtomic.store(fc.queuedBytes, std::memory_order_relaxed);
         }
 
+        bool ok = false;
+        size_t nTx = job.nTx, nIns = job.nIns, nOuts = job.nOuts, nSH = job.nSH;
+        size_t rawBlockSizeBytes = job.rawBlockSizeBytes;
+        QByteArray frame = std::move(job.frame);
         const double t0 = Util::getTimeSecs();
-        const bool ok = appendPhaseAShardFrame(job.shard, job.frame);
+        try {
+            if (job.source == PhaseAFastCaptureState::Job::Source::RawFetched) {
+                Controller::PhaseABlockData raw;
+                raw.height = job.height;
+                raw.hash = job.hash;
+                raw.rawBlock = std::move(job.rawBlock);
+                raw.rawBlockSizeBytes = rawBlockSizeBytes ? rawBlockSizeBytes : size_t(raw.rawBlock.size());
+                rawBlockSizeBytes = raw.rawBlockSizeBytes;
+                if (!buildPhaseAFrameFromRawBlock(raw, isSegWitCoin(), isMimbleWimbleCoin(), isBCHCoin(),
+                                                  &frame, &nTx, &nIns, &nOuts, &nSH)) {
+                    throw std::runtime_error(QString("Phase A raw block decode/pack failed at height %1")
+                                             .arg(raw.height).toStdString());
+                }
+            }
+            ok = appendPhaseAShardFrame(job.shard, frame);
+        } catch (const std::exception &e) {
+            Warning() << "Phase A worker exception at height " << job.height << ": " << e.what();
+            ok = false;
+        }
         const double writeMsec = std::max(0.0, (Util::getTimeSecs() - t0) * 1000.0);
 
         {
@@ -948,8 +1030,7 @@ void Controller::phaseAFastCaptureWorkerLoop()
         }
         fc.slotsCv.notify_all();
 
-        Util::AsyncOnObject(this, [this, ok, height = job.height, nTx = job.nTx, nIns = job.nIns, nOuts = job.nOuts,
-                                   nSH = job.nSH, rawBlockSizeBytes = job.rawBlockSizeBytes, writeMsec] {
+        Util::AsyncOnObject(this, [this, ok, height = job.height, nTx, nIns, nOuts, nSH, rawBlockSizeBytes, writeMsec] {
             onPhaseAFastCaptureComplete(ok, height, nTx, nIns, nOuts, nSH, rawBlockSizeBytes, writeMsec);
         }, 0, Qt::TimerType::PreciseTimer);
     }
@@ -976,11 +1057,47 @@ void Controller::enqueuePhaseAFastCapture(const PreProcessedBlockPtr &ppb)
         if (fc.stopWorkers || !fc.enabled)
             return true;
         const size_t pending = fc.queue.size() + fc.activeJobs;
-        return pending < size_t(std::max(1, fc.inFlightTarget));
+        const size_t jobBytes = size_t(job.frame.size());
+        const bool queueBytesOk = fc.maxQueuedBytes == 0u || (fc.queuedBytes + jobBytes) <= fc.maxQueuedBytes;
+        return pending < size_t(std::max(1, fc.inFlightTarget)) && queueBytesOk;
     });
     if (fc.stopWorkers || !fc.enabled)
         return;
     fc.queuedBytes += size_t(job.frame.size());
+    phaseAFastCaptureQueuedBytesAtomic.store(fc.queuedBytes, std::memory_order_relaxed);
+    fc.queue.push_back(std::move(job));
+    lk.unlock();
+    fc.queueCv.notify_one();
+}
+
+void Controller::enqueuePhaseAFastCapture(const Controller::PhaseABlockDataPtr &rawBlockData)
+{
+    if (!rawBlockData || !sm || !phaseAFastCapture.enabled)
+        return;
+
+    auto &fc = phaseAFastCapture;
+    PhaseAFastCaptureState::Job job;
+    job.source = PhaseAFastCaptureState::Job::Source::RawFetched;
+    job.height = rawBlockData->height;
+    job.hash = rawBlockData->hash;
+    job.rawBlock = rawBlockData->rawBlock;
+    job.rawBlockSizeBytes = rawBlockData->rawBlockSizeBytes ? rawBlockData->rawBlockSizeBytes
+                                                            : size_t(rawBlockData->rawBlock.size());
+    job.shard = fc.shardCount ? (size_t(job.height) % fc.shardCount) : 0u;
+
+    std::unique_lock lk(fc.queueMut);
+    fc.slotsCv.wait(lk, [&] {
+        if (fc.stopWorkers || !fc.enabled)
+            return true;
+        const size_t pending = fc.queue.size() + fc.activeJobs;
+        const size_t jobBytes = size_t(job.rawBlock.size());
+        const bool queueBytesOk = fc.maxQueuedBytes == 0u || (fc.queuedBytes + jobBytes) <= fc.maxQueuedBytes;
+        return pending < size_t(std::max(1, fc.inFlightTarget)) && queueBytesOk;
+    });
+    if (fc.stopWorkers || !fc.enabled)
+        return;
+    fc.queuedBytes += size_t(job.rawBlock.size());
+    phaseAFastCaptureQueuedBytesAtomic.store(fc.queuedBytes, std::memory_order_relaxed);
     fc.queue.push_back(std::move(job));
     lk.unlock();
     fc.queueCv.notify_one();
@@ -993,6 +1110,7 @@ void Controller::startup()
     /// DownloadBlocksTask completes, we have to do this. On Windows and MacOS this was not an issue, just on Linux.
     conns += connect(this, &Controller::putBlock, this, &Controller::on_putBlock);
     conns += connect(this, &Controller::putRpaIndex, this, &Controller::on_putRpaIndex);
+    conns += connect(this, &Controller::putPhaseABlock, this, &Controller::on_putPhaseABlock);
 
     stopFlag = false;
 
@@ -1458,12 +1576,12 @@ QString ChainInfo::toString() const
     return ret;
 }
 
-using VarDLTaskResult = std::variant<PreProcessedBlockPtr, Controller::RpaOnlyModeDataPtr>;
+using VarDLTaskResult = std::variant<PreProcessedBlockPtr, Controller::PhaseABlockDataPtr, Controller::RpaOnlyModeDataPtr>;
 
 struct DownloadBlocksTask : CtlTask
 {
     DownloadBlocksTask(unsigned from, unsigned to, unsigned stride, unsigned numBitcoinDClients,
-                       int rpaStartHeight/* <0 means disabled*/, Controller *ctl);
+                       int rpaStartHeight/* <0 means disabled*/, bool phaseAFetchRawMode, Controller *ctl);
     ~DownloadBlocksTask() override { stop(); } // paranoia
     void process() override final;
 
@@ -1484,6 +1602,7 @@ struct DownloadBlocksTask : CtlTask
     const bool allowMimble; ///< like above, but if true we allow mimblewimble (litecoin)
     const bool allowCashTokens; ///< allow special cashtoken deserialization rules (BCH only)
     const int rpaStartHeight; ///< if >= 0, rpa data will be indexed in PreProcessedBlock, starting at this height.
+    const bool phaseAFetchRawMode; ///< if true, downloader emits raw blocks into Controller's bounded Phase A pipeline.
     std::optional<CoTask> rpaTask; ///< this gets created only at the point where current block height >= rpaStartHeight && rpaStartHeight > -1
 
     void do_get(unsigned height);
@@ -1500,11 +1619,12 @@ protected:
     virtual VarDLTaskResult process_block_guts(unsigned bnum, const BlockHash &bhash, const QByteArray &rawblock, const bitcoin::CBlock &cblock);
 };
 
-DownloadBlocksTask::DownloadBlocksTask(unsigned from, unsigned to, unsigned stride, unsigned nClients, int rpaHeight, Controller *ctl_)
+DownloadBlocksTask::DownloadBlocksTask(unsigned from, unsigned to, unsigned stride, unsigned nClients, int rpaHeight,
+                                       const bool phaseAFetchRawMode_, Controller *ctl_)
     : CtlTask(ctl_, QStringLiteral("Task.DL %1 -> %2").arg(from).arg(to)), from(from), to(to), stride(stride),
       expectedCt(unsigned(nToDL(from, to, stride))), max_q(int(nClients)+1),
       allowSegWit(ctl_->isSegWitCoin()), allowMimble(ctl_->isMimbleWimbleCoin()), allowCashTokens(ctl_->isBCHCoin()),
-      rpaStartHeight(rpaHeight)
+      rpaStartHeight(rpaHeight), phaseAFetchRawMode(phaseAFetchRawMode_)
 {
     FatalAssert(to >= from && ctl_ && stride > 0, "Invalid params to DonloadBlocksTask c'tor, FIXME!");
     if (stride > 1 || expectedCt > 1) {
@@ -1558,77 +1678,88 @@ void DownloadBlocksTask::do_get(unsigned int bnum)
                     QByteArray chkHash;
                     if (bool sizeOk = header.length() == HEADER_SIZE; sizeOk && (chkHash = BTC::HashRev(header)) == hash) {
                         PreProcessedBlockPtr maybe_ppb; // either this is filled
+                        Controller::PhaseABlockDataPtr maybe_phaseABlock; // progressive Phase A raw-capture mode
                         Controller::RpaOnlyModeDataPtr maybe_rpaOnlyMode;  // or this is.. but not both!
-                        try {
-                            const auto cblock = BTC::Deserialize<bitcoin::CBlock>(rawblock, 0, allowSegWit, allowMimble, allowCashTokens, allowMimble /* throw if junk at end if Litecoin (catch deser. bugs) */);
-                            {
-                                VarDLTaskResult var = process_block_guts(bnum, hash, rawblock, cblock);
-                                std::visit(
-                                    Overloaded{
-                                        [&](PreProcessedBlockPtr & p) { maybe_ppb = std::move(p); },
-                                        [&](Controller::RpaOnlyModeDataPtr & r) { maybe_rpaOnlyMode = std::move(r); }
-                                    }, var);
-                            }
-                            if (allowMimble && Debug::isEnabled()) {
-                                // Litecoin only
-                                bool doSerChk{};
-                                if (cblock.mw_blob) {
-                                    const auto n = std::min(cblock.mw_blob->size(), size_t(60));
-                                    TraceM("MimbleBlock: ", bnum, ", data_size: ", cblock.mw_blob->size(),
-                                           ", first ", n, " bytes: ",
-                                           Util::ToHexFast(QByteArray::fromRawData(reinterpret_cast<const char *>(cblock.mw_blob->data()), n)));
-                                    doSerChk = true;
+                        if (phaseAFetchRawMode) {
+                            maybe_phaseABlock = std::make_shared<Controller::PhaseABlockData>();
+                            maybe_phaseABlock->height = bnum;
+                            maybe_phaseABlock->hash = hash;
+                            maybe_phaseABlock->rawBlockSizeBytes = size_t(rawblock.size());
+                            maybe_phaseABlock->rawBlock = std::move(rawblock);
+                        } else {
+                            try {
+                                const auto cblock = BTC::Deserialize<bitcoin::CBlock>(rawblock, 0, allowSegWit, allowMimble, allowCashTokens, allowMimble /* throw if junk at end if Litecoin (catch deser. bugs) */);
+                                {
+                                    VarDLTaskResult var = process_block_guts(bnum, hash, rawblock, cblock);
+                                    std::visit(
+                                        Overloaded{
+                                            [&](PreProcessedBlockPtr & p) { maybe_ppb = std::move(p); },
+                                            [&](Controller::PhaseABlockDataPtr & p) { maybe_phaseABlock = std::move(p); },
+                                            [&](Controller::RpaOnlyModeDataPtr & r) { maybe_rpaOnlyMode = std::move(r); }
+                                        }, var);
                                 }
-                                if (cblock.vtx.size() >= 2 && cblock.vtx.back()->mw_blob && cblock.vtx.back()->mw_blob->size() > 1) {
-                                    const auto & tx = *cblock.vtx.back();
-                                    const auto n = std::min(tx.mw_blob->size(), size_t(60));
-                                    // We debug out in Green here to catch this very rare thing which I have never seen before
-                                    // to see if it's possible. Someday can demote this to Trace.
-                                    Debug(Log::Green) << "MimbleTxn in block: " << bnum << ", hash: " << QString::fromStdString(tx.GetId().ToString())
-                                                      << ", data_size: " << tx.mw_blob->size() << ", first " << n << " bytes: "
-                                                      << Util::ToHexFast(QByteArray::fromRawData(reinterpret_cast<const char *>(tx.mw_blob->data()), n));
-                                    doSerChk = true;
-                                }
-                                // check sanity (debug builds only)
-                                if constexpr (!isReleaseBuild()) {
-                                    if (doSerChk && rawblock != BTC::Serialize(cblock, allowSegWit, allowMimble)) {
-                                        Fatal() << "Block re-serialized to different data! FIXME!";
-                                        return;
+                                if (allowMimble && Debug::isEnabled()) {
+                                    // Litecoin only
+                                    bool doSerChk{};
+                                    if (cblock.mw_blob) {
+                                        const auto n = std::min(cblock.mw_blob->size(), size_t(60));
+                                        TraceM("MimbleBlock: ", bnum, ", data_size: ", cblock.mw_blob->size(),
+                                               ", first ", n, " bytes: ",
+                                               Util::ToHexFast(QByteArray::fromRawData(reinterpret_cast<const char *>(cblock.mw_blob->data()), n)));
+                                        doSerChk = true;
                                     }
+                                    if (cblock.vtx.size() >= 2 && cblock.vtx.back()->mw_blob && cblock.vtx.back()->mw_blob->size() > 1) {
+                                        const auto & tx = *cblock.vtx.back();
+                                        const auto n = std::min(tx.mw_blob->size(), size_t(60));
+                                        // We debug out in Green here to catch this very rare thing which I have never seen before
+                                        // to see if it's possible. Someday can demote this to Trace.
+                                        Debug(Log::Green) << "MimbleTxn in block: " << bnum << ", hash: " << QString::fromStdString(tx.GetId().ToString())
+                                                          << ", data_size: " << tx.mw_blob->size() << ", first " << n << " bytes: "
+                                                          << Util::ToHexFast(QByteArray::fromRawData(reinterpret_cast<const char *>(tx.mw_blob->data()), n));
+                                        doSerChk = true;
+                                    }
+                                    // check sanity (debug builds only)
+                                    if constexpr (!isReleaseBuild()) {
+                                        if (doSerChk && rawblock != BTC::Serialize(cblock, allowSegWit, allowMimble)) {
+                                            Fatal() << "Block re-serialized to different data! FIXME!";
+                                            return;
+                                        }
+                                    }
+                                } // /Litecoin only
+                            } catch (const std::ios_base::failure &e) {
+                                // deserialization error -- check if block is segwit and we are not segwit
+                                if (!allowSegWit) {
+                                    try {
+                                        const auto cblock2 = BTC::DeserializeSegWit<bitcoin::CBlock>(rawblock);
+                                        // If we get here the block deserialized ok as segwit but not ok as non-segwit.
+                                        // We must assume that there is some misconfiguration e.g. the remote is BTC
+                                        // but DB is not expecting BTC. This can happen if user is using non-Satoshi
+                                        // bitcoind with BTC.  We only support /Satoshi... as uagent for BTC due to the
+                                        // way that our auto-detection works.
+                                        if (std::any_of(cblock2.vtx.begin(), cblock2.vtx.end(),
+                                                        [](const auto &tx){ return tx->HasWitness(); }))
+                                            throw InternalError("SegWit block encountered for non-SegWit coin."
+                                                                " If you wish to use BTC, please delete the datadir and"
+                                                                " resynch using Bitcoin Core v0.17.0 or later.");
+                                    } catch (const std::ios_base::failure &) { /* ignore -- block is bad as segwit too. */}
                                 }
-                            } // /Litecoin only
-                        } catch (const std::ios_base::failure &e) {
-                            // deserialization error -- check if block is segwit and we are not segwit
-                            if (!allowSegWit) {
-                                try {
-                                    const auto cblock2 = BTC::DeserializeSegWit<bitcoin::CBlock>(rawblock);
-                                    // If we get here the block deserialized ok as segwit but not ok as non-segwit.
-                                    // We must assume that there is some misconfiguration e.g. the remote is BTC
-                                    // but DB is not expecting BTC. This can happen if user is using non-Satoshi
-                                    // bitcoind with BTC.  We only support /Satoshi... as uagent for BTC due to the
-                                    // way that our auto-detection works.
-                                    if (std::any_of(cblock2.vtx.begin(), cblock2.vtx.end(),
-                                                    [](const auto &tx){ return tx->HasWitness(); }))
-                                        throw InternalError("SegWit block encountered for non-SegWit coin."
-                                                            " If you wish to use BTC, please delete the datadir and"
-                                                            " resynch using Bitcoin Core v0.17.0 or later.");
-                                } catch (const std::ios_base::failure &) { /* ignore -- block is bad as segwit too. */}
+                                throw; // outer catch clause will handle printing the message
                             }
-                            throw; // outer catch clause will handle printing the message
                         }
-                        assert(bool(maybe_ppb) + bool(maybe_rpaOnlyMode) == 1);
+                        assert(bool(maybe_ppb) + bool(maybe_phaseABlock) + bool(maybe_rpaOnlyMode) == 1);
 
                         // Grab some stats
                         const size_t numTxns = maybe_ppb ? maybe_ppb->txInfos.size()
-                                                         : maybe_rpaOnlyMode->nTx,
+                                                         : (maybe_phaseABlock ? 0u : maybe_rpaOnlyMode->nTx),
                                      numIns  = maybe_ppb ? maybe_ppb->inputs.size()
-                                                         : maybe_rpaOnlyMode->nIns,
+                                                         : (maybe_phaseABlock ? 0u : maybe_rpaOnlyMode->nIns),
                                      numOuts = maybe_ppb ? maybe_ppb->outputs.size()
-                                                         : maybe_rpaOnlyMode->nOuts;
+                                                         : (maybe_phaseABlock ? 0u : maybe_rpaOnlyMode->nOuts);
 
                         if (TRACE) Trace() << "block " << bnum << " size: " << rawblock.size() << " nTx: " << numTxns;
 
-                        rawblock.clear(); // free memory right away (needed for ScaleNet huge blocks)
+                        if (!maybe_phaseABlock)
+                            rawblock.clear(); // free memory right away (needed for ScaleNet huge blocks)
 
                         // . <--- NOTE: rawblock not to be used beyond this point (it is now empty)
 
@@ -1650,6 +1781,8 @@ void DownloadBlocksTask::do_get(unsigned int bnum)
                         if (maybe_ppb) {
                             // send the block off to the Controller thread for further processing and for save to db
                             emit ctl->putBlock(this, maybe_ppb);
+                        } else if (maybe_phaseABlock) {
+                            emit ctl->putPhaseABlock(this, maybe_phaseABlock);
                         } else {
                             // RPA-only indexing mode, send the serialized RPA prefix table data to the Controller thread
                             emit ctl->putRpaIndex(this, maybe_rpaOnlyMode);
@@ -1806,7 +1939,7 @@ struct Controller::StateMachine
     int nHeaders = -1; ///< the number of headers our bitcoind has, in the chain we are synching
     BTC::Net net = BTC::Net::Invalid;  ///< This gets set by calls to getblockchaininfo by parsing the "chain" in the resulting dict
 
-    robin_hood::unordered_map<unsigned, VarDLTaskResult> dlResults; // mapping of height -> variant[PreProcessedBlock|RpaOnlyModeDataPtr] (we use robin_hood because it's faster for frequent updates)
+    robin_hood::unordered_map<unsigned, VarDLTaskResult> dlResults; // mapping of height -> variant[PreProcessedBlock|PhaseABlockDataPtr|RpaOnlyModeDataPtr]
     std::atomic_size_t dlResultsApproxBytes = 0; // coarse estimate of queued in-memory payload size
     unsigned startheight = 0, ///< the height we started at
              endHeight = 0; ///< the final (inclusive) block height we expect to receive to pronounce the synch done
@@ -1986,6 +2119,22 @@ unsigned Controller::downloadTaskRecommendedThrottleTimeMsec(unsigned bnum) cons
         if (phaseAFastCapture.enabled && adaptiveCap > 0u)
             maxBackLog = std::min(maxBackLog, int(adaptiveCap));
 
+        const size_t dlResultsBytes = sm->dlResultsApproxBytes.load(std::memory_order_relaxed);
+        const size_t phaseAQueueBytes = phaseAFastCaptureQueuedBytesAtomic.load(std::memory_order_relaxed);
+        const size_t totalPhaseABytes = dlResultsBytes + phaseAQueueBytes;
+        const size_t hardBytes = size_t(options ? options->phaseAMemoryHardMiB : Options::defaultPhaseAMemoryHardMiB) * 1024ull * 1024ull;
+        if (phaseAFastCapture.enabled && hardBytes > 0u) {
+            if (totalPhaseABytes >= hardBytes) {
+                // Hard watermark hit: aggressively pause downloader so decode/flush workers can drain memory.
+                return 200u;
+            }
+            if (totalPhaseABytes >= (hardBytes * 3ull) / 4ull) {
+                maxBackLog = std::min(maxBackLog, 24);
+            } else if (totalPhaseABytes >= hardBytes / 2ull) {
+                maxBackLog = std::min(maxBackLog, 48);
+            }
+        }
+
         const int diff = int(bnum) - int(sm->dlResultsHtNext.load()); // note: dlResultsHtNext is not guarded by the lock but it is an atomic value, so that's fine.
         if ( diff > maxBackLog ) {
             // Make the backoff time be from 10ms to 50ms, depending on how far in the future this block height is from
@@ -2015,13 +2164,14 @@ bool Controller::isTaskDeleted(CtlTask *t) const { return tasks.count(t) == 0; }
 CtlTask * Controller::add_DLBlocksTask(unsigned int from, unsigned int to, size_t nTasks, bool isRpaOnlyMode)
 {
     const int rpaStartHeight = storage->getConfiguredRpaStartHeight(); // -1 here means "rpa disabled"
+    const bool usePhaseAFetchRawMode = shouldUseProgressivePhaseAFastPath() && !isRpaOnlyMode && rpaStartHeight < 0;
     DownloadBlocksTask *t = [&]() -> DownloadBlocksTask * {
         if (isRpaOnlyMode)
             return newTask<DownloadBlocksTask_SynchRpa>(false, unsigned(from), unsigned(to), unsigned(nTasks),
-                                                        options->bdNClients, rpaStartHeight, this);
+                                                        options->bdNClients, rpaStartHeight, false, this);
         else
             return newTask<DownloadBlocksTask>(false, unsigned(from), unsigned(to), unsigned(nTasks),
-                                               options->bdNClients, rpaStartHeight, this);
+                                               options->bdNClients, rpaStartHeight, usePhaseAFetchRawMode, this);
     }();
     // notify BitcoinDMgr that we are in a block download when the first task starts
     connect(t, &CtlTask::started, this, [this]{
@@ -2597,7 +2747,7 @@ void Controller::on_Poll(std::optional<std::pair<ZmqTopic, QByteArray>> zmqNotif
     }
 }
 
-// this is called by the 2 below on_putBlock and on_putRpaIndex functions to avoid boilerplate
+// this is called by the 3 below on_putBlock/on_putPhaseABlock/on_putRpaIndex functions to avoid boilerplate
 template <typename T>
 void Controller::on_putCommon(CtlTask *task, const T &p, const int expectedState, const QString &expectedStateName)
 {
@@ -2608,6 +2758,8 @@ void Controller::on_putCommon(CtlTask *task, const T &p, const int expectedState
         if constexpr (std::is_same_v<PtrT, PreProcessedBlockPtr>) {
             const size_t est = ptr->estimatedThisSizeBytes ? ptr->estimatedThisSizeBytes : ptr->sizeBytes;
             return std::max<size_t>(est, ptr->sizeBytes);
+        } else if constexpr (std::is_same_v<PtrT, PhaseABlockDataPtr>) {
+            return size_t(ptr->rawBlock.size()) + sizeof(*ptr);
         } else if constexpr (std::is_same_v<PtrT, RpaOnlyModeDataPtr>) {
             return size_t(ptr->serializedPrefixTable.size()) + sizeof(*ptr) + ptr->rawBlockSizeBytes;
         } else {
@@ -2626,6 +2778,7 @@ void Controller::on_putCommon(CtlTask *task, const T &p, const int expectedState
     if (auto it = sm->dlResults.find(p->height); it != sm->dlResults.end()) {
         const size_t oldBytes = std::visit(Overloaded{
             [&](const PreProcessedBlockPtr &ppb) { return estimateBytes(ppb); },
+            [&](const PhaseABlockDataPtr &raw) { return estimateBytes(raw); },
             [&](const RpaOnlyModeDataPtr &romd) { return estimateBytes(romd); },
         }, it->second);
         sm->dlResultsApproxBytes.fetch_sub(oldBytes, std::memory_order_relaxed);
@@ -2652,6 +2805,11 @@ void Controller::on_putBlock(CtlTask *task, PreProcessedBlockPtr p)
 void Controller::on_putRpaIndex(CtlTask *task, Controller::RpaOnlyModeDataPtr p)
 {
     on_putCommon(task, p, StateMachine::State::DownloadingBlocks_RPA, QStringLiteral("DownloadingBlocks_RPA"));
+}
+
+void Controller::on_putPhaseABlock(CtlTask *task, Controller::PhaseABlockDataPtr p)
+{
+    on_putCommon(task, p, StateMachine::State::DownloadingBlocks, QStringLiteral("DownloadingBlocks"));
 }
 
 
@@ -2724,6 +2882,8 @@ void Controller::process_DownloadingBlocks()
         if constexpr (std::is_same_v<PtrT, PreProcessedBlockPtr>) {
             const size_t est = ptr->estimatedThisSizeBytes ? ptr->estimatedThisSizeBytes : ptr->sizeBytes;
             return std::max<size_t>(est, ptr->sizeBytes);
+        } else if constexpr (std::is_same_v<PtrT, PhaseABlockDataPtr>) {
+            return size_t(ptr->rawBlock.size()) + sizeof(*ptr);
         } else if constexpr (std::is_same_v<PtrT, RpaOnlyModeDataPtr>) {
             return size_t(ptr->serializedPrefixTable.size()) + sizeof(*ptr) + ptr->rawBlockSizeBytes;
         } else {
@@ -2735,6 +2895,7 @@ void Controller::process_DownloadingBlocks()
         auto varDlResult = std::move(it->second);
         const size_t releasedBytes = std::visit(Overloaded{
             [&](const PreProcessedBlockPtr &ppb) { return estimateQueuedBytes(ppb); },
+            [&](const PhaseABlockDataPtr &raw) { return estimateQueuedBytes(raw); },
             [&](const RpaOnlyModeDataPtr &romd) { return estimateQueuedBytes(romd); },
         }, varDlResult);
         sm->dlResultsApproxBytes.fetch_sub(releasedBytes, std::memory_order_relaxed);
@@ -2754,6 +2915,15 @@ void Controller::process_DownloadingBlocks()
                                                                            : QStringLiteral("Processed");
                 process_PrintProgress(verb, ppb->height, ppb->txInfos.size(), ppb->inputs.size(),
                                       ppb->outputs.size(), ppb->hashXAggregated.size(), ppb->sizeBytes, false);
+                return true;
+            },
+            [this](const PhaseABlockDataPtr &raw){
+                assert(raw->height+1u == sm->dlResultsHtNext); // paranoia -- should never happen
+                if (!shouldUseProgressivePhaseAFastPath() || !phaseAFastCapture.enabled) {
+                    Fatal() << "Unexpected raw Phase A block outside progressive capture mode at height " << raw->height;
+                    return false;
+                }
+                enqueuePhaseAFastCapture(raw);
                 return true;
             },
             [this, &isRpa](const RpaOnlyModeDataPtr &romd){
@@ -2955,6 +3125,7 @@ auto Controller::stats() const -> Stats
             QVariantMap m3;
             m3["numBlocks"] = qulonglong(backlogBlocks);
             m3["approxQueuedBytes"] = QString("%1 MB").arg(QString::number(double(sm->dlResultsApproxBytes.load(std::memory_order_relaxed)) / 1e6, 'f', 3));
+            m3["phaseAQueueBytes"] = QString("%1 MB").arg(QString::number(double(phaseAFastCaptureQueuedBytesAtomic.load(std::memory_order_relaxed)) / 1e6, 'f', 3));
             size_t backlogBytes = 0, backlogTxs = 0, backlogInMemoryBytes = 0;
             for (const auto & [height, varResult] : sm->dlResults) {
                 std::visit(Overloaded{
@@ -2962,6 +3133,10 @@ auto Controller::stats() const -> Stats
                         backlogBytes += ppb->sizeBytes;
                         backlogTxs += ppb->txInfos.size();
                         backlogInMemoryBytes += ppb->estimatedThisSizeBytes;
+                    },
+                    [&](const PhaseABlockDataPtr &raw) {
+                        backlogBytes += raw->rawBlockSizeBytes;
+                        backlogInMemoryBytes += raw->rawBlock.size() + sizeof(*raw);
                     },
                     [&](const RpaOnlyModeDataPtr &romd) {
                         backlogBytes += romd->rawBlockSizeBytes;;
