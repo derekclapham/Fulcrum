@@ -41,6 +41,7 @@
 #include <QJsonParseError>
 #include <QRegularExpression>
 #include <QSaveFile>
+#include <QTimeZone>
 
 #include <algorithm>
 #include <cassert>
@@ -174,7 +175,8 @@ QByteArray buildPhaseAFrame(const PreProcessedBlock &ppb)
 
 bool buildPhaseAFrameFromRawBlock(const Controller::PhaseABlockData &rawBlockData, const bool allowSegWit,
                                   const bool allowMimble, const bool allowCashTokens, QByteArray *frameOut,
-                                  size_t *nTxOut, size_t *nInsOut, size_t *nOutsOut, size_t *nSHOut)
+                                  size_t *nTxOut, size_t *nInsOut, size_t *nOutsOut, size_t *nSHOut,
+                                  std::optional<quint32> *blockTimeUnixOut = nullptr)
 {
     if (!frameOut)
         return false;
@@ -210,6 +212,7 @@ bool buildPhaseAFrameFromRawBlock(const Controller::PhaseABlockData &rawBlockDat
     if (nInsOut) *nInsOut = nIns;
     if (nOutsOut) *nOutsOut = nOuts;
     if (nSHOut) *nSHOut = 0u;
+    if (blockTimeUnixOut) *blockTimeUnixOut = quint32(cblock.nTime);
     return true;
 }
 
@@ -239,12 +242,14 @@ QByteArray buildPhaseATestFrame(const unsigned height)
 struct PhaseAFrameRecoverStats {
     bool ok = true;
     bool truncated = false;
+    bool aborted = false;
     quint64 validBytes = 0;
     quint64 validFrames = 0;
 };
 
 using PhaseARecoverProgressFn = std::function<void(const QString &path, quint64 doneBytes, quint64 totalBytes,
                                                     quint64 validFrames)>;
+using PhaseARecoverAbortFn = std::function<bool()>;
 
 std::optional<unsigned> parsePhaseAFrameHeight(const QByteArray &payload)
 {
@@ -261,7 +266,8 @@ std::optional<unsigned> parsePhaseAFrameHeight(const QByteArray &payload)
 }
 
 PhaseAFrameRecoverStats recoverPhaseAFrameFile(const QString &path, std::vector<unsigned> *heightsOut = nullptr,
-                                               const PhaseARecoverProgressFn &progressFn = {})
+                                               const PhaseARecoverProgressFn &progressFn = {},
+                                               const PhaseARecoverAbortFn &abortFn = {})
 {
     PhaseAFrameRecoverStats stats;
     QFile file(path);
@@ -282,6 +288,10 @@ PhaseAFrameRecoverStats recoverPhaseAFrameFile(const QString &path, std::vector<
     double lastProgressTs = Util::getTimeSecs();
 
     while (validEnd + frameHeaderSize <= sz) {
+        if (abortFn && abortFn()) {
+            stats.aborted = true;
+            break;
+        }
         if (!file.seek(validEnd))
             break;
         const QByteArray hdr = file.read(frameHeaderSize);
@@ -318,6 +328,11 @@ PhaseAFrameRecoverStats recoverPhaseAFrameFile(const QString &path, std::vector<
                            quint64(std::max<qint64>(0, sz)), stats.validFrames);
             }
         }
+    }
+
+    if (stats.aborted) {
+        stats.validBytes = quint64(std::max<qint64>(0, validEnd));
+        return stats;
     }
 
     if (validEnd != sz) {
@@ -424,6 +439,8 @@ std::optional<unsigned> Controller::recoverPhaseACheckpointFromSegments()
 {
     if (!storage || storage->isPhaseAReady())
         return std::nullopt;
+    if (stopFlag)
+        return std::nullopt;
 
     QDir segDir(phaseASegmentDirPath());
     if (!segDir.exists())
@@ -457,6 +474,10 @@ std::optional<unsigned> Controller::recoverPhaseACheckpointFromSegments()
     int lastOverallPctBucket = -1;
 
     for (int idx = 0; idx < files.size(); ++idx) {
+        if (stopFlag) {
+            Log() << "Phase A recovery: abort requested during startup scan";
+            return std::nullopt;
+        }
         const auto &fileName = files.at(idx);
         const auto path = segDir.filePath(fileName);
         const QFileInfo fi(path);
@@ -484,7 +505,11 @@ std::optional<unsigned> Controller::recoverPhaseACheckpointFromSegments()
                   << "), ETA ~" << QString::number(etaSecs, 'f', etaSecs < 120.0 ? 0 : 1) << "s";
         };
 
-        auto stats = recoverPhaseAFrameFile(path, &heights, progressCb);
+        auto stats = recoverPhaseAFrameFile(path, &heights, progressCb, [this] { return stopFlag.load(); });
+        if (stats.aborted || stopFlag) {
+            Log() << "Phase A recovery: cancelled while scanning " << fileName;
+            return std::nullopt;
+        }
         if (!stats.ok) {
             ++failedFiles;
             Warning() << "Phase A recovery: failed file " << fileName;
@@ -884,9 +909,14 @@ void Controller::resetPhaseAFastCapture()
         fc.stopWorkers = false;
         fc.activeJobs = 0u;
         fc.queuedBytes = 0u;
-        fc.writeLatencyEwmaMsec = 0.0;
-        fc.haveWriteLatencySample = false;
+        fc.appendLatencyEwmaMsec = 0.0;
+        fc.decodeLatencyEwmaMsec = 0.0;
+        fc.haveAppendLatencySample = false;
+        fc.haveDecodeLatencySample = false;
         fc.adjustCounter = 0u;
+        fc.adaptivePressureLevel = 0u;
+        fc.lastLoggedInFlightTarget = 0;
+        fc.lastBackpressureHeightLogged = std::numeric_limits<unsigned>::max();
     }
     phaseAFastCaptureQueuedBytesAtomic.store(0u, std::memory_order_relaxed);
 }
@@ -1002,10 +1032,13 @@ void Controller::phaseAFastCaptureWorkerLoop()
         bool ok = false;
         size_t nTx = job.nTx, nIns = job.nIns, nOuts = job.nOuts, nSH = job.nSH;
         size_t rawBlockSizeBytes = job.rawBlockSizeBytes;
+        std::optional<quint32> blockTimeUnix = job.blockTimeUnix;
         QByteArray frame = std::move(job.frame);
-        const double t0 = Util::getTimeSecs();
+        double decodeMsec = 0.0;
+        double appendMsec = 0.0;
         try {
             if (job.source == PhaseAFastCaptureState::Job::Source::RawFetched) {
+                const double tDecode0 = Util::getTimeSecs();
                 Controller::PhaseABlockData raw;
                 raw.height = job.height;
                 raw.hash = job.hash;
@@ -1013,17 +1046,19 @@ void Controller::phaseAFastCaptureWorkerLoop()
                 raw.rawBlockSizeBytes = rawBlockSizeBytes ? rawBlockSizeBytes : size_t(raw.rawBlock.size());
                 rawBlockSizeBytes = raw.rawBlockSizeBytes;
                 if (!buildPhaseAFrameFromRawBlock(raw, isSegWitCoin(), isMimbleWimbleCoin(), isBCHCoin(),
-                                                  &frame, &nTx, &nIns, &nOuts, &nSH)) {
+                                                  &frame, &nTx, &nIns, &nOuts, &nSH, &blockTimeUnix)) {
                     throw std::runtime_error(QString("Phase A raw block decode/pack failed at height %1")
                                              .arg(raw.height).toStdString());
                 }
+                decodeMsec = std::max(0.0, (Util::getTimeSecs() - tDecode0) * 1000.0);
             }
+            const double tAppend0 = Util::getTimeSecs();
             ok = appendPhaseAShardFrame(job.shard, frame);
+            appendMsec = std::max(0.0, (Util::getTimeSecs() - tAppend0) * 1000.0);
         } catch (const std::exception &e) {
             Warning() << "Phase A worker exception at height " << job.height << ": " << e.what();
             ok = false;
         }
-        const double writeMsec = std::max(0.0, (Util::getTimeSecs() - t0) * 1000.0);
 
         {
             std::lock_guard g(fc.queueMut);
@@ -1032,16 +1067,16 @@ void Controller::phaseAFastCaptureWorkerLoop()
         }
         fc.slotsCv.notify_all();
 
-        Util::AsyncOnObject(this, [this, ok, height = job.height, nTx, nIns, nOuts, nSH, rawBlockSizeBytes, writeMsec] {
-            onPhaseAFastCaptureComplete(ok, height, nTx, nIns, nOuts, nSH, rawBlockSizeBytes, writeMsec);
+        Util::AsyncOnObject(this, [this, ok, height = job.height, nTx, nIns, nOuts, nSH, rawBlockSizeBytes, decodeMsec, appendMsec, blockTimeUnix] {
+            onPhaseAFastCaptureComplete(ok, height, nTx, nIns, nOuts, nSH, rawBlockSizeBytes, decodeMsec, appendMsec, blockTimeUnix);
         }, 0, Qt::TimerType::PreciseTimer);
     }
 }
 
-void Controller::enqueuePhaseAFastCapture(const PreProcessedBlockPtr &ppb)
+bool Controller::enqueuePhaseAFastCapture(const PreProcessedBlockPtr &ppb)
 {
     if (!ppb || !sm || !phaseAFastCapture.enabled)
-        return;
+        return false;
 
     auto &fc = phaseAFastCapture;
     PhaseAFastCaptureState::Job job;
@@ -1051,31 +1086,38 @@ void Controller::enqueuePhaseAFastCapture(const PreProcessedBlockPtr &ppb)
     job.nOuts = ppb->outputs.size();
     job.nSH = ppb->hashXAggregated.size();
     job.rawBlockSizeBytes = ppb->sizeBytes;
+    job.blockTimeUnix = quint32(ppb->header.nTime);
     job.shard = fc.shardCount ? (size_t(job.height) % fc.shardCount) : 0u;
     job.frame = buildPhaseAFrame(*ppb);
 
-    std::unique_lock lk(fc.queueMut);
-    fc.slotsCv.wait(lk, [&] {
-        if (fc.stopWorkers || !fc.enabled)
-            return true;
-        const size_t pending = fc.queue.size() + fc.activeJobs;
-        const size_t jobBytes = size_t(job.frame.size());
-        const bool queueBytesOk = fc.maxQueuedBytes == 0u || (fc.queuedBytes + jobBytes) <= fc.maxQueuedBytes;
-        return pending < size_t(std::max(1, fc.inFlightTarget)) && queueBytesOk;
-    });
+    std::lock_guard lk(fc.queueMut);
     if (fc.stopWorkers || !fc.enabled)
-        return;
+        return false;
+    const size_t pending = fc.queue.size() + fc.activeJobs;
+    const size_t jobBytes = size_t(job.frame.size());
+    const bool queueBytesOk = fc.maxQueuedBytes == 0u || (fc.queuedBytes + jobBytes) <= fc.maxQueuedBytes;
+    if (pending >= size_t(std::max(1, fc.inFlightTarget)) || !queueBytesOk) {
+        if (job.height != fc.lastBackpressureHeightLogged) {
+            fc.lastBackpressureHeightLogged = job.height;
+            Log() << "Phase A queue backpressure (preprocessed): height=" << job.height
+                  << ", pending=" << qulonglong(pending)
+                  << ", target=" << fc.inFlightTarget
+                  << ", queued_bytes=" << qulonglong(fc.queuedBytes)
+                  << ", queue_cap_bytes=" << qulonglong(fc.maxQueuedBytes);
+        }
+        return false;
+    }
     fc.queuedBytes += size_t(job.frame.size());
     phaseAFastCaptureQueuedBytesAtomic.store(fc.queuedBytes, std::memory_order_relaxed);
     fc.queue.push_back(std::move(job));
-    lk.unlock();
     fc.queueCv.notify_one();
+    return true;
 }
 
-void Controller::enqueuePhaseAFastCapture(const Controller::PhaseABlockDataPtr &rawBlockData)
+bool Controller::enqueuePhaseAFastCapture(const Controller::PhaseABlockDataPtr &rawBlockData)
 {
     if (!rawBlockData || !sm || !phaseAFastCapture.enabled)
-        return;
+        return false;
 
     auto &fc = phaseAFastCapture;
     PhaseAFastCaptureState::Job job;
@@ -1087,22 +1129,28 @@ void Controller::enqueuePhaseAFastCapture(const Controller::PhaseABlockDataPtr &
                                                             : size_t(rawBlockData->rawBlock.size());
     job.shard = fc.shardCount ? (size_t(job.height) % fc.shardCount) : 0u;
 
-    std::unique_lock lk(fc.queueMut);
-    fc.slotsCv.wait(lk, [&] {
-        if (fc.stopWorkers || !fc.enabled)
-            return true;
-        const size_t pending = fc.queue.size() + fc.activeJobs;
-        const size_t jobBytes = size_t(job.rawBlock.size());
-        const bool queueBytesOk = fc.maxQueuedBytes == 0u || (fc.queuedBytes + jobBytes) <= fc.maxQueuedBytes;
-        return pending < size_t(std::max(1, fc.inFlightTarget)) && queueBytesOk;
-    });
+    std::lock_guard lk(fc.queueMut);
     if (fc.stopWorkers || !fc.enabled)
-        return;
+        return false;
+    const size_t pending = fc.queue.size() + fc.activeJobs;
+    const size_t jobBytes = size_t(job.rawBlock.size());
+    const bool queueBytesOk = fc.maxQueuedBytes == 0u || (fc.queuedBytes + jobBytes) <= fc.maxQueuedBytes;
+    if (pending >= size_t(std::max(1, fc.inFlightTarget)) || !queueBytesOk) {
+        if (job.height != fc.lastBackpressureHeightLogged) {
+            fc.lastBackpressureHeightLogged = job.height;
+            Log() << "Phase A queue backpressure (raw): height=" << job.height
+                  << ", pending=" << qulonglong(pending)
+                  << ", target=" << fc.inFlightTarget
+                  << ", queued_bytes=" << qulonglong(fc.queuedBytes)
+                  << ", queue_cap_bytes=" << qulonglong(fc.maxQueuedBytes);
+        }
+        return false;
+    }
     fc.queuedBytes += size_t(job.rawBlock.size());
     phaseAFastCaptureQueuedBytesAtomic.store(fc.queuedBytes, std::memory_order_relaxed);
     fc.queue.push_back(std::move(job));
-    lk.unlock();
     fc.queueCv.notify_one();
+    return true;
 }
 
 void Controller::startup()
@@ -1984,7 +2032,8 @@ struct Controller::StateMachine
 
 void Controller::onPhaseAFastCaptureComplete(const bool ok, const unsigned height, const size_t nTx, const size_t nIns,
                                              const size_t nOuts, const size_t nSH, const size_t rawBlockSizeBytes,
-                                             const double writeMsec)
+                                             const double decodeMsec, const double appendMsec,
+                                             const std::optional<quint32> blockTimeUnix)
 {
     if (!sm || sm->state != StateMachine::State::DownloadingBlocks || !phaseAFastCapture.enabled)
         return;
@@ -2003,7 +2052,10 @@ void Controller::onPhaseAFastCaptureComplete(const bool ok, const unsigned heigh
     int inflightTarget = 0;
     int maxInFlight = 0;
     int minInFlight = 0;
-    double writeEwmaMsec = 0.0;
+    double appendEwmaMsec = 0.0;
+    double decodeEwmaMsec = 0.0;
+    unsigned adaptivePressureLevel = 0u;
+    bool inflightTargetChanged = false;
     const bool adaptiveEnabled = options && options->phaseAAdaptiveEnable;
     const auto queuedBytesHigh = size_t(options ? options->phaseAQueuedBytesHighMiB : Options::defaultPhaseAQueuedBytesHighMiB) * 1024ull * 1024ull;
     const auto queuedBytesLow = size_t(options ? options->phaseAQueuedBytesLowMiB : Options::defaultPhaseAQueuedBytesLowMiB) * 1024ull * 1024ull;
@@ -2011,32 +2063,47 @@ void Controller::onPhaseAFastCaptureComplete(const bool ok, const unsigned heigh
     const auto flushLowMsec = options ? options->phaseAFlushLowMsec : Options::defaultPhaseAFlushLowMsec;
     {
         std::lock_guard g(fc.queueMut);
-        if (writeMsec >= 0.0) {
+        if (appendMsec >= 0.0) {
             constexpr double alpha = 0.20;
-            if (!fc.haveWriteLatencySample) {
-                fc.writeLatencyEwmaMsec = writeMsec;
-                fc.haveWriteLatencySample = true;
+            if (!fc.haveAppendLatencySample) {
+                fc.appendLatencyEwmaMsec = appendMsec;
+                fc.haveAppendLatencySample = true;
             } else {
-                fc.writeLatencyEwmaMsec = (1.0 - alpha) * fc.writeLatencyEwmaMsec + alpha * writeMsec;
+                fc.appendLatencyEwmaMsec = (1.0 - alpha) * fc.appendLatencyEwmaMsec + alpha * appendMsec;
+            }
+        }
+        if (decodeMsec >= 0.0) {
+            constexpr double alpha = 0.20;
+            if (!fc.haveDecodeLatencySample) {
+                fc.decodeLatencyEwmaMsec = decodeMsec;
+                fc.haveDecodeLatencySample = true;
+            } else {
+                fc.decodeLatencyEwmaMsec = (1.0 - alpha) * fc.decodeLatencyEwmaMsec + alpha * decodeMsec;
             }
         }
         ++fc.adjustCounter;
         if (adaptiveEnabled && fc.adjustCounter >= kPhaseAAdaptiveAdjustEveryNCompletions) {
             fc.adjustCounter = 0u;
             const size_t currentPending = fc.queue.size() + fc.activeJobs;
-            const bool highPressure = fc.haveWriteLatencySample
-                                      && (fc.writeLatencyEwmaMsec >= flushHighMsec
-                                          || currentPending >= size_t(std::max(1, fc.inFlightTarget)) * 9u / 10u
+            const bool highPressure = fc.haveAppendLatencySample
+                                      && (fc.appendLatencyEwmaMsec >= flushHighMsec
+                                          || currentPending >= size_t(std::max(1, fc.inFlightTarget)) * 19u / 20u
                                           || fc.queuedBytes >= queuedBytesHigh);
-            const bool lowPressure = fc.haveWriteLatencySample
-                                     && (fc.writeLatencyEwmaMsec <= flushLowMsec
-                                         && currentPending <= size_t(std::max(1, fc.inFlightTarget)) / 3u
+            const bool lowPressure = fc.haveAppendLatencySample
+                                     && (fc.appendLatencyEwmaMsec <= flushLowMsec
+                                         && currentPending <= size_t(std::max(1, fc.inFlightTarget)) / 2u
                                          && fc.queuedBytes <= queuedBytesLow);
+            const auto oldTarget = fc.inFlightTarget;
             if (highPressure) {
                 fc.inFlightTarget = std::max(fc.minInFlight, fc.inFlightTarget - 1);
+                fc.adaptivePressureLevel = 2u;
             } else if (lowPressure) {
                 fc.inFlightTarget = std::min(fc.maxInFlight, fc.inFlightTarget + 1);
+                fc.adaptivePressureLevel = 0u;
+            } else {
+                fc.adaptivePressureLevel = 1u;
             }
+            inflightTargetChanged = (fc.inFlightTarget != oldTarget);
             fc.slotsCv.notify_all();
         }
         pendingJobs = fc.queue.size() + fc.activeJobs;
@@ -2044,11 +2111,13 @@ void Controller::onPhaseAFastCaptureComplete(const bool ok, const unsigned heigh
         inflightTarget = fc.inFlightTarget;
         maxInFlight = fc.maxInFlight;
         minInFlight = fc.minInFlight;
-        writeEwmaMsec = fc.writeLatencyEwmaMsec;
+        appendEwmaMsec = fc.appendLatencyEwmaMsec;
+        decodeEwmaMsec = fc.decodeLatencyEwmaMsec;
+        adaptivePressureLevel = fc.adaptivePressureLevel;
     }
 
     // Feed adaptive downloader throttling knobs consumed by DownloadBlocksTask.
-    const bool adaptiveHigh = adaptiveEnabled && (pendingJobs >= size_t(std::max(1, inflightTarget)) * 9u / 10u
+    const bool adaptiveHigh = adaptiveEnabled && (pendingJobs >= size_t(std::max(1, inflightTarget)) * 19u / 20u
                                                   || queuedBytes >= queuedBytesHigh);
     const bool adaptiveMedium = adaptiveEnabled && (pendingJobs >= size_t(std::max(1, inflightTarget)) * 2u / 3u
                                                     || queuedBytes >= queuedBytesLow);
@@ -2063,7 +2132,8 @@ void Controller::onPhaseAFastCaptureComplete(const bool ok, const unsigned heigh
         phaseAAdaptiveExtraThrottleMsec.store(0u, std::memory_order_relaxed);
     }
 
-    process_PrintProgress(QStringLiteral("Captured"), height, nTx, nIns, nOuts, nSH, rawBlockSizeBytes, false);
+    process_PrintProgress(QStringLiteral("Captured"), height, nTx, nIns, nOuts, nSH, rawBlockSizeBytes, false,
+                          std::nullopt, blockTimeUnix);
 
     const auto idx = size_t(height - fc.baseHeight);
     if (!fc.seen[idx]) {
@@ -2085,12 +2155,14 @@ void Controller::onPhaseAFastCaptureComplete(const bool ok, const unsigned heigh
         && !(unsigned(fc.contiguousHeight) % kPhaseManifestCheckpointInterval))
         persistPhaseAManifest(kPhaseManifestStateRunning, unsigned(fc.contiguousHeight), false);
 
-    if (!(height % 10000u)) {
+    if (!(height % 10000u) || inflightTargetChanged) {
         DebugM("Phase A adaptive inflight: target=", inflightTarget,
                ", min=", minInFlight, ", max=", maxInFlight,
                ", pending=", qulonglong(pendingJobs),
                ", queued_bytes=", qulonglong(queuedBytes),
-               ", write_ewma_msec=", QString::number(writeEwmaMsec, 'f', 2));
+               ", append_ewma_msec=", QString::number(appendEwmaMsec, 'f', 2),
+               ", decode_ewma_msec=", QString::number(decodeEwmaMsec, 'f', 2),
+               ", pressure_level=", adaptivePressureLevel);
     }
 
     if (fc.completedBlocks >= fc.totalBlocks && fc.contiguousHeight >= qint64(fc.endHeight)) {
@@ -2135,13 +2207,14 @@ unsigned Controller::downloadTaskRecommendedThrottleTimeMsec(unsigned bnum) cons
         const size_t hardBytes = size_t(options ? options->phaseAMemoryHardMiB : Options::defaultPhaseAMemoryHardMiB) * 1024ull * 1024ull;
         if (phaseAFastCapture.enabled && hardBytes > 0u) {
             if (totalPhaseABytes >= hardBytes) {
-                // Hard watermark hit: aggressively pause downloader so decode/flush workers can drain memory.
-                return 200u;
+                // Hard watermark hit: pause downloader so decode/flush workers can drain memory, but keep this
+                // bounded to avoid severe throughput oscillation.
+                return 80u;
             }
             if (totalPhaseABytes >= (hardBytes * 3ull) / 4ull) {
-                maxBackLog = std::min(maxBackLog, 24);
-            } else if (totalPhaseABytes >= hardBytes / 2ull) {
                 maxBackLog = std::min(maxBackLog, 48);
+            } else if (totalPhaseABytes >= hardBytes / 2ull) {
+                maxBackLog = std::min(maxBackLog, 96);
             }
         }
         if (phaseAFastCapture.enabled && adaptiveEnabled) {
@@ -2810,8 +2883,8 @@ void Controller::on_putBlock(CtlTask *task, PreProcessedBlockPtr p)
 {
     if (sm && shouldUseProgressivePhaseAFastPath() && phaseAFastCapture.enabled) {
         if (!isTaskDeleted(task) && sm->state == StateMachine::State::DownloadingBlocks && !stopFlag) {
-            enqueuePhaseAFastCapture(p);
-            return;
+            if (enqueuePhaseAFastCapture(p))
+                return;
         }
     }
     on_putCommon(task, p, StateMachine::State::DownloadingBlocks, QStringLiteral("DownloadingBlocks"));
@@ -2831,7 +2904,7 @@ void Controller::on_putPhaseABlock(CtlTask *task, Controller::PhaseABlockDataPtr
 
 void Controller::process_PrintProgress(const QString &verb, unsigned height, size_t nTx, size_t nIns, size_t nOuts,
                                        size_t nSH, size_t rawBlockSizeBytes, const bool showRateBytes,
-                                       std::optional<double> pctOverride)
+                                       std::optional<double> pctOverride, std::optional<quint32> blockTimeUnix)
 {
     if (!sm) [[unlikely]] return; // paranoia
     sm->nProgBlocks++;
@@ -2873,10 +2946,17 @@ void Controller::process_PrintProgress(const QString &verb, unsigned height, siz
         const double rateTx = sm->nProgTx / elapsed;
         const double rateSH = sm->nProgSH / elapsed;
         const double rateBytes = sm->nProgBytes / elapsed;
+        QString blockTimeDisplay;
+        if (blockTimeUnix.has_value()) {
+            const auto blockTs = QDateTime::fromSecsSinceEpoch(qint64(*blockTimeUnix), QTimeZone::UTC);
+            if (blockTs.isValid())
+                blockTimeDisplay = QStringLiteral(" [Blk: %1]").arg(blockTs.toString(QStringLiteral("yyyy-MM-dd HH:mm:ss")));
+        }
         Log() << verb << " height: " << height << ", " << pctDisplay << formatRate(rateBlocks, QStringLiteral("blocks"))
               << formatRate(rateTx, QStringLiteral("txs"))
               << formatRate(rateSH, QStringLiteral("addrs"))
-              << (showRateBytes ? formatRate(rateBytes, bytesUnitString) : QString{});
+              << (showRateBytes ? formatRate(rateBytes, bytesUnitString) : QString{})
+              << blockTimeDisplay;
         // update/reset ts and counters
         sm->lastProgTs = now;
         sm->nProgBytes = sm->nProgBlocks = sm->nProgTx = sm->nProgIOs = sm->nProgSH = 0;
@@ -2908,65 +2988,68 @@ void Controller::process_DownloadingBlocks()
     };
 
     for (auto it = sm->dlResults.find(sm->dlResultsHtNext); it != sm->dlResults.end() && !stopFlag; it = sm->dlResults.find(sm->dlResultsHtNext)) {
-        auto varDlResult = std::move(it->second);
-        const size_t releasedBytes = std::visit(Overloaded{
-            [&](const PreProcessedBlockPtr &ppb) { return estimateQueuedBytes(ppb); },
-            [&](const PhaseABlockDataPtr &raw) { return estimateQueuedBytes(raw); },
-            [&](const RpaOnlyModeDataPtr &romd) { return estimateQueuedBytes(romd); },
-        }, varDlResult);
-        sm->dlResultsApproxBytes.fetch_sub(releasedBytes, std::memory_order_relaxed);
-        ++sm->dlResultsHtNext;
-        sm->dlResults.erase(it); // remove immediately from q
-        const bool ok =
-        std::visit(Overloaded{
-            [this](const PreProcessedBlockPtr &ppb){
-                assert(ppb->height+1u == sm->dlResultsHtNext); // paranoia -- should never happen
+        if (auto *ppbPtr = std::get_if<PreProcessedBlockPtr>(&it->second)) {
+            const size_t releasedBytes = estimateQueuedBytes(*ppbPtr);
+            auto ppb = std::move(*ppbPtr);
+            sm->dlResults.erase(it);
+            sm->dlResultsApproxBytes.fetch_sub(releasedBytes, std::memory_order_relaxed);
+            ++sm->dlResultsHtNext;
 
-                // process & add it if it's good
-                if ( ! process_VerifyAndAddBlock(ppb) )
-                    // error encountered.. abort!
-                    return false;
+            assert(ppb->height + 1u == sm->dlResultsHtNext); // paranoia -- should never happen
+            if (!process_VerifyAndAddBlock(ppb))
+                return;
 
-                const QString verb = shouldUseProgressivePhaseAFastPath() ? QStringLiteral("Captured")
-                                                                           : QStringLiteral("Processed");
-                process_PrintProgress(verb, ppb->height, ppb->txInfos.size(), ppb->inputs.size(),
-                                      ppb->outputs.size(), ppb->hashXAggregated.size(), ppb->sizeBytes, false);
-                return true;
-            },
-            [this](const PhaseABlockDataPtr &raw){
-                assert(raw->height+1u == sm->dlResultsHtNext); // paranoia -- should never happen
-                if (!shouldUseProgressivePhaseAFastPath() || !phaseAFastCapture.enabled) {
-                    Fatal() << "Unexpected raw Phase A block outside progressive capture mode at height " << raw->height;
-                    return false;
-                }
-                enqueuePhaseAFastCapture(raw);
-                return true;
-            },
-            [this, &isRpa](const RpaOnlyModeDataPtr &romd){
-                assert(romd->height+1u == sm->dlResultsHtNext); // paranoia -- should never happen
-                isRpa = true;
-                try {
-                    storage->addRpaDataForHeight(romd->height, romd->hash, romd->serializedPrefixTable);
-                } catch (const std::exception &e) {
-                    Fatal() << "Caught exception after call to addRpaDataForHeight: " << e.what();
-                    return false;
-                }
-                const double pctOverride = std::min(100.0, ((romd->height - sm->startheight + 1u) * 1e2)
-                                                           / std::max(1u, (sm->endHeight - sm->startheight + 1u)));
-                process_PrintProgress(QStringLiteral("RPA indexed"), romd->height, romd->nTxsIndexed, romd->nInsIndexed,
-                                      0u, 0u, romd->rawBlockSizeBytes, true, pctOverride);
-                return true;
-            },
-        }, varDlResult);
-        if (!ok) return;
-        ++ct;
+            const QString verb = shouldUseProgressivePhaseAFastPath() ? QStringLiteral("Captured")
+                                                                       : QStringLiteral("Processed");
+            process_PrintProgress(verb, ppb->height, ppb->txInfos.size(), ppb->inputs.size(),
+                                  ppb->outputs.size(), ppb->hashXAggregated.size(), ppb->sizeBytes, false);
+            ++ct;
+        } else if (auto *rawPtr = std::get_if<PhaseABlockDataPtr>(&it->second)) {
+            auto raw = *rawPtr;
+            assert(raw->height + 1u == sm->dlResultsHtNext); // paranoia -- should never happen
+            if (!shouldUseProgressivePhaseAFastPath() || !phaseAFastCapture.enabled) {
+                Fatal() << "Unexpected raw Phase A block outside progressive capture mode at height " << raw->height;
+                return;
+            }
+            if (!enqueuePhaseAFastCapture(raw)) {
+                // Non-blocking backpressure: keep item in dlResults and retry after workers drain.
+                break;
+            }
+            const size_t releasedBytes = estimateQueuedBytes(raw);
+            sm->dlResults.erase(it);
+            sm->dlResultsApproxBytes.fetch_sub(releasedBytes, std::memory_order_relaxed);
+            ++sm->dlResultsHtNext;
+            ++ct;
+        } else if (auto *romdPtr = std::get_if<RpaOnlyModeDataPtr>(&it->second)) {
+            const size_t releasedBytes = estimateQueuedBytes(*romdPtr);
+            auto romd = std::move(*romdPtr);
+            sm->dlResults.erase(it);
+            sm->dlResultsApproxBytes.fetch_sub(releasedBytes, std::memory_order_relaxed);
+            ++sm->dlResultsHtNext;
+
+            assert(romd->height + 1u == sm->dlResultsHtNext); // paranoia -- should never happen
+            isRpa = true;
+            try {
+                storage->addRpaDataForHeight(romd->height, romd->hash, romd->serializedPrefixTable);
+            } catch (const std::exception &e) {
+                Fatal() << "Caught exception after call to addRpaDataForHeight: " << e.what();
+                return;
+            }
+            const double pctOverride = std::min(100.0, ((romd->height - sm->startheight + 1u) * 1e2)
+                                                       / std::max(1u, (sm->endHeight - sm->startheight + 1u)));
+            process_PrintProgress(QStringLiteral("RPA indexed"), romd->height, romd->nTxsIndexed, romd->nInsIndexed,
+                                  0u, 0u, romd->rawBlockSizeBytes, true, pctOverride);
+            ++ct;
+        } else {
+            Fatal() << "Unexpected download result variant state";
+            return;
+        }
 
         if (sm->dlResultsHtNext > sm->endHeight) {
             sm->state = !isRpa ? StateMachine::State::FinishedDL : StateMachine::State::FinishedDL_RPA;
             AGAIN();
             return;
         }
-
     }
 
     // testing debug

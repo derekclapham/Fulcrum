@@ -32,6 +32,7 @@
 #include <deque>
 #include <functional> // for std::hash
 #include <iterator> // for std::size
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -242,7 +243,8 @@ private:
     void process_DownloadingBlocks();
     bool process_VerifyAndAddBlock(PreProcessedBlockPtr); ///< helper called from within DownloadingBlocks state -- makes sure block is sane and adds it to db
     void process_PrintProgress(const QString &verb, unsigned height, size_t nTx, size_t nIns, size_t nOuts, size_t nSH,
-                               size_t rawBlockSizeBytes, bool showRateBytes, std::optional<double> pctOverride = std::nullopt);
+                               size_t rawBlockSizeBytes, bool showRateBytes, std::optional<double> pctOverride = std::nullopt,
+                               std::optional<quint32> blockTimeUnix = std::nullopt);
     void maybeEmitUpToDateForProgressiveServing();
     void process_DoUndoAndRetry(); ///< internal -- calls storage->undoLatestBlock() and schedules a task death and retry.
     template <typename T>
@@ -293,11 +295,12 @@ private:
     QString phaseAShardFilePath(size_t shard) const;
     void initPhaseAFastCapture(unsigned baseHeight, unsigned endHeight);
     void resetPhaseAFastCapture();
-    void enqueuePhaseAFastCapture(const PreProcessedBlockPtr &ppb);
-    void enqueuePhaseAFastCapture(const PhaseABlockDataPtr &rawBlockData);
+    bool enqueuePhaseAFastCapture(const PreProcessedBlockPtr &ppb);
+    bool enqueuePhaseAFastCapture(const PhaseABlockDataPtr &rawBlockData);
     bool appendPhaseAShardFrame(size_t shard, const QByteArray &frame);
     void onPhaseAFastCaptureComplete(bool ok, unsigned height, size_t nTx, size_t nIns, size_t nOuts, size_t nSH,
-                                     size_t rawBlockSizeBytes, double writeMsec);
+                                     size_t rawBlockSizeBytes, double decodeMsec, double appendMsec,
+                                     std::optional<quint32> blockTimeUnix = std::nullopt);
     void phaseAFastCaptureWorkerLoop();
     struct PhaseASegmentCaptureState {
         bool enabled = false;
@@ -328,6 +331,7 @@ private:
             size_t nOuts = 0u;
             size_t nSH = 0u;
             size_t rawBlockSizeBytes = 0u;
+            std::optional<quint32> blockTimeUnix{};
         };
         bool enabled = false;
         unsigned baseHeight = 0;
@@ -350,9 +354,14 @@ private:
         bool stopWorkers = false;
         size_t activeJobs = 0u;
         size_t queuedBytes = 0u;
-        double writeLatencyEwmaMsec = 0.0;
-        bool haveWriteLatencySample = false;
+        double appendLatencyEwmaMsec = 0.0;
+        double decodeLatencyEwmaMsec = 0.0;
+        bool haveAppendLatencySample = false;
+        bool haveDecodeLatencySample = false;
         unsigned adjustCounter = 0u;
+        unsigned adaptivePressureLevel = 0u; // 0=low, 1=medium, 2=high
+        int lastLoggedInFlightTarget = 0;
+        unsigned lastBackpressureHeightLogged = std::numeric_limits<unsigned>::max();
     } phaseAFastCapture;
     std::atomic_size_t phaseAFastCaptureQueuedBytesAtomic = 0u;
 
