@@ -41,8 +41,6 @@
 #include <QJsonParseError>
 #include <QRegularExpression>
 #include <QSaveFile>
-#include <QSemaphore>
-#include <QtConcurrent/QtConcurrentRun>
 
 #include <algorithm>
 #include <cassert>
@@ -75,6 +73,11 @@ constexpr unsigned kPhaseAAdaptiveBacklogCapHighPressure = 96u;
 constexpr unsigned kPhaseAAdaptiveBacklogCapMediumPressure = 160u;
 constexpr unsigned kPhaseAAdaptiveExtraThrottleHighPressureMsec = 40u;
 constexpr unsigned kPhaseAAdaptiveExtraThrottleMediumPressureMsec = 20u;
+constexpr double kPhaseAAdaptiveWriteLatencyHighMsec = 18.0;
+constexpr double kPhaseAAdaptiveWriteLatencyLowMsec = 6.0;
+constexpr unsigned kPhaseAAdaptiveAdjustEveryNCompletions = 64u;
+constexpr size_t kPhaseAAdaptiveQueuedBytesHigh = 128ull * 1024ull * 1024ull; // 128 MiB
+constexpr size_t kPhaseAAdaptiveQueuedBytesLow = 32ull * 1024ull * 1024ull;   // 32 MiB
 constexpr int kPhaseAFastCaptureAutoShardCap = 16;
 const QString inconsistentStateSorry("\n\nThe database is now likely in an inconsistent state. "
                                      "To recover, you will need to delete the datadir and do a full resynch. "
@@ -534,11 +537,17 @@ QString Controller::phaseAShardFilePath(const size_t shard) const
 void Controller::resetPhaseAFastCapture()
 {
     auto &fc = phaseAFastCapture;
-    if (fc.slotSem && fc.maxInFlight > 0) {
-        // Wait for all async shard writes to finish before we tear down files/state.
-        fc.slotSem->acquire(fc.maxInFlight);
-        fc.slotSem->release(fc.maxInFlight);
+    {
+        std::lock_guard g(fc.queueMut);
+        fc.stopWorkers = true;
     }
+    fc.queueCv.notify_all();
+    fc.slotsCv.notify_all();
+    for (auto &th : fc.workers) {
+        if (th.joinable())
+            th.join();
+    }
+    fc.workers.clear();
     for (auto &shPtr : fc.shards) {
         if (!shPtr || !shPtr->file)
             continue;
@@ -552,12 +561,23 @@ void Controller::resetPhaseAFastCapture()
     }
     fc.enabled = false;
     fc.baseHeight = fc.endHeight = fc.totalBlocks = fc.completedBlocks = 0;
-    fc.contiguousHeight = 0;
+    fc.contiguousHeight = -1;
     fc.shardCount = 0;
     fc.maxInFlight = 0;
+    fc.minInFlight = 0;
+    fc.inFlightTarget = 0;
     fc.seen.clear();
     fc.shards.clear();
-    fc.slotSem.reset();
+    {
+        std::lock_guard g(fc.queueMut);
+        fc.queue.clear();
+        fc.stopWorkers = false;
+        fc.activeJobs = 0u;
+        fc.queuedBytes = 0u;
+        fc.writeLatencyEwmaMsec = 0.0;
+        fc.haveWriteLatencySample = false;
+        fc.adjustCounter = 0u;
+    }
 }
 
 void Controller::initPhaseAFastCapture(const unsigned baseHeight, const unsigned endHeight)
@@ -572,21 +592,30 @@ void Controller::initPhaseAFastCapture(const unsigned baseHeight, const unsigned
     fc.endHeight = endHeight;
     fc.totalBlocks = endHeight - baseHeight + 1u;
     fc.completedBlocks = 0u;
-    fc.contiguousHeight = baseHeight - 1u; // unsigned wrap is fine for baseHeight == 0
+    fc.contiguousHeight = qint64(baseHeight) - 1; // signed sentinel avoids baseHeight=0 underflow
     const auto workerThreads = std::max(1, options ? options->workerThreads : 1);
     const auto autoShardTarget = std::max<size_t>(1u,
                                                   std::min<size_t>(size_t(workerThreads),
                                                                    size_t(kPhaseAFastCaptureAutoShardCap)));
     const auto configuredShards = options ? size_t(options->phaseAShards) : size_t(0u);
-    const auto configuredInFlight = options ? int(options->phaseAInFlight) : int(Options::defaultPhaseAInFlight);
-    const bool inFlightWasConfigured = options && options->phaseAInFlight != Options::defaultPhaseAInFlight;
+    const auto configuredInFlightMax = options ? int(options->phaseAInFlight) : int(Options::defaultPhaseAInFlight);
+    const auto configuredInFlightMin = options ? int(options->phaseAInFlightMinAuto) : int(Options::defaultPhaseAInFlightMin);
+    const bool inFlightMaxWasConfigured = options && options->phaseAInFlight != Options::defaultPhaseAInFlight;
+    const bool inFlightMinWasConfigured = options && options->phaseAInFlightMinAuto != Options::defaultPhaseAInFlightMin;
     fc.shardCount = configuredShards ? configuredShards : autoShardTarget;
-    fc.maxInFlight = std::max(1, configuredInFlight);
+    fc.maxInFlight = std::max(1, configuredInFlightMax);
+    const int autoMin = std::max(1, std::min(fc.maxInFlight, workerThreads * 2));
+    fc.minInFlight = configuredInFlightMin > 0 ? std::min(fc.maxInFlight, std::max(1, configuredInFlightMin)) : autoMin;
+    fc.inFlightTarget = fc.maxInFlight;
     fc.seen.assign(fc.totalBlocks, 0u);
     fc.shards.reserve(fc.shardCount);
     for (size_t i = 0; i < fc.shardCount; ++i)
         fc.shards.emplace_back(std::make_unique<PhaseAFastCaptureState::ShardWriter>());
-    fc.slotSem = std::make_unique<QSemaphore>(fc.maxInFlight);
+    const auto workerCt = std::max<size_t>(1u, std::min<size_t>(size_t(workerThreads), fc.shardCount));
+    fc.workers.reserve(workerCt);
+    for (size_t i = 0; i < workerCt; ++i) {
+        fc.workers.emplace_back([this] { phaseAFastCaptureWorkerLoop(); });
+    }
     if (!QDir().mkpath(phaseASegmentDirPath()))
         Warning() << "Unable to create Phase A segment directory for sharded capture: " << phaseASegmentDirPath();
     fc.enabled = true;
@@ -594,8 +623,12 @@ void Controller::initPhaseAFastCapture(const unsigned baseHeight, const unsigned
           << (configuredShards ? " (configured)" : " (auto)")
           << ", auto_shard_target=" << qulonglong(autoShardTarget)
           << ", worker_threads=" << workerThreads
-          << ", inflight=" << fc.maxInFlight
-          << ", inflight_source=" << (inFlightWasConfigured ? "configured" : "default")
+          << ", capture_workers=" << qulonglong(workerCt)
+          << ", inflight_target=" << fc.inFlightTarget
+          << ", inflight_max=" << fc.maxInFlight
+          << ", inflight_min=" << fc.minInFlight
+          << ", inflight_max_source=" << (inFlightMaxWasConfigured ? "configured" : "default")
+          << ", inflight_min_source=" << (inFlightMinWasConfigured ? "configured" : "auto")
           << ", range=" << baseHeight << " -> " << endHeight;
 }
 
@@ -633,29 +666,70 @@ bool Controller::appendPhaseAShardFrame(const size_t shard, const QByteArray &fr
     return true;
 }
 
+void Controller::phaseAFastCaptureWorkerLoop()
+{
+    auto &fc = phaseAFastCapture;
+    for (;;) {
+        PhaseAFastCaptureState::Job job;
+        {
+            std::unique_lock lk(fc.queueMut);
+            fc.queueCv.wait(lk, [&] { return fc.stopWorkers || !fc.queue.empty(); });
+            if (fc.stopWorkers && fc.queue.empty())
+                return;
+            job = std::move(fc.queue.front());
+            fc.queue.pop_front();
+            ++fc.activeJobs;
+            const size_t sz = size_t(job.frame.size());
+            fc.queuedBytes = fc.queuedBytes > sz ? (fc.queuedBytes - sz) : 0u;
+        }
+
+        const double t0 = Util::getTimeSecs();
+        const bool ok = appendPhaseAShardFrame(job.shard, job.frame);
+        const double writeMsec = std::max(0.0, (Util::getTimeSecs() - t0) * 1000.0);
+
+        {
+            std::lock_guard g(fc.queueMut);
+            if (fc.activeJobs)
+                --fc.activeJobs;
+        }
+        fc.slotsCv.notify_all();
+
+        Util::AsyncOnObject(this, [this, ok, height = job.height, nTx = job.nTx, nIns = job.nIns, nOuts = job.nOuts,
+                                   nSH = job.nSH, rawBlockSizeBytes = job.rawBlockSizeBytes, writeMsec] {
+            onPhaseAFastCaptureComplete(ok, height, nTx, nIns, nOuts, nSH, rawBlockSizeBytes, writeMsec);
+        }, 0, Qt::TimerType::PreciseTimer);
+    }
+}
+
 void Controller::enqueuePhaseAFastCapture(const PreProcessedBlockPtr &ppb)
 {
-    if (!ppb || !sm || !phaseAFastCapture.enabled || !phaseAFastCapture.slotSem)
+    if (!ppb || !sm || !phaseAFastCapture.enabled)
         return;
 
-    const auto frame = buildPhaseAFrame(*ppb);
-    const auto height = ppb->height;
-    const auto nTx = ppb->txInfos.size();
-    const auto nIns = ppb->inputs.size();
-    const auto nOuts = ppb->outputs.size();
-    const auto nSH = ppb->hashXAggregated.size();
-    const auto rawBlockSizeBytes = ppb->sizeBytes;
-    const size_t shard = phaseAFastCapture.shardCount ? (size_t(height) % phaseAFastCapture.shardCount) : 0u;
+    auto &fc = phaseAFastCapture;
+    PhaseAFastCaptureState::Job job;
+    job.height = ppb->height;
+    job.nTx = ppb->txInfos.size();
+    job.nIns = ppb->inputs.size();
+    job.nOuts = ppb->outputs.size();
+    job.nSH = ppb->hashXAggregated.size();
+    job.rawBlockSizeBytes = ppb->sizeBytes;
+    job.shard = fc.shardCount ? (size_t(job.height) % fc.shardCount) : 0u;
+    job.frame = buildPhaseAFrame(*ppb);
 
-    phaseAFastCapture.slotSem->acquire();
-    QtConcurrent::run([this, shard, frame, height, nTx, nIns, nOuts, nSH, rawBlockSizeBytes]() {
-        const bool ok = appendPhaseAShardFrame(shard, frame);
-        if (phaseAFastCapture.slotSem)
-            phaseAFastCapture.slotSem->release();
-        Util::AsyncOnObject(this, [this, ok, height, nTx, nIns, nOuts, nSH, rawBlockSizeBytes] {
-            onPhaseAFastCaptureComplete(ok, height, nTx, nIns, nOuts, nSH, rawBlockSizeBytes);
-        }, 0, Qt::TimerType::PreciseTimer);
+    std::unique_lock lk(fc.queueMut);
+    fc.slotsCv.wait(lk, [&] {
+        if (fc.stopWorkers || !fc.enabled)
+            return true;
+        const size_t pending = fc.queue.size() + fc.activeJobs;
+        return pending < size_t(std::max(1, fc.inFlightTarget));
     });
+    if (fc.stopWorkers || !fc.enabled)
+        return;
+    fc.queuedBytes += size_t(job.frame.size());
+    fc.queue.push_back(std::move(job));
+    lk.unlock();
+    fc.queueCv.notify_one();
 }
 
 void Controller::startup()
@@ -1492,7 +1566,8 @@ struct Controller::StateMachine
 };
 
 void Controller::onPhaseAFastCaptureComplete(const bool ok, const unsigned height, const size_t nTx, const size_t nIns,
-                                             const size_t nOuts, const size_t nSH, const size_t rawBlockSizeBytes)
+                                             const size_t nOuts, const size_t nSH, const size_t rawBlockSizeBytes,
+                                             const double writeMsec)
 {
     if (!sm || sm->state != StateMachine::State::DownloadingBlocks || !phaseAFastCapture.enabled)
         return;
@@ -1506,6 +1581,66 @@ void Controller::onPhaseAFastCaptureComplete(const bool ok, const unsigned heigh
     if (height < fc.baseHeight || height > fc.endHeight)
         return;
 
+    size_t pendingJobs = 0u;
+    size_t queuedBytes = 0u;
+    int inflightTarget = 0;
+    int maxInFlight = 0;
+    int minInFlight = 0;
+    double writeEwmaMsec = 0.0;
+    {
+        std::lock_guard g(fc.queueMut);
+        if (writeMsec >= 0.0) {
+            constexpr double alpha = 0.20;
+            if (!fc.haveWriteLatencySample) {
+                fc.writeLatencyEwmaMsec = writeMsec;
+                fc.haveWriteLatencySample = true;
+            } else {
+                fc.writeLatencyEwmaMsec = (1.0 - alpha) * fc.writeLatencyEwmaMsec + alpha * writeMsec;
+            }
+        }
+        ++fc.adjustCounter;
+        if (fc.adjustCounter >= kPhaseAAdaptiveAdjustEveryNCompletions) {
+            fc.adjustCounter = 0u;
+            const size_t currentPending = fc.queue.size() + fc.activeJobs;
+            const bool highPressure = fc.haveWriteLatencySample
+                                      && (fc.writeLatencyEwmaMsec >= kPhaseAAdaptiveWriteLatencyHighMsec
+                                          || currentPending >= size_t(std::max(1, fc.inFlightTarget)) * 9u / 10u
+                                          || fc.queuedBytes >= kPhaseAAdaptiveQueuedBytesHigh);
+            const bool lowPressure = fc.haveWriteLatencySample
+                                     && (fc.writeLatencyEwmaMsec <= kPhaseAAdaptiveWriteLatencyLowMsec
+                                         && currentPending <= size_t(std::max(1, fc.inFlightTarget)) / 3u
+                                         && fc.queuedBytes <= kPhaseAAdaptiveQueuedBytesLow);
+            if (highPressure) {
+                fc.inFlightTarget = std::max(fc.minInFlight, fc.inFlightTarget - 1);
+            } else if (lowPressure) {
+                fc.inFlightTarget = std::min(fc.maxInFlight, fc.inFlightTarget + 1);
+            }
+            fc.slotsCv.notify_all();
+        }
+        pendingJobs = fc.queue.size() + fc.activeJobs;
+        queuedBytes = fc.queuedBytes;
+        inflightTarget = fc.inFlightTarget;
+        maxInFlight = fc.maxInFlight;
+        minInFlight = fc.minInFlight;
+        writeEwmaMsec = fc.writeLatencyEwmaMsec;
+    }
+
+    // Feed adaptive downloader throttling knobs consumed by DownloadBlocksTask.
+    const bool adaptiveHigh = pendingJobs >= size_t(std::max(1, inflightTarget)) * 9u / 10u
+                              || queuedBytes >= kPhaseAAdaptiveQueuedBytesHigh;
+    const bool adaptiveMedium = pendingJobs >= size_t(std::max(1, inflightTarget)) * 2u / 3u
+                                || queuedBytes >= kPhaseAAdaptiveQueuedBytesLow;
+    if (adaptiveHigh) {
+        phaseAAdaptiveBacklogCap.store(kPhaseAAdaptiveBacklogCapHighPressure, std::memory_order_relaxed);
+        phaseAAdaptiveExtraThrottleMsec.store(kPhaseAAdaptiveExtraThrottleHighPressureMsec, std::memory_order_relaxed);
+    } else if (adaptiveMedium) {
+        phaseAAdaptiveBacklogCap.store(kPhaseAAdaptiveBacklogCapMediumPressure, std::memory_order_relaxed);
+        phaseAAdaptiveExtraThrottleMsec.store(kPhaseAAdaptiveExtraThrottleMediumPressureMsec, std::memory_order_relaxed);
+    } else {
+        phaseAAdaptiveBacklogCap.store(0u, std::memory_order_relaxed);
+        phaseAAdaptiveExtraThrottleMsec.store(0u, std::memory_order_relaxed);
+    }
+
     process_PrintProgress(QStringLiteral("Captured"), height, nTx, nIns, nOuts, nSH, rawBlockSizeBytes, false);
 
     const auto idx = size_t(height - fc.baseHeight);
@@ -1514,20 +1649,29 @@ void Controller::onPhaseAFastCaptureComplete(const bool ok, const unsigned heigh
         ++fc.completedBlocks;
     }
 
-    while (fc.contiguousHeight < fc.endHeight) {
-        const unsigned nextHeight = fc.contiguousHeight + 1u;
+    while (fc.contiguousHeight < qint64(fc.endHeight)) {
+        const unsigned nextHeight = unsigned(fc.contiguousHeight + 1);
         const auto nextIdx = size_t(nextHeight - fc.baseHeight);
         if (nextIdx >= fc.seen.size() || !fc.seen[nextIdx])
             break;
         fc.contiguousHeight = nextHeight;
     }
 
-    sm->dlResultsHtNext.store(fc.contiguousHeight + 1u, std::memory_order_relaxed);
+    sm->dlResultsHtNext.store(unsigned(fc.contiguousHeight + 1), std::memory_order_relaxed);
 
-    if (!storage->isPhaseAReady() && !(fc.contiguousHeight % kPhaseManifestCheckpointInterval))
-        persistPhaseAManifest(kPhaseManifestStateRunning, fc.contiguousHeight, false);
+    if (!storage->isPhaseAReady() && fc.contiguousHeight >= 0
+        && !(unsigned(fc.contiguousHeight) % kPhaseManifestCheckpointInterval))
+        persistPhaseAManifest(kPhaseManifestStateRunning, unsigned(fc.contiguousHeight), false);
 
-    if (fc.completedBlocks >= fc.totalBlocks && fc.contiguousHeight >= fc.endHeight) {
+    if (!(height % 10000u)) {
+        DebugM("Phase A adaptive inflight: target=", inflightTarget,
+               ", min=", minInFlight, ", max=", maxInFlight,
+               ", pending=", qulonglong(pendingJobs),
+               ", queued_bytes=", qulonglong(queuedBytes),
+               ", write_ewma_msec=", QString::number(writeEwmaMsec, 'f', 2));
+    }
+
+    if (fc.completedBlocks >= fc.totalBlocks && fc.contiguousHeight >= qint64(fc.endHeight)) {
         sm->state = StateMachine::State::FinishedDL;
         AGAIN();
     }
@@ -1555,12 +1699,21 @@ unsigned Controller::downloadTaskRecommendedThrottleTimeMsec(unsigned bnum) cons
                 maxBackLog = isSegWitCoin() ? 250 : 100;
         }
 
+        const unsigned adaptiveCap = phaseAAdaptiveBacklogCap.load(std::memory_order_relaxed);
+        const unsigned adaptiveExtraMsec = phaseAAdaptiveExtraThrottleMsec.load(std::memory_order_relaxed);
+        if (phaseAFastCapture.enabled && adaptiveCap > 0u)
+            maxBackLog = std::min(maxBackLog, int(adaptiveCap));
+
         const int diff = int(bnum) - int(sm->dlResultsHtNext.load()); // note: dlResultsHtNext is not guarded by the lock but it is an atomic value, so that's fine.
         if ( diff > maxBackLog ) {
             // Make the backoff time be from 10ms to 50ms, depending on how far in the future this block height is from
             // what we are processing.  The hope is that this enforces some order on future block arrivals and also
             // prevents excessive polling for blocks that are too far ahead of us.
-            return std::min(10u + 5u*unsigned(diff - maxBackLog - 1), 50u); // TODO: also have this be tuneable
+            const auto base = std::min(10u + 5u*unsigned(diff - maxBackLog - 1), 50u); // TODO: also have this be tuneable
+            return std::min(base + adaptiveExtraMsec, 200u);
+        }
+        if (phaseAFastCapture.enabled && adaptiveExtraMsec > 0u && diff > (maxBackLog / 2)) {
+            return std::min(adaptiveExtraMsec, 50u);
         }
     }
     return 0u;

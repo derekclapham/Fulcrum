@@ -1720,6 +1720,17 @@ void App::parseArgs()
         Util::AsyncOnObject(this, [val] { DebugM("config: phase_a_inflight = ", val); });
     }
 
+    // conf: phase_a_inflight_min
+    if (conf.hasValue("phase_a_inflight_min")) {
+        bool ok{};
+        const int val = conf.intValue("phase_a_inflight_min", int(Options::defaultPhaseAInFlightMin), &ok);
+        if (!ok || val < 0 || !Options::isPhaseAInFlightMinInRange(unsigned(val)))
+            throw BadArgs(QString("phase_a_inflight_min: bad value. Specify 0 (auto) or an integer in [%1, %2]")
+                          .arg(Options::phaseAInFlightMin).arg(Options::phaseAInFlightMax));
+        options->phaseAInFlightMinAuto = unsigned(val);
+        Util::AsyncOnObject(this, [val] { DebugM("config: phase_a_inflight_min = ", val); });
+    }
+
     // CLI: --db-upgrade
     if (parser.isSet("db-upgrade")) {
         options->db.doUpgrade = true;

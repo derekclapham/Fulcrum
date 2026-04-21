@@ -214,6 +214,8 @@ QVariantMap Options::toMap() const
     m["phase_a_shards"] = phaseAShards;
     // phase_a_inflight
     m["phase_a_inflight"] = phaseAInFlight;
+    // phase_a_inflight_min
+    m["phase_a_inflight_min"] = phaseAInFlightMinAuto;
 
     return m;
 }

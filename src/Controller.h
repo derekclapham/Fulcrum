@@ -27,12 +27,15 @@
 #include "SrvMgr.h"
 
 #include <atomic>
+#include <condition_variable>
 #include <concepts> // for std::derived_from
+#include <deque>
 #include <functional> // for std::hash
 #include <iterator> // for std::size
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <thread>
 #include <tuple>
 #include <shared_mutex>
 #include <unordered_map>
@@ -41,7 +44,6 @@
 #include <vector>
 
 class CtlTask;
-class QSemaphore;
 class SSLCertMonitor;
 class ZmqSubNotifier;
 
@@ -252,7 +254,8 @@ private:
     void enqueuePhaseAFastCapture(const PreProcessedBlockPtr &ppb);
     bool appendPhaseAShardFrame(size_t shard, const QByteArray &frame);
     void onPhaseAFastCaptureComplete(bool ok, unsigned height, size_t nTx, size_t nIns, size_t nOuts, size_t nSH,
-                                     size_t rawBlockSizeBytes);
+                                     size_t rawBlockSizeBytes, double writeMsec);
+    void phaseAFastCaptureWorkerLoop();
     struct PhaseASegmentCaptureState {
         bool enabled = false;
         quint32 segmentIndex = 1;
@@ -269,17 +272,39 @@ private:
             std::unique_ptr<QFile> file;
             quint64 bytesSinceFlush = 0;
         };
+        struct Job {
+            size_t shard = 0u;
+            QByteArray frame;
+            unsigned height = 0u;
+            size_t nTx = 0u;
+            size_t nIns = 0u;
+            size_t nOuts = 0u;
+            size_t nSH = 0u;
+            size_t rawBlockSizeBytes = 0u;
+        };
         bool enabled = false;
         unsigned baseHeight = 0;
         unsigned endHeight = 0;
         unsigned totalBlocks = 0;
         unsigned completedBlocks = 0;
-        unsigned contiguousHeight = 0; // last contiguous captured height
+        qint64 contiguousHeight = -1; // last contiguous captured height (signed to avoid baseHeight=0 underflow)
         size_t shardCount = 0;
         int maxInFlight = 0;
+        int minInFlight = 0;
+        int inFlightTarget = 0;
         std::vector<unsigned char> seen; // 1 byte per height, indexed from baseHeight
         std::vector<std::unique_ptr<ShardWriter>> shards;
-        std::unique_ptr<QSemaphore> slotSem;
+        std::mutex queueMut;
+        std::condition_variable queueCv;
+        std::condition_variable slotsCv;
+        std::deque<Job> queue;
+        std::vector<std::thread> workers;
+        bool stopWorkers = false;
+        size_t activeJobs = 0u;
+        size_t queuedBytes = 0u;
+        double writeLatencyEwmaMsec = 0.0;
+        bool haveWriteLatencySample = false;
+        unsigned adjustCounter = 0u;
     } phaseAFastCapture;
 
     /// Stores ZMQ notification state for "hashblock" and "hashtx" ZMQ topics from remote bitcoind.

@@ -369,6 +369,15 @@ public:
         return n >= phaseAInFlightMin && n <= phaseAInFlightMax;
     }
     unsigned phaseAInFlight = defaultPhaseAInFlight;
+
+    // config: phase_a_inflight_min
+    // Lower bound for adaptive Phase A in-flight controller.
+    // 0 = auto (derived from worker_threads and phase_a_inflight).
+    static constexpr unsigned defaultPhaseAInFlightMin = 0;
+    static constexpr bool isPhaseAInFlightMinInRange(unsigned n) {
+        return n == 0 || isPhaseAInFlightInRange(n);
+    }
+    unsigned phaseAInFlightMinAuto = defaultPhaseAInFlightMin;
 };
 
 /// A class encapsulating a simple read-only config file format.  The format is similar to the bitcoin.conf format
