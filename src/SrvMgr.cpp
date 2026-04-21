@@ -105,6 +105,12 @@ void SrvMgr::startServers()
 {
     _net = BTC::NetFromName(storage->getChain()); // set this now since server instances may need this information
 
+    if (storage->genesisHash().isEmpty() && bitcoindmgr) {
+        const auto hash = bitcoindmgr->getBitcoinDGenesisHash();
+        if (hash.size() == HashLen && storage->setGenesisHashIfEmpty(hash))
+            Log() << "SrvMgr: initialized in-memory genesis hash from bitcoind for startup services.";
+    }
+
     if (options->upnp && UPnP::isSupported())
         upnp = std::make_unique<UPnP>(this);
     else

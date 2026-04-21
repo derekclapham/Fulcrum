@@ -2855,6 +2855,14 @@ void Controller::startup()
     // Assumption: tx #1 is not a bitcoind wallet tx. (If it is, then we will get a possible false positive here).
     auto connPtr2 = std::make_shared<QMetaObject::Connection>();
     *connPtr2 = connect(this, &Controller::upToDate, this, [this, connPtr2] {
+        if (options->progressiveBootMode == Options::ProgressiveBootMode::Progressive) {
+            // Progressive mode intentionally defers strict txnum2txhash assumptions during startup.
+            disconnect(*connPtr2);
+            Log() << "Progressive mode: deferring strict txindex verification probe during startup.";
+            return;
+        }
+        if (storage->getTxNum() <= 1)
+            return; // no tx #1 yet; retry on a future upToDate pulse
         const auto optHash = storage->hashForTxNum(1, false, nullptr, true); // skip cache, read from txNum2txHash file to get first non-genesis tx hash
         if (!optHash) return; // no blocks yet, somehow. must be a brand new chain. we will be called again later when blocks start showing up.
         auto onSuccess = [this, connPtr2, hash=*optHash] (const RPC::Message &resp) {
@@ -3525,6 +3533,11 @@ struct Controller::StateMachine
 
     /// will be valid and not empty only if a zmq hashtx notification happened while we were running the block & mempool synch task
     QByteArray mostRecentZmqHashTxNotif;
+
+    // Progressive-mode log suppression state for the "Phase A at tip; skip strict catch-up" loop.
+    bool phaseATipSkipPathActive = false;
+    quint64 phaseATipSkipPathRepeats = 0;
+    double phaseATipSkipPathLastLogTs = 0.;
 };
 
 void Controller::onPhaseAFastCaptureComplete(const bool ok, const unsigned height, const size_t nTx, const size_t nIns,
@@ -3991,11 +4004,18 @@ void Controller::process(bool beSilentIfUpToDate)
                           << "Some protocol methods such as \"blockchain.address.*\" will not work correctly. "
                           << "Please update your software and/or report this to the developers.";
             }
+            if (const auto daemonGenesisHash = bitcoindmgr->getBitcoinDGenesisHash();
+                    daemonGenesisHash.size() == HashLen && storage->setGenesisHashIfEmpty(daemonGenesisHash)) {
+                Log() << "Initialized in-memory genesis hash from bitcoind RPC for startup readiness.";
+            }
             QByteArray tipHeader;
             const auto [tip, tipHash] = storage->latestTip(&tipHeader);
             sm->ht = task->info.blocks;
             sm->nHeaders = task->info.headers;
             if (tip == sm->ht) {
+                sm->phaseATipSkipPathActive = false;
+                sm->phaseATipSkipPathRepeats = 0;
+                sm->phaseATipSkipPathLastLogTs = 0.;
                 if (task->info.bestBlockhash == tipHash) { // no reorg
                     if (!task->info.initialBlockDownload) {
                         if (checkRpaIndexNeedsSync(tip)) {
@@ -4024,6 +4044,9 @@ void Controller::process(bool beSilentIfUpToDate)
                     return;
                 }
             } else if (tip > sm->ht) {
+                sm->phaseATipSkipPathActive = false;
+                sm->phaseATipSkipPathRepeats = 0;
+                sm->phaseATipSkipPathLastLogTs = 0.;
                 Warning() << "We have height " << tip << ", but bitcoind reports height " << sm->ht << "."
                           << " Possible reorg, will rewind back 1 block and try again ...";
                 process_DoUndoAndRetry(); // attempt to undo 1 block and try again.
@@ -4036,12 +4059,28 @@ void Controller::process(bool beSilentIfUpToDate)
                         storage->setPhaseAReady(true);
                     persistPhaseAManifest(kPhaseManifestStateReady, unsigned(sm->ht), true, true);
                     maybeEmitUpToDateForProgressiveServing();
-                    Log() << "Phase A capture already at tip (" << sm->ht
-                          << "), skipping strict catch-up path in progressive mode.";
+                    ++sm->phaseATipSkipPathRepeats;
+                    const auto now = Util::getTimeSecs();
+                    constexpr double kTipSkipSummaryIntervalSecs = 60.0;
+                    if (!sm->phaseATipSkipPathActive) {
+                        sm->phaseATipSkipPathActive = true;
+                        sm->phaseATipSkipPathLastLogTs = now;
+                        Log() << "Phase A capture already at tip (" << sm->ht
+                              << "), skipping strict catch-up path in progressive mode.";
+                    } else if (now - sm->phaseATipSkipPathLastLogTs >= kTipSkipSummaryIntervalSecs) {
+                        Log() << "Phase A capture still at tip (" << sm->ht
+                              << "), continuing progressive strict-catch-up skip path; repeats in last minute="
+                              << qulonglong(sm->phaseATipSkipPathRepeats);
+                        sm->phaseATipSkipPathLastLogTs = now;
+                        sm->phaseATipSkipPathRepeats = 0;
+                    }
                     sm->state = State::End;
                     AGAIN();
                     return;
                 }
+                sm->phaseATipSkipPathActive = false;
+                sm->phaseATipSkipPathRepeats = 0;
+                sm->phaseATipSkipPathLastLogTs = 0.;
                 if (checkRpaIndexNeedsSync(tip)) {
                     // RPA index needs to download some old data from past blocks. It set up the download
                     // already and advanced the SM state, return early.

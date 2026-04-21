@@ -905,10 +905,10 @@ This checklist is the build order for the first production implementation.
   - [x] startup now emits explicit transition logs (`PHASE_B_PARTIAL` / `PHASE_B_READY`) based on stage completion
   - [x] `PHASE_B_READY` meta marker is set only after successful Phase B bulk ingest completion with checkpoint
   - [x] `phase_b_manifest.json` state now persists partial/ready state explicitly
-- [ ] Harden post-`PHASE_B_READY` startup invariants.
-  - [ ] `PeerMgr` startup must not fail due to missing genesis hash state once progressive startup reaches serving path.
-  - [ ] progressive startup must not issue txnum2txhash reads before required index state is available (or must gate those calls with deterministic readiness errors).
-  - [ ] tip-capture “already at tip” skip logs must be state-aware and rate-limited (single transition log + periodic summary, not high-frequency repeats).
+- [x] Harden post-`PHASE_B_READY` startup invariants.
+  - [x] `PeerMgr` startup must not fail due to missing genesis hash state once progressive startup reaches serving path.
+  - [x] progressive startup must not issue txnum2txhash reads before required index state is available (or must gate those calls with deterministic readiness errors).
+  - [x] tip-capture “already at tip” skip logs must be state-aware and rate-limited (single transition log + periodic summary, not high-frequency repeats).
 
 ### G. Phase C Implementation (Spend-State Correctness)
 
@@ -927,6 +927,10 @@ This checklist is the build order for the first production implementation.
 - [ ] Implement retention/cleanup journal with crash-safe replay.
 - [ ] Implement cache warming and integrity scan tasks.
 - [ ] Implement D observability and long-run debt tracking.
+- [ ] Implement end-of-pipeline serving-mode promotion policy.
+  - [ ] when configured, automatically promote effective serving behavior from progressive to strict after `PHASE_D_READY`.
+  - [ ] persist promotion state durably (manifest/meta) so restart behavior is deterministic and does not regress back to pre-promotion semantics.
+  - [ ] ensure promotion is monotonic and crash-safe (no strict/progressive flip-flop on partial runs or interrupted shutdown).
 
 ### I. API and Operator Surface
 
@@ -941,6 +945,7 @@ This checklist is the build order for the first production implementation.
     - `phase_b_tip_first`
     - `phase_b_ingest_batch_records`
     - `phase_b_compaction_throttle`
+  - [ ] add Phase D promotion config surface (including enable/disable for automatic strict promotion after `PHASE_D_READY`).
 - [x] Surface readiness in startup and stats:
   - startup log includes mode + `PHASE_A_READY`/`PHASE_B_READY`
   - `/stats` includes `Controller.Progressive Boot` map
@@ -961,6 +966,10 @@ This checklist is the build order for the first production implementation.
 - [ ] Enforce readiness-safe internal call paths during startup.
   - [ ] no method path may issue txnum-dependent reads before the corresponding readiness/index guarantees are satisfied.
   - [ ] readiness failures must surface as deterministic contract errors, not backend DB-range errors.
+- [ ] Define and implement txindex verification policy by effective mode/readiness.
+  - [x] progressive pre-promotion path may defer strict txindex probe when indices are intentionally incomplete.
+  - [ ] strict-effective path (explicit strict boot or post-Phase-D promoted strict behavior) must run strict txindex verification and fail clearly on violation.
+  - [x] startup logs must state which txindex verification policy was applied and why.
 - [ ] Add operator docs for startup, tuning, and recovery procedures.
 
 ### J. Benchmark Harness and Validation
@@ -992,3 +1001,6 @@ This checklist is the build order for the first production implementation.
   - [ ] no PeerMgr/genesis bootstrap failure
   - [ ] no txnum2txhash out-of-range startup errors
   - [ ] no uncontrolled repeated readiness/tip-skip log spam
+- [ ] If automatic strict promotion is enabled, post-`PHASE_D_READY` behavior is strict-equivalent and restart-stable:
+  - [ ] effective serving mode persists across restart (no regression to pre-promotion semantics).
+  - [ ] strict txindex verification is active after promotion and produces deterministic pass/fail behavior.

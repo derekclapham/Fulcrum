@@ -5068,6 +5068,17 @@ auto Storage::genesisHash() const -> HeaderHash
     return p->genesisHash;
 }
 
+bool Storage::setGenesisHashIfEmpty(const HeaderHash &hash)
+{
+    if (hash.size() != HashLen)
+        return false;
+    ExclusiveLockGuard g(p->headerVerifierLock);
+    if (!p->genesisHash.isEmpty())
+        return false;
+    p->genesisHash = hash;
+    return true;
+}
+
 // HistoryItem & UnspentItem -- operator< and operator== -- for sort.
 bool Storage::HistoryItem::operator<(const HistoryItem &o) const noexcept {
     return std::tie(height, hash) < std::tie(o.height, o.hash);

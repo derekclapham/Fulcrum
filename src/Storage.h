@@ -157,6 +157,9 @@ public:
     /// Thread-safe. Returns a reversed hash (ready for hex encoding) of block 0's header.  Always succeeds if we have
     /// block 0, never throws. (If we have not seen block 0, returns an empty HeaderHash).
     HeaderHash genesisHash() const;
+    /// Thread-safe. If genesisHash() is currently empty and `hash` is valid (32 bytes), sets the in-memory genesis
+    /// hash and returns true. Returns false otherwise.
+    bool setGenesisHashIfEmpty(const HeaderHash &hash);
 
     enum class SaveItem : uint32_t {
         Meta = 0x1, ///< save Meta object to the meta table
