@@ -39,6 +39,7 @@
 #include <QFile>
 #include <QJsonDocument>
 #include <QJsonParseError>
+#include <QRegularExpression>
 #include <QSaveFile>
 
 #include <algorithm>
@@ -47,6 +48,7 @@
 #include <ios>
 #include <iterator>
 #include <list>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -57,13 +59,28 @@ namespace {
 constexpr int kPhaseManifestSchemaVersion = 1;
 const QString kPhaseManifestFileName = QStringLiteral("phase_manifest.json");
 const QString kPhaseASegmentDirName = QStringLiteral("phase_a_segments");
-const QString kPhaseASegmentFileName = QStringLiteral("segment-000001.paseg");
+const QString kPhaseASegmentFilePattern = QStringLiteral("segment-*.paseg");
 const QString kPhaseManifestStateBootstrap = QStringLiteral("BOOTSTRAP");
 const QString kPhaseManifestStateRunning = QStringLiteral("A_RUNNING");
 const QString kPhaseManifestStateReady = QStringLiteral("PHASE_A_READY");
 constexpr unsigned kPhaseManifestCheckpointInterval = 1000;
 constexpr quint32 kPhaseAFrameMagic = 0x50414631u; // "PAF1"
 constexpr quint32 kPhaseAFrameVersion = 1u;
+constexpr quint64 kPhaseAFlushEveryBytes = 16ull * 1024ull * 1024ull; // 16 MiB
+constexpr quint64 kPhaseASegmentMaxBytes = 512ull * 1024ull * 1024ull; // 512 MiB per segment
+
+std::optional<quint32> parsePhaseASegmentIndex(const QString &fileName)
+{
+    static const QRegularExpression re(QStringLiteral("^segment-(\\d+)\\.paseg$"));
+    const auto m = re.match(fileName);
+    if (!m.hasMatch())
+        return std::nullopt;
+    bool ok = false;
+    const auto idx = m.capturedView(1).toUInt(&ok);
+    if (!ok || idx == 0)
+        return std::nullopt;
+    return idx;
+}
 
 quint32 crc32_ieee(const char *data, const size_t len)
 {
@@ -148,6 +165,41 @@ QVariantMap Controller::phaseAManifestSnapshot() const
     return phaseAManifestCache;
 }
 
+std::optional<unsigned> Controller::phaseAManifestCheckpointHeight() const
+{
+    const auto manifest = phaseAManifestSnapshot();
+    const auto val = manifest.value("phase_a_checkpoint_height");
+    bool ok = false;
+    const auto cp = val.toULongLong(&ok);
+    if (!ok)
+        return std::nullopt;
+    return unsigned(std::min<qulonglong>(cp, std::numeric_limits<unsigned>::max()));
+}
+
+bool Controller::shouldUseProgressivePhaseAFastPath() const
+{
+    return options->progressiveBootMode == Options::ProgressiveBootMode::Progressive
+           && !storage->isPhaseAReady();
+}
+
+bool Controller::isProgressivePhaseACaughtUpTo(const int daemonTipHeight) const
+{
+    if (daemonTipHeight < 0 || options->progressiveBootMode != Options::ProgressiveBootMode::Progressive)
+        return false;
+    const auto cp = phaseAManifestCheckpointHeight();
+    return cp.has_value() && int(*cp) >= daemonTipHeight;
+}
+
+void Controller::maybeEmitUpToDateForProgressiveServing()
+{
+    if (options->progressiveBootMode != Options::ProgressiveBootMode::Progressive || !storage || srvmgr)
+        return;
+    if (!storage->isPhaseAReady())
+        return;
+    Log() << "Progressive mode: PHASE_A_READY reached, enabling early server startup.";
+    emit upToDate();
+}
+
 void Controller::loadPhaseAManifestFromDisk()
 {
     QVariantMap manifest{
@@ -204,6 +256,12 @@ void Controller::loadPhaseAManifestFromDisk()
 void Controller::persistPhaseAManifest(const QString &state, const std::optional<unsigned> checkpointHeight,
                                        const bool phaseAReady, const bool forceWrite)
 {
+    if (phaseASegmentCapture.enabled
+        && (forceWrite || checkpointHeight.has_value())
+        && !flushPhaseASegmentCaptureFile()) {
+        Warning() << "Failed to flush Phase A segment prior to manifest checkpoint write";
+    }
+
     QVariantMap toWrite;
     {
         std::lock_guard g(phaseAManifestMut);
@@ -260,14 +318,31 @@ QString Controller::phaseASegmentDirPath() const
     return options->datadir + QDir::separator() + kPhaseASegmentDirName;
 }
 
+QString Controller::phaseASegmentFilePath(const quint32 segmentIndex) const
+{
+    return phaseASegmentDirPath() + QDir::separator()
+           + QStringLiteral("segment-%1.paseg").arg(segmentIndex, 6, 10, QLatin1Char('0'));
+}
+
 QString Controller::phaseASegmentFilePath() const
 {
-    return phaseASegmentDirPath() + QDir::separator() + kPhaseASegmentFileName;
+    return phaseASegmentFilePath(phaseASegmentCapture.segmentIndex);
 }
 
 bool Controller::recoverPhaseASegmentCapture()
 {
     QFile file(phaseASegmentFilePath());
+    if (!file.exists()) {
+        if (!file.open(QIODevice::WriteOnly)) {
+            Warning() << "Unable to create Phase A segment file: " << file.fileName() << ": " << file.errorString();
+            return false;
+        }
+        file.close();
+        phaseASegmentCapture.bytesWritten = 0;
+        phaseASegmentCapture.framesWritten = 0;
+        phaseASegmentCapture.bytesSinceLastFlush = 0;
+        return true;
+    }
     if (!file.open(QIODevice::ReadWrite)) {
         Warning() << "Unable to open Phase A segment file for recovery: " << file.fileName() << ": " << file.errorString();
         return false;
@@ -319,6 +394,41 @@ bool Controller::recoverPhaseASegmentCapture()
     }
     phaseASegmentCapture.bytesWritten = quint64(validEnd);
     phaseASegmentCapture.framesWritten = validFrames;
+    phaseASegmentCapture.bytesSinceLastFlush = 0;
+    return true;
+}
+
+bool Controller::ensurePhaseASegmentActiveFile()
+{
+    if (phaseASegmentCapture.activeFile && phaseASegmentCapture.activeFile->isOpen())
+        return true;
+    phaseASegmentCapture.activeFile = std::make_unique<QFile>(phaseASegmentFilePath());
+    auto &file = *phaseASegmentCapture.activeFile;
+    if (!file.open(QIODevice::ReadWrite)) {
+        Warning() << "Unable to open Phase A segment for append: " << file.fileName() << ": " << file.errorString();
+        phaseASegmentCapture.activeFile.reset();
+        return false;
+    }
+    if (!file.seek(qint64(phaseASegmentCapture.bytesWritten))) {
+        Warning() << "Unable to seek Phase A segment for append: " << file.fileName() << ": " << file.errorString();
+        phaseASegmentCapture.activeFile.reset();
+        return false;
+    }
+    return true;
+}
+
+bool Controller::flushPhaseASegmentCaptureFile()
+{
+    if (!phaseASegmentCapture.activeFile || !phaseASegmentCapture.activeFile->isOpen()) {
+        phaseASegmentCapture.bytesSinceLastFlush = 0;
+        return true;
+    }
+    if (!phaseASegmentCapture.activeFile->flush()) {
+        Warning() << "Unable to flush Phase A segment file: " << phaseASegmentCapture.activeFile->fileName()
+                  << ": " << phaseASegmentCapture.activeFile->errorString();
+        return false;
+    }
+    phaseASegmentCapture.bytesSinceLastFlush = 0;
     return true;
 }
 
@@ -330,7 +440,19 @@ bool Controller::initPhaseASegmentCapture()
         Warning() << "Unable to create Phase A segment directory: " << phaseASegmentDirPath();
         return false;
     }
+    {
+        QDir segDir(phaseASegmentDirPath());
+        const auto files = segDir.entryList({kPhaseASegmentFilePattern}, QDir::Files, QDir::Name);
+        quint32 maxIndex = 0;
+        for (const auto &f : files) {
+            if (const auto idx = parsePhaseASegmentIndex(f); idx.has_value() && *idx > maxIndex)
+                maxIndex = *idx;
+        }
+        phaseASegmentCapture.segmentIndex = maxIndex ? maxIndex : 1u;
+    }
     if (!recoverPhaseASegmentCapture())
+        return false;
+    if (!ensurePhaseASegmentActiveFile())
         return false;
     phaseASegmentCapture.enabled = true;
     return true;
@@ -341,18 +463,23 @@ bool Controller::appendPhaseASegmentRecord(const PreProcessedBlockPtr &ppb)
     if (!ppb || !phaseASegmentCapture.enabled)
         return true;
     const QByteArray frame = buildPhaseAFrame(*ppb);
-    QFile file(phaseASegmentFilePath());
-    if (!file.open(QIODevice::ReadWrite)) {
-        Warning() << "Unable to open Phase A segment for append: " << file.fileName() << ": " << file.errorString();
+    if (phaseASegmentCapture.bytesWritten
+        && phaseASegmentCapture.bytesWritten + quint64(frame.size()) > kPhaseASegmentMaxBytes) {
+        if (!flushPhaseASegmentCaptureFile()) {
+            phaseASegmentCapture.enabled = false;
+            return false;
+        }
+        phaseASegmentCapture.activeFile.reset();
+        ++phaseASegmentCapture.segmentIndex;
+        phaseASegmentCapture.bytesWritten = 0;
+        phaseASegmentCapture.framesWritten = 0;
+        phaseASegmentCapture.bytesSinceLastFlush = 0;
+    }
+    if (!ensurePhaseASegmentActiveFile()) {
         phaseASegmentCapture.enabled = false;
         return false;
     }
-    if (!file.seek(qint64(phaseASegmentCapture.bytesWritten))) {
-        Warning() << "Unable to seek Phase A segment for append: " << file.fileName() << ": " << file.errorString();
-        phaseASegmentCapture.enabled = false;
-        return false;
-    }
-    const auto written = file.write(frame);
+    const auto written = phaseASegmentCapture.activeFile->write(frame);
     if (written != frame.size()) {
         Warning() << "Unable to append full Phase A frame (wanted " << frame.size() << ", wrote " << written << ")";
         phaseASegmentCapture.enabled = false;
@@ -360,6 +487,11 @@ bool Controller::appendPhaseASegmentRecord(const PreProcessedBlockPtr &ppb)
     }
     phaseASegmentCapture.bytesWritten += quint64(frame.size());
     ++phaseASegmentCapture.framesWritten;
+    phaseASegmentCapture.bytesSinceLastFlush += quint64(frame.size());
+    if (phaseASegmentCapture.bytesSinceLastFlush >= kPhaseAFlushEveryBytes && !flushPhaseASegmentCaptureFile()) {
+        phaseASegmentCapture.enabled = false;
+        return false;
+    }
     return true;
 }
 
@@ -682,6 +814,9 @@ void Controller::on_coinDetected(const BTC::Coin detectedtype)
 void Controller::cleanup()
 {
     stopFlag = true;
+    if (!flushPhaseASegmentCaptureFile())
+        Warning() << "Phase A segment flush failed during cleanup";
+    phaseASegmentCapture.activeFile.reset();
     stop();
     tasks.clear(); // deletes all tasks asap
     zmqStopAll(true); // Stop ZMQ notifiers
@@ -1506,6 +1641,19 @@ void Controller::process(bool beSilentIfUpToDate)
                 process_DoUndoAndRetry(); // attempt to undo 1 block and try again.
                 return;
             } else {
+                if (isProgressivePhaseACaughtUpTo(sm->ht)) {
+                    // In progressive mode, Phase A capture can be at tip even when storage->latestTip() is not.
+                    // Mark readiness and avoid re-running the strict addBlock path in a tight loop.
+                    if (!storage->isPhaseAReady())
+                        storage->setPhaseAReady(true);
+                    persistPhaseAManifest(kPhaseManifestStateReady, unsigned(sm->ht), true, true);
+                    maybeEmitUpToDateForProgressiveServing();
+                    Log() << "Phase A capture already at tip (" << sm->ht
+                          << "), skipping strict catch-up path in progressive mode.";
+                    sm->state = State::End;
+                    AGAIN();
+                    return;
+                }
                 if (checkRpaIndexNeedsSync(tip)) {
                     // RPA index needs to download some old data from past blocks. It set up the download
                     // already and advanced the SM state, return early.
@@ -1542,9 +1690,29 @@ void Controller::process(bool beSilentIfUpToDate)
         } else { DebugM("Spurious Controller::process() call while waiting for the chain info task to complete, ignoring"); }
     } else if (sm->state == State::GetBlocks) {
         FatalAssert(sm->ht >= 0, "Inconsistent state -- sm->ht cannot be negative in State::GetBlocks! FIXME!"); // paranoia
-        const size_t base = size_t(storage->latestTip().first+1);
-        const size_t num = size_t(sm->ht+1) - base;
-        FatalAssert(num > 0, "Cannot download 0 blocks! FIXME!"); // more paranoia
+        size_t base = size_t(storage->latestTip().first + 1);
+        if (shouldUseProgressivePhaseAFastPath()) {
+            if (const auto cp = phaseAManifestCheckpointHeight(); cp.has_value()) {
+                const size_t checkpointBase = size_t(*cp) + 1u;
+                if (checkpointBase > base)
+                    base = checkpointBase;
+            }
+        }
+        const size_t tipExclusive = size_t(sm->ht) + 1u;
+        if (base >= tipExclusive) {
+            if (shouldUseProgressivePhaseAFastPath()) {
+                // Progressive Phase A already captured this tip (manifest checkpoint is source of truth here).
+                storage->setPhaseAReady(true);
+                persistPhaseAManifest(kPhaseManifestStateReady, unsigned(sm->ht), true, true);
+                maybeEmitUpToDateForProgressiveServing();
+                Log() << "Phase A capture reached tip at height " << sm->ht
+                      << "; no additional strict block download needed.";
+            }
+            sm->state = State::End;
+            AGAIN();
+            return;
+        }
+        const size_t num = tipExclusive - base;
         if (!storage->isPhaseAReady()) {
             persistPhaseAManifest(kPhaseManifestStateRunning,
                                   base > 0 ? std::make_optional<unsigned>(unsigned(base - 1)) : std::make_optional<unsigned>(0u),
@@ -1569,14 +1737,26 @@ void Controller::process(bool beSilentIfUpToDate)
                   << ", hashed " << sm->nIns << " " << Util::Pluralize("input", sm->nIns) << " in " << sm->nTx << " "
                   << Util::Pluralize("tx", sm->nTx) << ", added to DB ok.";
         } else {
-            Log() << "Processed " << N << " new " << Util::Pluralize("block", N) << " with " << sm->nTx << " " << Util::Pluralize("tx", sm->nTx)
-                  << " (" << sm->nIns << " " << Util::Pluralize("input", sm->nIns) << ", " << sm->nOuts << " " << Util::Pluralize("output", sm->nOuts)
-                  << ", " << sm->nSH << Util::Pluralize(" address", sm->nSH) << ")"
-                  << ", verified ok.";
+            const bool progressivePhaseA = options->progressiveBootMode == Options::ProgressiveBootMode::Progressive
+                                           && !storage->isPhaseAReady();
+            if (progressivePhaseA) {
+                Log() << "Captured " << N << " " << Util::Pluralize("block", N) << " for Phase A with "
+                      << sm->nTx << " " << Util::Pluralize("tx", sm->nTx)
+                      << " (" << sm->nIns << " " << Util::Pluralize("input", sm->nIns)
+                      << ", " << sm->nOuts << " " << Util::Pluralize("output", sm->nOuts)
+                      << ", " << sm->nSH << Util::Pluralize(" address", sm->nSH) << ")"
+                      << ", append-only capture complete.";
+            } else {
+                Log() << "Processed " << N << " new " << Util::Pluralize("block", N) << " with " << sm->nTx << " " << Util::Pluralize("tx", sm->nTx)
+                      << " (" << sm->nIns << " " << Util::Pluralize("input", sm->nIns) << ", " << sm->nOuts << " " << Util::Pluralize("output", sm->nOuts)
+                      << ", " << sm->nSH << Util::Pluralize(" address", sm->nSH) << ")"
+                      << ", verified ok.";
+            }
             // Marker for "Phase A" readiness: chain block processing has completed at least once.
             if (!storage->isPhaseAReady())
                 storage->setPhaseAReady(true);
             persistPhaseAManifest(kPhaseManifestStateReady, sm->endHeight, true, true);
+            maybeEmitUpToDateForProgressiveServing();
         }
         {
             std::lock_guard g(smLock);
@@ -1619,9 +1799,12 @@ void Controller::process(bool beSilentIfUpToDate)
         enablePollTimer = true;
         emit synchFailure();
     } else if (sm->state == State::End) {
-        // Marker for "Phase B" readiness: fully transitioned to the normal steady-state path.
-        if (!storage->isPhaseBReady())
-            storage->setPhaseBReady(true);
+        // Marker for "Phase B" readiness: only set when strict indexed tip is actually caught up.
+        if (!storage->isPhaseBReady()) {
+            const auto strictTip = storage->latestTip().first;
+            if (strictTip >= sm->ht)
+                storage->setPhaseBReady(true);
+        }
 
         if (!sm->mostRecentZmqHashBlockNotif.isEmpty()) {
             if (sm->mostRecentZmqHashBlockNotif != storage->latestTip().second) {
@@ -1866,7 +2049,9 @@ void Controller::process_DownloadingBlocks()
                     // error encountered.. abort!
                     return false;
 
-                process_PrintProgress(QStringLiteral("Processed"), ppb->height, ppb->txInfos.size(), ppb->inputs.size(),
+                const QString verb = shouldUseProgressivePhaseAFastPath() ? QStringLiteral("Captured")
+                                                                           : QStringLiteral("Processed");
+                process_PrintProgress(verb, ppb->height, ppb->txInfos.size(), ppb->inputs.size(),
                                       ppb->outputs.size(), ppb->hashXAggregated.size(), ppb->sizeBytes, false);
                 return true;
             },
@@ -1914,13 +2099,20 @@ bool Controller::process_VerifyAndAddBlock(PreProcessedBlockPtr ppb)
     assert(sm);
 
     try {
-        const auto nLeft = qMax(sm->endHeight - (sm->dlResultsHtNext-1), 0U);
-        const bool saveUndoInfo = !sm->suppressSaveUndo && int(ppb->height) > (sm->ht - int(storage->configuredUndoDepth()));
+        if (shouldUseProgressivePhaseAFastPath()) {
+            // Phase A fast path (progressive mode): append-only capture, defer expensive DB indexing.
+            if (!appendPhaseASegmentRecord(ppb))
+                throw std::runtime_error(QString("Phase A segment capture append failed at height %1")
+                                         .arg(ppb->height).toStdString());
+        } else {
+            const auto nLeft = qMax(sm->endHeight - (sm->dlResultsHtNext-1), 0U);
+            const bool saveUndoInfo = !sm->suppressSaveUndo && int(ppb->height) > (sm->ht - int(storage->configuredUndoDepth()));
 
-        storage->addBlock(ppb, saveUndoInfo, nLeft, masterNotifySubsFlag, options->zmqAllowHashTx);
-        if (!appendPhaseASegmentRecord(ppb)) {
-            Warning() << "Phase A segment capture append failed at height " << ppb->height
-                      << "; continuing with normal indexing path";
+            storage->addBlock(ppb, saveUndoInfo, nLeft, masterNotifySubsFlag, options->zmqAllowHashTx);
+            if (!appendPhaseASegmentRecord(ppb)) {
+                Warning() << "Phase A segment capture append failed at height " << ppb->height
+                          << "; continuing with normal indexing path";
+            }
         }
 
     } catch (const HeaderVerificationFailure & e) {

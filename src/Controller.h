@@ -198,6 +198,7 @@ private:
     bool process_VerifyAndAddBlock(PreProcessedBlockPtr); ///< helper called from within DownloadingBlocks state -- makes sure block is sane and adds it to db
     void process_PrintProgress(const QString &verb, unsigned height, size_t nTx, size_t nIns, size_t nOuts, size_t nSH,
                                size_t rawBlockSizeBytes, bool showRateBytes, std::optional<double> pctOverride = std::nullopt);
+    void maybeEmitUpToDateForProgressiveServing();
     void process_DoUndoAndRetry(); ///< internal -- calls storage->undoLatestBlock() and schedules a task death and retry.
     template <typename T>
     void on_putCommon(CtlTask *, const T &, int expectedState, const QString &expectedStateName); ///< internal. Called by on_putBlock and on_PutRpaIndex.
@@ -228,19 +229,28 @@ private:
     void persistPhaseAManifest(const QString &state, std::optional<unsigned> checkpointHeight, bool phaseAReady,
                                bool forceWrite = false);
     QVariantMap phaseAManifestSnapshot() const;
+    std::optional<unsigned> phaseAManifestCheckpointHeight() const;
+    bool shouldUseProgressivePhaseAFastPath() const;
+    bool isProgressivePhaseACaughtUpTo(int daemonTipHeight) const;
     mutable std::mutex phaseAManifestMut;
     QVariantMap phaseAManifestCache;
 
     // Phase A append-only segment capture (initial implementation).
     QString phaseASegmentDirPath() const;
+    QString phaseASegmentFilePath(quint32 segmentIndex) const;
     QString phaseASegmentFilePath() const;
     bool initPhaseASegmentCapture();
     bool recoverPhaseASegmentCapture();
+    bool ensurePhaseASegmentActiveFile();
+    bool flushPhaseASegmentCaptureFile();
     bool appendPhaseASegmentRecord(const PreProcessedBlockPtr &ppb);
     struct PhaseASegmentCaptureState {
         bool enabled = false;
+        quint32 segmentIndex = 1;
         quint64 bytesWritten = 0;
         quint64 framesWritten = 0;
+        quint64 bytesSinceLastFlush = 0;
+        std::unique_ptr<QFile> activeFile;
     } phaseASegmentCapture;
 
     /// Stores ZMQ notification state for "hashblock" and "hashtx" ZMQ topics from remote bitcoind.
