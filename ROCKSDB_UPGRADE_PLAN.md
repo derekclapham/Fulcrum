@@ -132,9 +132,9 @@ bool ConcatOperator::PartialMergeMulti(const rocksdb::Slice& /*key*/,
 
 ## Phase 3 — Build and integrate the v11.0.4 static library
 
-**Context:** This fork is built as a Docker image via the `build-fulcrum` target in `~/Development/btc-node`. That target uses [`contrib/docker/Dockerfile`](contrib/docker/Dockerfile), which does not install `librocksdb-dev` from apt, so Fulcrum always falls back to the pre-built static lib committed at `staticlibs/rocksdb/bin/linux/librocksdb.a`. Replacing that file (and the headers) is all that is needed. macOS, aarch64, and Windows builds are deferred — the existing v9.2.1 `.a` files for those platforms are left in place.
+**Context:** This fork is built as a Docker image via the `build-fulcrum` target in `~/Development/btc-node`. That target uses [`contrib/docker/Dockerfile`](contrib/docker/Dockerfile), which does not install `librocksdb-dev` from apt, so Fulcrum always falls back to the pre-built static lib in `staticlibs/rocksdb/bin/`. Two Linux targets are maintained — x86_64 (NUC) and aarch64 (Mac Docker). Windows is deferred.
 
-All steps below are run from the root of this repository on macOS. The actual RocksDB compile happens inside a throwaway Docker container targeting Linux x86_64.
+Both Linux libs are built from macOS using throwaway Docker containers. The `build-fulcrum` Makefile target auto-detects the host arch and selects the correct lib — no platform flag is needed.
 
 ---
 
@@ -448,7 +448,7 @@ Perform these steps in order after each phase lands.
 | 1a | Ribbon filters (`NewRibbonFilterPolicy`) | `Storage.cpp` | Trivial | v9.2.1 (now) |
 | 1b | `optimize_filters_for_memory = true` | `Storage.cpp` | Trivial | v9.2.1 (now) |
 | 2 | `PartialMergeMulti` in `ConcatOperator` | `ConcatOperator.h/cpp` | Small | v9.2.1 (now) |
-| 3 | Build + integrate v11.0.4 static lib (Linux x86_64 only; macOS/aarch64/Windows deferred) | `staticlibs/`, `Fulcrum.pro` | Medium | — |
+| 3 | Build + integrate v11.0.4 static lib (Linux x86_64 + aarch64; Windows deferred) | `staticlibs/`, `Fulcrum.pro` | Medium | — |
 | 4 | Fix 3× raw `DB::Open` pointer API | `Storage.cpp`, `DBRecordArray.cpp` | Small | Required for v11 |
 | 5a | HyperClockCache | `Storage.cpp` | Small | v10.7+ |
 | 5b | `format_version = 7` | `Storage.cpp` | Trivial | v10.4+ |

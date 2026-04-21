@@ -63,7 +63,7 @@ if [ -e "$topdir"/contrib/build/linux/rocksdb.patch ]; then
 fi
 
 info "Building librocksdb.a ..."
-USE_RTTI=1 PORTABLE=1 DEBUG_LEVEL=0 make static_lib -j4 V=1 || fail "Failed to build librocksdb.a"
+USE_RTTI=1 PORTABLE=1 DEBUG_LEVEL=0 DISABLE_WARNING_AS_ERROR=1 make static_lib -j4 V=1 || fail "Failed to build librocksdb.a"
 
 info "Stripping librocksdb.a ..."
 [ -e librocksdb.a ] || fail "Expected build product librocksdb.a missing!"

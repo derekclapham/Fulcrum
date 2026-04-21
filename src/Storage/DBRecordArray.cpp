@@ -509,13 +509,11 @@ TEST_CASE(gen_hashes) {
 
 TEST_CASE(open_db) {
     TEST_CHECK(tmpDir.isValid());
-    rocksdb::DB *dbptr{};
     rocksdb::Options opts;
     opts.create_if_missing = true;
     opts.merge_operator.reset(new StorageDetail::ConcatOperator);
-    auto st = rocksdb::DB::Open(opts, tmpDir.path().toStdString(), &dbptr);
+    auto st = rocksdb::DB::Open(opts, tmpDir.path().toStdString(), &db);
     TEST_CHECK_MESSAGE(st.ok(), st.ToString());
-    db.reset(dbptr);
     TEST_CHECK(db != nullptr);
     if (!db) throw Exception("DB pointer is null! Cannot proceed!");
     cf = db->DefaultColumnFamily();
