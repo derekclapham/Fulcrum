@@ -746,12 +746,20 @@ This checklist is the build order for the first production implementation.
 ### A. Lock Goals and Gates
 
 - [ ] Define numeric SLOs for:
-  - `time_to_phase_a_ready_seconds`
-  - `time_to_first_wallet_usable_seconds`
-  - `time_to_phase_b_ready_seconds`
-  - `time_to_full_ready_seconds`
-- [ ] Define regression budgets for CPU, memory, write stall time, and p95 query latency.
-- [ ] Define ship blockers (must-pass conditions) for correctness and performance.
+  - `time_to_phase_a_ready_seconds <= 21600` (6h)
+  - `time_to_first_wallet_usable_seconds <= 43200` (12h, `PHASE_B_PARTIAL`)
+  - `time_to_phase_b_ready_seconds <= 259200` (72h)
+  - `time_to_full_ready_seconds <= 604800` (7d)
+- [ ] Define regression budgets:
+  - p95 query latency under Phase D defaults: `<= +10%` vs strict baseline
+  - memory over configured phase budget: `<= +5%`
+  - compaction stall time share: `<= 15%` during B and `<= 8%` during C/D
+  - restart recovery from crash (any phase): `<= 600s` (10 min)
+- [ ] Define ship blockers (must-pass conditions):
+  - any Phase C correctness invariant failure
+  - readiness monotonicity break after restart
+  - `PHASE_A_READY` slower than strict baseline by more than `10%`
+  - foreground latency regression under Phase D defaults greater than `10%`
 
 ### B. Readiness Contract Finalization
 
@@ -837,4 +845,3 @@ This checklist is the build order for the first production implementation.
 - [ ] Full wallet-correct readiness reached (`PHASE_C_READY`) with invariant parity.
 - [ ] No correctness regressions vs strict mode.
 - [ ] No unacceptable foreground latency regression with Phase D enabled under defaults.
-
