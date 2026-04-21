@@ -418,11 +418,9 @@ QString ServerBase::progressiveReadinessToString(const ProgressiveReadiness read
 
 ServerBase::ProgressiveReadiness ServerBase::currentProgressiveReadiness() const
 {
-    // NOTE: the current implementation only has durable A/B markers.
-    // We conservatively map PHASE_B_READY to PHASE_C_READY here because the legacy controller flips PHASE_B_READY
-    // only once it reaches the normal steady-state path.
+    // Progressive readiness is now interpreted directly from durable phase markers.
     if (storage->isPhaseBReady())
-        return ProgressiveReadiness::PhaseCReady;
+        return ProgressiveReadiness::PhaseBReady;
     if (storage->isPhaseAReady())
         return ProgressiveReadiness::PhaseAReady;
     return ProgressiveReadiness::Bootstrap;

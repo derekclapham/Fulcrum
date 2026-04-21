@@ -278,6 +278,13 @@ private:
     QVariantMap phaseAManifestSnapshot() const;
     std::optional<unsigned> phaseAManifestCheckpointHeight() const;
     std::optional<unsigned> recoverPhaseACheckpointFromSegments();
+    QString phaseBManifestPath() const;
+    std::optional<unsigned> phaseBManifestCheckpointHeight() const;
+    void persistPhaseBManifest(const QString &state, std::optional<unsigned> checkpointHeight,
+                               bool phaseBReady, std::optional<quint64> framesProcessed = std::nullopt,
+                               std::optional<quint64> txHashesSeen = std::nullopt, bool forceWrite = false);
+    std::optional<unsigned> recoverPhaseBCheckpointFromSegments(quint64 *framesProcessedOut = nullptr,
+                                                                quint64 *txHashesSeenOut = nullptr);
     bool shouldUseProgressivePhaseAFastPath() const;
     bool isProgressivePhaseACaughtUpTo(int daemonTipHeight) const;
     mutable std::mutex phaseAManifestMut;

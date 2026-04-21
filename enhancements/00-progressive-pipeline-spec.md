@@ -870,6 +870,11 @@ This checklist is the build order for the first production implementation.
 
 ### F. Phase B Implementation (History Build)
 
+- [x] Add Phase B startup bootstrap scaffolding:
+  - [x] persist a dedicated `phase_b_manifest.json` with `phase_b_checkpoint_height` + progress counters
+  - [x] recover/reconcile Phase B checkpoint deterministically from durable Phase A shard segments on startup
+  - [x] add startup logging for Phase B recovery scan/progress/summary
+  - [x] stop legacy auto-flip of `PHASE_B_READY` in the generic `State::End` path so Phase B owns readiness semantics
 - [ ] Implement shard partitioning and external-sort run generation.
 - [ ] Implement k-way merge and bulk DB ingest path.
 - [ ] Implement compaction-aware adaptive throttle loop.

@@ -61,12 +61,16 @@
 namespace {
 constexpr int kPhaseManifestSchemaVersion = 1;
 const QString kPhaseManifestFileName = QStringLiteral("phase_manifest.json");
+const QString kPhaseBManifestFileName = QStringLiteral("phase_b_manifest.json");
 const QString kPhaseASegmentDirName = QStringLiteral("phase_a_segments");
 const QString kPhaseASegmentFilePattern = QStringLiteral("segment-*.paseg");
 const QString kPhaseAShardFilePattern = QStringLiteral("segment-shard-*.paseg");
 const QString kPhaseManifestStateBootstrap = QStringLiteral("BOOTSTRAP");
 const QString kPhaseManifestStateRunning = QStringLiteral("A_RUNNING");
 const QString kPhaseManifestStateReady = QStringLiteral("PHASE_A_READY");
+const QString kPhaseManifestStateBBootstrap = QStringLiteral("B_BOOTSTRAP");
+const QString kPhaseManifestStateBRunning = QStringLiteral("B_RUNNING");
+const QString kPhaseManifestStateBReady = QStringLiteral("PHASE_B_READY");
 constexpr unsigned kPhaseManifestCheckpointInterval = 1000;
 constexpr quint32 kPhaseAFrameMagic = 0x50414631u; // "PAF1"
 constexpr quint32 kPhaseAFrameVersion = 1u;
@@ -250,8 +254,14 @@ struct PhaseAFrameRecoverStats {
 using PhaseARecoverProgressFn = std::function<void(const QString &path, quint64 doneBytes, quint64 totalBytes,
                                                     quint64 validFrames)>;
 using PhaseARecoverAbortFn = std::function<bool()>;
+using PhaseARecoverFrameMetaFn = std::function<void(unsigned height, quint32 nTx)>;
 
-std::optional<unsigned> parsePhaseAFrameHeight(const QByteArray &payload)
+struct PhaseAFrameMeta {
+    unsigned height = 0u;
+    quint32 nTx = 0u;
+};
+
+std::optional<PhaseAFrameMeta> parsePhaseAFrameMeta(const QByteArray &payload)
 {
     if (payload.size() < int(sizeof(quint32) + sizeof(quint64)))
         return std::nullopt;
@@ -262,12 +272,26 @@ std::optional<unsigned> parsePhaseAFrameHeight(const QByteArray &payload)
     ps >> payloadVersion >> height;
     if (payloadVersion != kPhaseAFrameVersion || height > std::numeric_limits<unsigned>::max())
         return std::nullopt;
-    return unsigned(height);
+    PhaseAFrameMeta out;
+    out.height = unsigned(height);
+
+    // Legacy/minimal test payloads may contain only version+height, so parse nTx only when available.
+    constexpr int kNeedForTxCount = int(sizeof(quint32) + sizeof(quint64)
+                                        + sizeof(quint64) + sizeof(quint64) + sizeof(quint32));
+    if (payload.size() >= kNeedForTxCount) {
+        quint64 sizeBytes = 0, estSizeBytes = 0;
+        quint32 nTx = 0;
+        ps >> sizeBytes >> estSizeBytes >> nTx;
+        if (ps.status() == QDataStream::Ok)
+            out.nTx = nTx;
+    }
+    return out;
 }
 
 PhaseAFrameRecoverStats recoverPhaseAFrameFile(const QString &path, std::vector<unsigned> *heightsOut = nullptr,
                                                const PhaseARecoverProgressFn &progressFn = {},
-                                               const PhaseARecoverAbortFn &abortFn = {})
+                                               const PhaseARecoverAbortFn &abortFn = {},
+                                               const PhaseARecoverFrameMetaFn &frameMetaFn = {})
 {
     PhaseAFrameRecoverStats stats;
     QFile file(path);
@@ -310,10 +334,13 @@ PhaseAFrameRecoverStats recoverPhaseAFrameFile(const QString &path, std::vector<
             break;
         if (crc32_ieee(payload.constData(), payload.size()) != payloadCrc)
             break;
-        if (const auto height = parsePhaseAFrameHeight(payload); !height.has_value())
+        const auto meta = parsePhaseAFrameMeta(payload);
+        if (!meta.has_value())
             break;
-        else if (heightsOut)
-            heightsOut->push_back(*height);
+        if (heightsOut)
+            heightsOut->push_back(meta->height);
+        if (frameMetaFn)
+            frameMetaFn(meta->height, meta->nTx);
         validEnd += frameHeaderSize + qint64(payloadSize);
         ++stats.validFrames;
 
@@ -366,6 +393,11 @@ QString Controller::phaseAManifestPath() const
     return options->datadir + QDir::separator() + kPhaseManifestFileName;
 }
 
+QString Controller::phaseBManifestPath() const
+{
+    return options->datadir + QDir::separator() + kPhaseBManifestFileName;
+}
+
 QVariantMap Controller::phaseAManifestSnapshot() const
 {
     std::lock_guard g(phaseAManifestMut);
@@ -381,6 +413,70 @@ std::optional<unsigned> Controller::phaseAManifestCheckpointHeight() const
     if (!ok)
         return std::nullopt;
     return unsigned(std::min<qulonglong>(cp, std::numeric_limits<unsigned>::max()));
+}
+
+std::optional<unsigned> Controller::phaseBManifestCheckpointHeight() const
+{
+    QFile file(phaseBManifestPath());
+    if (!file.exists() || !file.open(QIODevice::ReadOnly))
+        return std::nullopt;
+    QJsonParseError err;
+    const auto doc = QJsonDocument::fromJson(file.readAll(), &err);
+    if (err.error != QJsonParseError::NoError || !doc.isObject())
+        return std::nullopt;
+    const auto val = doc.object().toVariantMap().value("phase_b_checkpoint_height");
+    bool ok = false;
+    const auto cp = val.toULongLong(&ok);
+    if (!ok)
+        return std::nullopt;
+    return unsigned(std::min<qulonglong>(cp, std::numeric_limits<unsigned>::max()));
+}
+
+void Controller::persistPhaseBManifest(const QString &state, const std::optional<unsigned> checkpointHeight,
+                                       const bool phaseBReady, const std::optional<quint64> framesProcessed,
+                                       const std::optional<quint64> txHashesSeen, const bool forceWrite)
+{
+    QVariantMap existing;
+    {
+        QFile file(phaseBManifestPath());
+        if (file.exists() && file.open(QIODevice::ReadOnly)) {
+            QJsonParseError err;
+            const auto doc = QJsonDocument::fromJson(file.readAll(), &err);
+            if (err.error == QJsonParseError::NoError && doc.isObject())
+                existing = doc.toVariant().toMap();
+        }
+    }
+
+    QVariantMap toWrite = existing;
+    toWrite["schema_version"] = kPhaseManifestSchemaVersion;
+    toWrite["phase"] = "B";
+    toWrite["state"] = state;
+    toWrite["phase_b_ready"] = phaseBReady;
+    if (checkpointHeight.has_value())
+        toWrite["phase_b_checkpoint_height"] = qulonglong(*checkpointHeight);
+    if (framesProcessed.has_value())
+        toWrite["phase_b_frames_processed"] = qulonglong(*framesProcessed);
+    if (txHashesSeen.has_value())
+        toWrite["phase_b_txhashes_seen"] = qulonglong(*txHashesSeen);
+    if (storage) {
+        const auto tip = storage->latestTip().first;
+        if (tip >= 0)
+            toWrite["storage_tip_height"] = qlonglong(tip);
+    }
+    toWrite["updated_at_utc"] = QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
+
+    if (!forceWrite && existing == toWrite)
+        return;
+
+    QSaveFile sf(phaseBManifestPath());
+    if (!sf.open(QIODevice::WriteOnly | QIODevice::Text)) {
+        Warning() << "Unable to open Phase B manifest for writing: " << sf.fileName() << ": " << sf.errorString();
+        return;
+    }
+    const auto json = QJsonDocument::fromVariant(toWrite).toJson(QJsonDocument::Indented);
+    if (sf.write(json) != json.size() || !sf.commit()) {
+        Warning() << "Unable to persist Phase B manifest: " << sf.fileName() << ": " << sf.errorString();
+    }
 }
 
 Controller::PhaseARecoveryCheckpointSummary
@@ -563,6 +659,148 @@ std::optional<unsigned> Controller::recoverPhaseACheckpointFromSegments()
     if (summary.firstGapHeight.has_value() && summary.maxRecoveredHeight.has_value()
         && *summary.maxRecoveredHeight > *summary.checkpoint) {
         Log() << "Phase A recovery: non-contiguous capture detected (gap starts at height "
+              << *summary.firstGapHeight << ", max_recovered_height=" << *summary.maxRecoveredHeight
+              << "). Resuming from last contiguous checkpoint for correctness.";
+    }
+    return summary.checkpoint;
+}
+
+std::optional<unsigned> Controller::recoverPhaseBCheckpointFromSegments(quint64 *framesProcessedOut,
+                                                                        quint64 *txHashesSeenOut)
+{
+    if (!storage || storage->isPhaseBReady() || !storage->isPhaseAReady())
+        return std::nullopt;
+    if (stopFlag)
+        return std::nullopt;
+
+    QDir segDir(phaseASegmentDirPath());
+    if (!segDir.exists())
+        return std::nullopt;
+
+    QStringList files = segDir.entryList({kPhaseASegmentFilePattern, kPhaseAShardFilePattern}, QDir::Files, QDir::Name);
+    files.removeDuplicates();
+    if (files.isEmpty())
+        return std::nullopt;
+
+    const auto fmtBytes = [](const quint64 b) {
+        const auto [v, unit] = Util::ScaleBytes(b, "B");
+        return QString("%1 %2").arg(QString::number(v, 'f', v < 10.0 ? 2 : 1), unit);
+    };
+
+    quint64 totalInputBytes = 0;
+    for (const auto &fileName : files) {
+        const QFileInfo fi(segDir.filePath(fileName));
+        if (fi.exists() && fi.isFile())
+            totalInputBytes += quint64(std::max<qint64>(0, fi.size()));
+    }
+    Log() << "Phase B recovery: scanning " << qulonglong(files.size())
+          << " Phase A capture files (" << fmtBytes(totalInputBytes) << ") to reconstruct B checkpoint ...";
+
+    std::vector<unsigned> heights;
+    heights.reserve(1u << 18);
+    quint64 totalFrames = 0, totalBytes = 0, txHashesSeen = 0;
+    size_t truncatedFiles = 0, failedFiles = 0;
+    quint64 completedInputBytes = 0;
+    const double recoveryStartTs = Util::getTimeSecs();
+    double lastOverallProgressTs = recoveryStartTs;
+    int lastOverallPctBucket = -1;
+
+    for (int idx = 0; idx < files.size(); ++idx) {
+        if (stopFlag) {
+            Log() << "Phase B recovery: abort requested during startup scan";
+            return std::nullopt;
+        }
+        const auto &fileName = files.at(idx);
+        const auto path = segDir.filePath(fileName);
+        const QFileInfo fi(path);
+        const quint64 fileSize = quint64(std::max<qint64>(0, fi.size()));
+        Log() << "Phase B recovery: [" << (idx + 1) << "/" << files.size() << "] scanning "
+              << fileName << " (" << fmtBytes(fileSize) << ") ...";
+
+        auto progressCb = [&](const QString &, const quint64 doneBytes, const quint64 totalBytesInFile, const quint64) {
+            if (!totalInputBytes)
+                return;
+            const quint64 overallDone = std::min(totalInputBytes, completedInputBytes + std::min(doneBytes, totalBytesInFile));
+            const double pct = (double(overallDone) * 100.0) / double(totalInputBytes);
+            const int pctBucket = int(pct);
+            const double now = Util::getTimeSecs();
+            if ((now - lastOverallProgressTs) < 2.0 && pctBucket == lastOverallPctBucket)
+                return;
+            lastOverallProgressTs = now;
+            lastOverallPctBucket = pctBucket;
+            const double elapsed = std::max(0.001, now - recoveryStartTs);
+            const double remainingFrac = std::max(0.0, 100.0 - pct) / std::max(0.1, pct);
+            const double etaSecs = elapsed * remainingFrac;
+            Log() << "Phase B recovery progress: " << QString::number(pct, 'f', 1) << "% ("
+                  << fmtBytes(overallDone) << "/" << fmtBytes(totalInputBytes)
+                  << "), ETA ~" << QString::number(etaSecs, 'f', etaSecs < 120.0 ? 0 : 1) << "s";
+        };
+
+        auto frameMetaCb = [&](const unsigned, const quint32 nTx) {
+            txHashesSeen += quint64(nTx);
+        };
+
+        const auto stats = recoverPhaseAFrameFile(path, &heights, progressCb, [this] { return stopFlag.load(); }, frameMetaCb);
+        if (stats.aborted || stopFlag) {
+            Log() << "Phase B recovery: cancelled while scanning " << fileName;
+            return std::nullopt;
+        }
+        if (!stats.ok) {
+            ++failedFiles;
+            Warning() << "Phase B recovery: failed file " << fileName;
+            completedInputBytes += fileSize;
+            continue;
+        }
+        if (stats.truncated)
+            ++truncatedFiles;
+        totalFrames += stats.validFrames;
+        totalBytes += stats.validBytes;
+        completedInputBytes += fileSize;
+        Log() << "Phase B recovery: completed " << fileName
+              << ", valid_frames=" << qulonglong(stats.validFrames)
+              << ", valid_bytes=" << fmtBytes(stats.validBytes)
+              << (stats.truncated ? ", tail_truncated=1" : ", tail_truncated=0");
+    }
+
+    if (heights.empty())
+        return std::nullopt;
+
+    constexpr unsigned baseFloor = 0u;
+    const auto summary = computePhaseARecoveryCheckpoint(heights, baseFloor);
+    auto reversed = heights;
+    std::reverse(reversed.begin(), reversed.end());
+    const auto summaryReversed = computePhaseARecoveryCheckpoint(std::move(reversed), baseFloor);
+    if (summary.checkpoint != summaryReversed.checkpoint
+        || summary.firstGapHeight != summaryReversed.firstGapHeight
+        || summary.maxRecoveredHeight != summaryReversed.maxRecoveredHeight
+        || summary.uniqueHeights != summaryReversed.uniqueHeights
+        || summary.duplicateHeights != summaryReversed.duplicateHeights) {
+        Warning() << "Phase B recovery determinism check failed: checkpoint summaries differ across equivalent inputs";
+    }
+
+    Log() << "Phase B recovery scan: files=" << qulonglong(files.size())
+          << ", failed=" << qulonglong(failedFiles)
+          << ", truncated=" << qulonglong(truncatedFiles)
+          << ", frames=" << qulonglong(totalFrames)
+          << ", bytes=" << qulonglong(totalBytes)
+          << ", base_floor=" << baseFloor
+          << ", unique_heights=" << qulonglong(summary.uniqueHeights)
+          << ", duplicate_heights=" << qulonglong(summary.duplicateHeights)
+          << ", tx_hashes_seen=" << qulonglong(txHashesSeen)
+          << ", recovered_checkpoint=" << (summary.checkpoint.has_value() ? QString::number(*summary.checkpoint)
+                                                                           : QStringLiteral("<none>"));
+
+    if (framesProcessedOut)
+        *framesProcessedOut = totalFrames;
+    if (txHashesSeenOut)
+        *txHashesSeenOut = txHashesSeen;
+
+    if (!summary.checkpoint.has_value())
+        return std::nullopt;
+
+    if (summary.firstGapHeight.has_value() && summary.maxRecoveredHeight.has_value()
+        && *summary.maxRecoveredHeight > *summary.checkpoint) {
+        Log() << "Phase B recovery: non-contiguous capture detected (gap starts at height "
               << *summary.firstGapHeight << ", max_recovered_height=" << *summary.maxRecoveredHeight
               << "). Resuming from last contiguous checkpoint for correctness.";
     }
@@ -1206,9 +1444,35 @@ void Controller::startup()
     }
     persistPhaseAManifest(startupState, startupCheckpoint, phaseAReady, true);
 
+    const bool phaseBReady = storage->isPhaseBReady();
+    if (options->progressiveBootMode == Options::ProgressiveBootMode::Progressive) {
+        if (phaseAReady && !phaseBReady) {
+            quint64 phaseBFrames = 0, phaseBTxHashes = 0;
+            if (const auto recoveredBCp = recoverPhaseBCheckpointFromSegments(&phaseBFrames, &phaseBTxHashes);
+                recoveredBCp.has_value()) {
+                const auto priorCp = phaseBManifestCheckpointHeight();
+                if (!priorCp.has_value() || *priorCp != *recoveredBCp) {
+                    Log() << "Phase B checkpoint reconciled from segment replay: "
+                          << (priorCp.has_value() ? QString::number(*priorCp) : QStringLiteral("<none>"))
+                          << " -> " << *recoveredBCp;
+                }
+                persistPhaseBManifest(kPhaseManifestStateBRunning, *recoveredBCp, false,
+                                      phaseBFrames, phaseBTxHashes, true);
+            } else {
+                persistPhaseBManifest(kPhaseManifestStateBBootstrap, phaseBManifestCheckpointHeight(),
+                                      false, std::nullopt, std::nullopt, true);
+            }
+        } else if (phaseBReady) {
+            const auto tip = storage->latestTip().first;
+            persistPhaseBManifest(kPhaseManifestStateBReady,
+                                  tip >= 0 ? std::make_optional<unsigned>(unsigned(tip)) : std::nullopt,
+                                  true, std::nullopt, std::nullopt, true);
+        }
+    }
+
     Log() << "Progressive boot mode: " << options->progressiveBootModeString()
           << ", PHASE_A_READY=" << storage->isPhaseAReady()
-          << ", PHASE_B_READY=" << storage->isPhaseBReady();
+          << ", PHASE_B_READY=" << phaseBReady;
 
     // check that the coin from DB is known and supported
     {
@@ -2693,12 +2957,7 @@ void Controller::process(bool beSilentIfUpToDate)
         emit synchFailure();
     } else if (sm->state == State::End) {
         resetPhaseAFastCapture();
-        // Marker for "Phase B" readiness: only set when strict indexed tip is actually caught up.
-        if (!storage->isPhaseBReady()) {
-            const auto strictTip = storage->latestTip().first;
-            if (strictTip >= sm->ht)
-                storage->setPhaseBReady(true);
-        }
+        // NOTE: progressive Phase B now owns PHASE_B_READY semantics; do not auto-flip the marker here.
 
         if (!sm->mostRecentZmqHashBlockNotif.isEmpty()) {
             if (sm->mostRecentZmqHashBlockNotif != storage->latestTip().second) {
