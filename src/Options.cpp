@@ -236,6 +236,8 @@ QVariantMap Options::toMap() const
     m["phase_b_merge_enable"] = phaseBMergeEnable;
     // phase_b_ingest_batch_records
     m["phase_b_ingest_batch_records"] = phaseBIngestBatchRecords;
+    // phase_b_compaction_throttle
+    m["phase_b_compaction_throttle"] = phaseBCompactionThrottle;
 
     return m;
 }

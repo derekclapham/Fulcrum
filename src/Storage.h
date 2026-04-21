@@ -436,6 +436,14 @@ public:
     /// Returns true on successful DB write (or no-op empty input), false on failure.
     bool ingestPhaseBTxHashHeightBatch(const std::vector<PhaseBTxHashHeightRecord> &records,
                                        quint64 *rowsWrittenOut = nullptr, QString *errorOut = nullptr);
+    struct PhaseBCompactionStats {
+        quint64 pendingCompactionBytes = 0;
+        quint64 level0Files = 0;
+        bool memtableFlushPending = false;
+        bool writeStopped = false;
+    };
+    /// Read-only compaction-pressure snapshot for adaptive Phase B ingest throttling.
+    PhaseBCompactionStats phaseBCompactionStats() const;
 
 signals:
     /// Emitted as one of the last things in startup(), after the DB has been fully opened and is ready to go.

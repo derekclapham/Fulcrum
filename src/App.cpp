@@ -1854,6 +1854,17 @@ void App::parseArgs()
         Util::AsyncOnObject(this, [val] { DebugM("config: phase_b_ingest_batch_records = ", val); });
     }
 
+    // conf: phase_b_compaction_throttle
+    if (conf.hasValue("phase_b_compaction_throttle")) {
+        bool ok{};
+        const int val = conf.intValue("phase_b_compaction_throttle", int(Options::defaultPhaseBCompactionThrottle), &ok);
+        if (!ok || val < 0 || !Options::isPhaseBCompactionThrottleInRange(unsigned(val)))
+            throw BadArgs(QString("phase_b_compaction_throttle: bad value. Specify an integer in [%1, %2]")
+                          .arg(Options::phaseBCompactionThrottleMin).arg(Options::phaseBCompactionThrottleMax));
+        options->phaseBCompactionThrottle = unsigned(val);
+        Util::AsyncOnObject(this, [val] { DebugM("config: phase_b_compaction_throttle = ", val); });
+    }
+
     // CLI: --db-upgrade
     if (parser.isSet("db-upgrade")) {
         options->db.doUpgrade = true;

@@ -47,6 +47,7 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <functional>
@@ -58,6 +59,7 @@
 #include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <thread>
 #include <tuple>
 #include <type_traits>
 #include <unordered_set>
@@ -1278,8 +1280,40 @@ bool Controller::runPhaseBBulkIngest(std::optional<unsigned> *checkpointOut,
 
     const size_t batchTargetRecords = std::max<size_t>(
         1u, options ? size_t(options->phaseBIngestBatchRecords) : size_t(Options::defaultPhaseBIngestBatchRecords));
+    const unsigned compactionThrottle = options ? options->phaseBCompactionThrottle
+                                                 : Options::defaultPhaseBCompactionThrottle;
+    size_t effectiveBatchTarget = batchTargetRecords;
+    quint64 throttleEvents = 0u;
     std::vector<Storage::PhaseBTxHashHeightRecord> batch;
     batch.reserve(batchTargetRecords);
+
+    const auto applyCompactionThrottle = [&]() {
+        if (!compactionThrottle)
+            return;
+        const auto s = storage->phaseBCompactionStats();
+        const quint64 pendingMiB = s.pendingCompactionBytes / (1024ull * 1024ull);
+        const quint64 highPendingMiB = quint64(512u) * quint64(std::max(1u, compactionThrottle));
+        const quint64 medPendingMiB = highPendingMiB / 2ull;
+        unsigned sleepMsec = 0u;
+        if (s.writeStopped) {
+            sleepMsec = std::min(500u, 40u + compactionThrottle * 40u);
+            effectiveBatchTarget = std::max<size_t>(1000u, effectiveBatchTarget / 2u);
+        } else if (s.memtableFlushPending || s.level0Files >= quint64(8u + compactionThrottle)) {
+            sleepMsec = std::min(300u, 15u + compactionThrottle * 20u);
+            effectiveBatchTarget = std::max<size_t>(1000u, effectiveBatchTarget * 2u / 3u);
+        } else if (pendingMiB >= highPendingMiB) {
+            sleepMsec = std::min(220u, 10u + compactionThrottle * 12u);
+            effectiveBatchTarget = std::max<size_t>(1000u, effectiveBatchTarget * 3u / 4u);
+        } else if (pendingMiB >= medPendingMiB) {
+            sleepMsec = std::min(120u, 5u + compactionThrottle * 6u);
+        } else if (effectiveBatchTarget < batchTargetRecords) {
+            effectiveBatchTarget = std::min(batchTargetRecords, effectiveBatchTarget + std::max<size_t>(1000u, batchTargetRecords / 10u));
+        }
+        if (sleepMsec) {
+            ++throttleEvents;
+            std::this_thread::sleep_for(std::chrono::milliseconds(sleepMsec));
+        }
+    };
 
     const auto flushBatch = [&]() -> bool {
         if (batch.empty())
@@ -1293,12 +1327,14 @@ bool Controller::runPhaseBBulkIngest(std::optional<unsigned> *checkpointOut,
         }
         totalIngestedRecords += wrote;
         batch.clear();
+        applyCompactionThrottle();
         return true;
     };
 
     Log() << "Phase B bulk ingest: ingesting merged shard outputs into RocksDB "
           << "(files=" << qulonglong(mergedFiles.size())
-          << ", batch_records=" << qulonglong(batchTargetRecords) << ")";
+          << ", batch_records=" << qulonglong(batchTargetRecords)
+          << ", compaction_throttle=" << compactionThrottle << ")";
 
     for (const auto &fi : mergedFiles) {
         if (stopFlag) {
@@ -1335,7 +1371,7 @@ bool Controller::runPhaseBBulkIngest(std::optional<unsigned> *checkpointOut,
             row.txHash = QByteArray(rec.txhash.data(), int(rec.txhash.size()));
             batch.push_back(std::move(row));
             ++shardRows;
-            if (batch.size() >= batchTargetRecords && !flushBatch())
+            if (batch.size() >= effectiveBatchTarget && !flushBatch())
                 return false;
             if (!reader.advance()) {
                 Warning() << "Phase B bulk ingest: corrupt/short merged input while reading shard "
@@ -1366,6 +1402,7 @@ bool Controller::runPhaseBBulkIngest(std::optional<unsigned> *checkpointOut,
 
     Log() << "Phase B bulk ingest complete: ingested_files=" << qulonglong(totalIngestedFiles)
           << ", ingested_records=" << qulonglong(totalIngestedRecords)
+          << ", throttle_events=" << qulonglong(throttleEvents)
           << ", checkpoint=" << (effectiveCheckpoint.has_value() ? QString::number(*effectiveCheckpoint)
                                                                  : QStringLiteral("<none>"));
     return true;

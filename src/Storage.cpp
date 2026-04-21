@@ -4329,6 +4329,24 @@ bool Storage::ingestPhaseBTxHashHeightBatch(const std::vector<PhaseBTxHashHeight
     }
 }
 
+Storage::PhaseBCompactionStats Storage::phaseBCompactionStats() const
+{
+    PhaseBCompactionStats out;
+    if (!p->db.get())
+        return out;
+    uint64_t v = 0;
+    if (p->db->GetIntProperty(rocksdb::DB::Properties::kEstimatePendingCompactionBytes, &v))
+        out.pendingCompactionBytes = quint64(v);
+    const auto l0Prop = rocksdb::DB::Properties::kNumFilesAtLevelPrefix + "0";
+    if (p->db->GetIntProperty(l0Prop, &v))
+        out.level0Files = quint64(v);
+    if (p->db->GetIntProperty(rocksdb::DB::Properties::kMemTableFlushPending, &v))
+        out.memtableFlushPending = bool(v);
+    if (p->db->GetIntProperty(rocksdb::DB::Properties::kIsWriteStopped, &v))
+        out.writeStopped = bool(v);
+    return out;
+}
+
 bool Storage::isPhaseAReady() const
 {
     if (!p->db.meta) return false;

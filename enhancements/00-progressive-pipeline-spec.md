@@ -887,7 +887,10 @@ This checklist is the build order for the first production implementation.
   - [x] ingest merged shard records in large batches into RocksDB (`phase_b_txh:*` keys in Meta CF for initial pipeline cut)
   - [x] persist durable ingest progress in `phase_b_ingest_manifest.json` with per-shard completion markers
   - [x] wire startup ingest attempt in progressive mode after merge
-- [ ] Implement compaction-aware adaptive throttle loop.
+- [x] Implement compaction-aware adaptive throttle loop.
+  - [x] Phase B ingest now samples RocksDB compaction pressure (`pending_compaction_bytes`, L0 files, flush/write-stop flags)
+  - [x] adaptive sleep + dynamic batch target reduction/growth is applied during ingest flush cycles
+  - [x] startup logs now include throttle setting and total throttle events
 - [x] Implement initial per-shard durable progress markers and resume for merge stage.
   - [x] persist shard completion journal in `phase_b_merge_manifest.json`
   - [x] skip/reuse already merged shard outputs on restart when manifest entries are valid
@@ -924,6 +927,7 @@ This checklist is the build order for the first production implementation.
     - `phase_b_run_flush_records`
     - `phase_b_merge_enable`
     - `phase_b_ingest_batch_records`
+    - `phase_b_compaction_throttle`
 - [x] Surface readiness in startup and stats:
   - startup log includes mode + `PHASE_A_READY`/`PHASE_B_READY`
   - `/stats` includes `Controller.Progressive Boot` map

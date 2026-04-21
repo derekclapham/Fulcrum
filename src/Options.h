@@ -451,6 +451,16 @@ public:
         return n >= phaseBIngestBatchRecordsMin && n <= phaseBIngestBatchRecordsMax;
     }
     unsigned phaseBIngestBatchRecords = defaultPhaseBIngestBatchRecords;
+
+    // config: phase_b_compaction_throttle
+    // Adaptive compaction throttle aggressiveness for Phase B ingest. 0 disables adaptive throttling.
+    static constexpr unsigned defaultPhaseBCompactionThrottle = 5,
+                              phaseBCompactionThrottleMin = 0,
+                              phaseBCompactionThrottleMax = 10;
+    static constexpr bool isPhaseBCompactionThrottleInRange(unsigned n) {
+        return n >= phaseBCompactionThrottleMin && n <= phaseBCompactionThrottleMax;
+    }
+    unsigned phaseBCompactionThrottle = defaultPhaseBCompactionThrottle;
 };
 
 /// A class encapsulating a simple read-only config file format.  The format is similar to the bitcoin.conf format
