@@ -268,6 +268,37 @@ TEST_CASE(frame_recovery_stops_at_crc_corruption) {
     TEST_CHECK_EQUAL(res.recoveredHeights.back(), 202u);
 };
 
+TEST_CASE(multiple_interrupted_tails_before_restart_recover_to_last_valid_prefix) {
+    QTemporaryDir tmp;
+    TEST_CHECK(tmp.isValid());
+    const auto filePath = QDir(tmp.path()).filePath(QStringLiteral("segment-000001.paseg"));
+
+    appendFrames(filePath, makeRange(1200u, 1210u));
+    appendTruncatedFrameTail(filePath, 1211u, 5);
+
+    // Simulate additional interrupted writes after the first partial tail without a clean restart.
+    QFile f(filePath);
+    TEST_CHECK(f.open(QIODevice::ReadWrite | QIODevice::Append));
+    const QByteArray junk("crash-junk", 10);
+    TEST_CHECK(f.write(junk) == junk.size());
+    const auto nextFrame = Controller::buildPhaseATestFrame(1212u);
+    TEST_CHECK(f.write(nextFrame.constData(), std::min(9, int(nextFrame.size()) - 1)) > 0);
+    f.close();
+
+    const auto first = Controller::recoverPhaseAFrameFileForTest(filePath);
+    TEST_CHECK(first.ok);
+    TEST_CHECK(first.truncated);
+    TEST_CHECK_EQUAL(first.validFrames, quint64(11));
+    TEST_CHECK_EQUAL(first.recoveredHeights.size(), size_t(11));
+    TEST_CHECK_EQUAL(first.recoveredHeights.front(), 1200u);
+    TEST_CHECK_EQUAL(first.recoveredHeights.back(), 1210u);
+
+    const auto second = Controller::recoverPhaseAFrameFileForTest(filePath);
+    TEST_CHECK(second.ok);
+    TEST_CHECK(!second.truncated);
+    TEST_CHECK_EQUAL(second.recoveredHeights, first.recoveredHeights);
+};
+
 TEST_CASE(restart_recovery_keeps_checkpoint_stable_after_truncation) {
     QTemporaryDir tmp;
     TEST_CHECK(tmp.isValid());

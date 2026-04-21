@@ -855,6 +855,7 @@ This checklist is the build order for the first production implementation.
   - [x] fault-injection test matrix added for replay/truncation behavior:
     - partial-tail crash truncation (idempotent on second restart),
     - CRC corruption truncation boundary,
+    - repeated interrupted-tail writes before restart still recover to the same durable frame prefix,
     - multi-segment restart checkpoint stability,
     - mixed shard-generation overlap with deliberate gap (no unsafe fast-forward),
     - randomized multi-file corruption/tail profile with restart idempotence assertions,
