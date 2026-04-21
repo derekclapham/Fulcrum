@@ -419,6 +419,8 @@ QString ServerBase::progressiveReadinessToString(const ProgressiveReadiness read
 ServerBase::ProgressiveReadiness ServerBase::currentProgressiveReadiness() const
 {
     // Progressive readiness is now interpreted directly from durable phase markers.
+    if (storage->isPhaseCReady())
+        return ProgressiveReadiness::PhaseCReady;
     if (storage->isPhaseBReady())
         return ProgressiveReadiness::PhaseBReady;
     if (storage->isPhaseAReady())
@@ -441,8 +443,35 @@ ServerBase::ProgressiveReadiness ServerBase::requiredReadinessForMethod(QStringV
     using PR = ProgressiveReadiness;
     if (method.startsWith(u"server."))
         return PR::Bootstrap;
-    // Minimal progressive contract for Phase A completion:
-    // before PHASE_A_READY only lightweight server.* methods are available.
+
+    // Phase C wallet-correctness methods.
+    if (method == u"blockchain.scripthash.get_balance"
+        || method == u"blockchain.scripthash.listunspent"
+        || method == u"blockchain.address.get_balance"
+        || method == u"blockchain.address.listunspent"
+        || method == u"blockchain.utxo.get_info"
+        || method.startsWith(u"blockchain.rpa.")
+        || method.startsWith(u"blockchain.reusable.")) {
+        return PR::PhaseCReady;
+    }
+
+    // Phase B history/status/subscription methods.
+    if (method == u"blockchain.scripthash.get_history"
+        || method == u"blockchain.scripthash.get_status"
+        || method == u"blockchain.scripthash.subscribe"
+        || method == u"blockchain.scripthash.unsubscribe"
+        || method == u"blockchain.address.get_history"
+        || method == u"blockchain.address.get_status"
+        || method == u"blockchain.address.subscribe"
+        || method == u"blockchain.address.unsubscribe"
+        || method == u"blockchain.address.get_first_use"
+        || method == u"blockchain.scripthash.get_first_use"
+        || method == u"blockchain.scripthash.get_mempool"
+        || method == u"blockchain.address.get_mempool") {
+        return PR::PhaseBReady;
+    }
+
+    // Phase A methods (default for remaining query-capable RPCs).
     return PR::PhaseAReady;
 }
 
