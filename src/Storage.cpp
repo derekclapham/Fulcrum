@@ -164,6 +164,7 @@ namespace {
     // Some database keys we use in the `Meta` table; if this grows large, move it elsewhere.
     static const bool falseMem = false, trueMem = true;
     static const rocksdb::Slice kMeta{"meta"}, kDirty{"dirty"}, kUtxoCount{"utxo_count"}, kRpaNeedsFullCheck{"rpa_needs_full_check"},
+                                kPhaseAReady{"PHASE_A_READY"}, kPhaseBReady{"PHASE_B_READY"},
                                 kTrue(reinterpret_cast<const char *>(&trueMem), sizeof(trueMem)),
                                 kFalse(reinterpret_cast<const char *>(&falseMem), sizeof(falseMem));
 
@@ -1284,6 +1285,12 @@ struct Storage::Pvt
         std::atomic_uint64_t nBytesWritten{0u}, nBytesRead{0u}; // keep track of number of bytes written and read during Storage object lifetime
         mutable std::atomic_int rpaNeedsFullCheckCachedVal = -1; // if > -1, the last value written to the DB. If < 0, no cached val, just read from DB when querying isRpaNeedsFullCheck()
     } rpaInfo;
+
+    /// Persistent readiness markers for progressive boot orchestration.
+    struct ProgressiveReadiness {
+        mutable std::atomic_int phaseAReadyCachedVal = -1; // if > -1, cached db value (0/1)
+        mutable std::atomic_int phaseBReadyCachedVal = -1; // if > -1, cached db value (0/1)
+    } progressiveReadiness;
 
     /// Set of recent block txids seen, only valid if "notify" is enabled and if app-wide zmq "hashtx" notifs are enabled.
     /// Guarded by `blocksLock`.
@@ -4255,6 +4262,50 @@ bool Storage::isRpaNeedsFullCheck() const
     const int dbVal = /* 0 or 1 */ GenericDBGet<bool>(p->db, p->db.meta, kRpaNeedsFullCheck, true, errPrefix, false,
                                                       p->db.defReadOpts).value_or(false);
     p->rpaInfo.rpaNeedsFullCheckCachedVal = dbVal;
+    return dbVal;
+}
+
+void Storage::setPhaseAReady(const bool val)
+{
+    if (!p->db.meta) return;
+    static const QString errPrefix("Error saving PHASE_A_READY flag to the meta db");
+    const auto &slice = val ? kTrue : kFalse;
+    GenericDBPut(p->db, p->db.meta, kPhaseAReady, slice, errPrefix, p->db.defWriteOpts);
+    p->progressiveReadiness.phaseAReadyCachedVal = int(val);
+    DebugM("Wrote PHASE_A_READY = ", val, " to db");
+}
+
+void Storage::setPhaseBReady(const bool val)
+{
+    if (!p->db.meta) return;
+    static const QString errPrefix("Error saving PHASE_B_READY flag to the meta db");
+    const auto &slice = val ? kTrue : kFalse;
+    GenericDBPut(p->db, p->db.meta, kPhaseBReady, slice, errPrefix, p->db.defWriteOpts);
+    p->progressiveReadiness.phaseBReadyCachedVal = int(val);
+    DebugM("Wrote PHASE_B_READY = ", val, " to db");
+}
+
+bool Storage::isPhaseAReady() const
+{
+    if (!p->db.meta) return false;
+    const int cachedVal = p->progressiveReadiness.phaseAReadyCachedVal.load();
+    if (cachedVal > -1) return cachedVal;
+    static const QString errPrefix("Error reading PHASE_A_READY flag from the meta db");
+    const int dbVal = GenericDBGet<bool>(p->db, p->db.meta, kPhaseAReady, true, errPrefix, false, p->db.defReadOpts)
+                          .value_or(false);
+    p->progressiveReadiness.phaseAReadyCachedVal = dbVal;
+    return dbVal;
+}
+
+bool Storage::isPhaseBReady() const
+{
+    if (!p->db.meta) return false;
+    const int cachedVal = p->progressiveReadiness.phaseBReadyCachedVal.load();
+    if (cachedVal > -1) return cachedVal;
+    static const QString errPrefix("Error reading PHASE_B_READY flag from the meta db");
+    const int dbVal = GenericDBGet<bool>(p->db, p->db.meta, kPhaseBReady, true, errPrefix, false, p->db.defReadOpts)
+                          .value_or(false);
+    p->progressiveReadiness.phaseBReadyCachedVal = dbVal;
     return dbVal;
 }
 

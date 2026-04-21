@@ -204,8 +204,20 @@ QVariantMap Options::toMap() const
 
     // upnp
     m["upnp"] = upnp;
+    // progressive boot mode
+    m["progressive_boot_mode"] = progressiveBootModeString();
 
     return m;
+}
+
+QString Options::progressiveBootModeString() const
+{
+    switch (progressiveBootMode) {
+    case ProgressiveBootMode::Progressive: return "progressive";
+    case ProgressiveBootMode::Strict: return "strict";
+    case ProgressiveBootMode::Dual: return "dual";
+    }
+    return "strict"; // not reached; suppress compiler warnings
 }
 
 QString Options::logTimestampModeString() const

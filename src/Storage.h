@@ -420,6 +420,15 @@ public:
     /// unless the RPA index is definitely enabled in the app (Controller respects this criterion).
     bool runRpaSlowCheckIfDBIsPotentiallyInconsistent(BlockHeight configuredStartHeight, BlockHeight tipHeight);
 
+    /// Persistent boot readiness markers used by progressive indexing orchestration.
+    /// These map to keys in the Meta DB:
+    /// - "PHASE_A_READY"
+    /// - "PHASE_B_READY"
+    bool isPhaseAReady() const;
+    bool isPhaseBReady() const;
+    void setPhaseAReady(bool val = true);
+    void setPhaseBReady(bool val = true);
+
 signals:
     /// Emitted as one of the last things in startup(), after the DB has been fully opened and is ready to go.
     void dbSuccessfullyOpened();

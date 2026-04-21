@@ -773,6 +773,9 @@ This checklist is the build order for the first production implementation.
 - [ ] Freeze `phase_manifest` schema and versioning strategy.
 - [ ] Freeze Phase A segment/frame schema and checksum model.
 - [ ] Freeze per-phase checkpoint marker schemas (A/B/C/D).
+- [x] Add persistent readiness markers in Meta DB for:
+  - `PHASE_A_READY`
+  - `PHASE_B_READY`
 - [ ] Implement forward/backward compatibility checks for manifest/schema upgrades.
 
 ### D. Phase Orchestrator
@@ -819,8 +822,12 @@ This checklist is the build order for the first production implementation.
 
 ### I. API and Operator Surface
 
-- [ ] Implement `progressive_boot_mode` and all `progressive_b_*`, `progressive_c_*`, `progressive_d_*` config parsing.
-- [ ] Implement status API fields for readiness, phase, indexed coverage, and required readiness map.
+- [x] Implement `progressive_boot_mode` (`progressive|strict|dual`) config parsing.
+- [ ] Implement all `progressive_b_*`, `progressive_c_*`, `progressive_d_*` config parsing.
+- [x] Surface readiness in startup and stats:
+  - startup log includes mode + `PHASE_A_READY`/`PHASE_B_READY`
+  - `/stats` includes `Controller.Progressive Boot` map
+- [ ] Implement full status API fields for readiness, phase, indexed coverage, and required readiness map.
 - [ ] Implement strict/progressive/dual endpoint behavior exactly as specified.
 - [ ] Add operator docs for startup, tuning, and recovery procedures.
 

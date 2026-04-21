@@ -1622,6 +1622,23 @@ void App::parseArgs()
         }
     }
 
+    // conf: progressive_boot_mode
+    if (conf.hasValue("progressive_boot_mode")) {
+        const QString mode = conf.value("progressive_boot_mode").trimmed().toLower();
+        using PBM = Options::ProgressiveBootMode;
+        if (mode == "progressive") {
+            options->progressiveBootMode = PBM::Progressive;
+        } else if (mode == "strict") {
+            options->progressiveBootMode = PBM::Strict;
+        } else if (mode == "dual") {
+            options->progressiveBootMode = PBM::Dual;
+        } else {
+            throw BadArgs(QString("progressive_boot_mode: bad value \"%1\". Valid values are: progressive, strict, dual")
+                          .arg(mode));
+        }
+        Util::AsyncOnObject(this, [mode] { DebugM("config: progressive_boot_mode = ", mode); });
+    }
+
     // CLI: --db-upgrade
     if (parser.isSet("db-upgrade")) {
         options->db.doUpgrade = true;

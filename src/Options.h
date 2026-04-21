@@ -334,6 +334,17 @@ public:
     // config: upnp
     static constexpr bool defaultUpnp = false;
     bool upnp = defaultUpnp;
+
+    // config: progressive_boot_mode
+    // NOTE: initial scaffolding for progressive pipeline orchestration.
+    enum class ProgressiveBootMode : uint8_t {
+        Progressive = 0,
+        Strict,
+        Dual,
+    };
+    static constexpr ProgressiveBootMode defaultProgressiveBootMode = ProgressiveBootMode::Strict;
+    ProgressiveBootMode progressiveBootMode = defaultProgressiveBootMode;
+    QString progressiveBootModeString() const;
 };
 
 /// A class encapsulating a simple read-only config file format.  The format is similar to the bitcoin.conf format

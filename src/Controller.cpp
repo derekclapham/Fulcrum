@@ -71,6 +71,10 @@ void Controller::startup()
 
     storage->startup(); // may throw here
 
+    Log() << "Progressive boot mode: " << options->progressiveBootModeString()
+          << ", PHASE_A_READY=" << storage->isPhaseAReady()
+          << ", PHASE_B_READY=" << storage->isPhaseBReady();
+
     // check that the coin from DB is known and supported
     {
         const auto coin = storage->getCoin();
@@ -1248,6 +1252,9 @@ void Controller::process(bool beSilentIfUpToDate)
                   << " (" << sm->nIns << " " << Util::Pluralize("input", sm->nIns) << ", " << sm->nOuts << " " << Util::Pluralize("output", sm->nOuts)
                   << ", " << sm->nSH << Util::Pluralize(" address", sm->nSH) << ")"
                   << ", verified ok.";
+            // Marker for "Phase A" readiness: chain block processing has completed at least once.
+            if (!storage->isPhaseAReady())
+                storage->setPhaseAReady(true);
         }
         {
             std::lock_guard g(smLock);
@@ -1290,6 +1297,10 @@ void Controller::process(bool beSilentIfUpToDate)
         enablePollTimer = true;
         emit synchFailure();
     } else if (sm->state == State::End) {
+        // Marker for "Phase B" readiness: fully transitioned to the normal steady-state path.
+        if (!storage->isPhaseBReady())
+            storage->setPhaseBReady(true);
+
         if (!sm->mostRecentZmqHashBlockNotif.isEmpty()) {
             if (sm->mostRecentZmqHashBlockNotif != storage->latestTip().second) {
                 // While we were synching -- a zmq notification happened -- and it told us about a block header that is
@@ -1704,6 +1715,11 @@ auto Controller::stats() const -> Stats
     const auto txnum = qlonglong(storage->getTxNum());
     m["TxNum"] = txnum;
     m["TxNum -> TxHash (latest)"] = txnum ? storage->hashForTxNum(TxNum(txnum-1), false, nullptr, true).value_or("").toHex() : QVariant();
+    m["Progressive Boot"] = QVariantMap{
+        { "mode", options->progressiveBootModeString() },
+        { "PHASE_A_READY", storage->isPhaseAReady() },
+        { "PHASE_B_READY", storage->isPhaseBReady() },
+    };
     if (sm) {
         QVariantMap m2;
         m2["State"] = sm->stateStr();
