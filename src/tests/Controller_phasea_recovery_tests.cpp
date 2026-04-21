@@ -56,6 +56,16 @@ void appendFrames(const QString &path, const std::vector<unsigned> &heights)
     }
 }
 
+QString shardPath(const QDir &dir, const size_t shard)
+{
+    return dir.filePath(QStringLiteral("segment-shard-%1.paseg").arg(qulonglong(shard), 2, 10, QLatin1Char('0')));
+}
+
+void appendHeightToShard(const QDir &dir, const size_t shard, const unsigned height)
+{
+    appendFrames(shardPath(dir, shard), std::vector<unsigned>{height});
+}
+
 void appendTruncatedFrameTail(const QString &path, const unsigned height, const int tailBytes)
 {
     const auto frame = Controller::buildPhaseATestFrame(height);
@@ -389,6 +399,63 @@ TEST_CASE(randomized_fault_matrix_recovery_matches_expected_and_is_idempotent) {
         TEST_CHECK_EQUAL(secondRun.summary.checkpoint, firstRun.summary.checkpoint);
         TEST_CHECK_EQUAL(secondRun.summary.firstGapHeight, firstRun.summary.firstGapHeight);
     }
+};
+
+TEST_CASE(live_like_restart_cycles_with_shard_reconfig_and_tail_crashes) {
+    constexpr unsigned kBaseFloor = 900u;
+    constexpr unsigned kTip = 1099u;
+    std::mt19937_64 prng(0xBADC0FFEEULL);
+
+    QTemporaryDir tmp;
+    TEST_CHECK(tmp.isValid());
+    QDir dir(tmp.path());
+
+    unsigned expectedCheckpoint = kBaseFloor - 1u;
+    size_t cycle = 0;
+    while (expectedCheckpoint < kTip) {
+        ++cycle;
+        const size_t shardCount = size_t(2u + (prng() % 9u)); // 2..10
+        const unsigned burstDelta = unsigned(18u + (prng() % 37u)); // 18..54
+        const unsigned burstEnd = std::min(kTip, expectedCheckpoint + burstDelta);
+
+        // Simulate active capture run using a (possibly new) shard mapping.
+        for (unsigned h = expectedCheckpoint + 1u; h <= burstEnd; ++h)
+            appendHeightToShard(dir, size_t(h % shardCount), h);
+
+        // Add overlap duplicates from already-captured range to mimic replay/shard-count changes.
+        if (burstEnd >= kBaseFloor) {
+            const unsigned span = burstEnd - kBaseFloor + 1u;
+            for (int i = 0; i < 12; ++i) {
+                const unsigned h = kBaseFloor + unsigned(prng() % span);
+                appendHeightToShard(dir, size_t(prng() % shardCount), h);
+            }
+        }
+
+        // Simulate abrupt crash mid-frame write above current capture frontier.
+        const auto poisonShard = size_t(prng() % shardCount);
+        const unsigned poisonHeight = kTip + 1000u + unsigned(cycle);
+        appendTruncatedFrameTail(shardPath(dir, poisonShard), poisonHeight, 3 + int(prng() % 18u));
+
+        const auto first = replaySummaryFromDir(tmp.path(), kBaseFloor);
+        TEST_CHECK_EQUAL(first.failedFiles, size_t(0));
+        TEST_CHECK(first.truncatedFiles >= size_t(1));
+        TEST_CHECK(first.summary.checkpoint.has_value());
+        TEST_CHECK_EQUAL(*first.summary.checkpoint, burstEnd);
+
+        const auto second = replaySummaryFromDir(tmp.path(), kBaseFloor);
+        TEST_CHECK_EQUAL(second.failedFiles, size_t(0));
+        TEST_CHECK_EQUAL(second.truncatedFiles, size_t(0));
+        TEST_CHECK(second.summary.checkpoint.has_value());
+        TEST_CHECK_EQUAL(*second.summary.checkpoint, burstEnd);
+        TEST_CHECK_EQUAL(second.summary.checkpoint, first.summary.checkpoint);
+
+        expectedCheckpoint = burstEnd;
+    }
+
+    const auto finalRun = replaySummaryFromDir(tmp.path(), kBaseFloor);
+    TEST_CHECK(finalRun.summary.checkpoint.has_value());
+    TEST_CHECK_EQUAL(*finalRun.summary.checkpoint, kTip);
+    TEST_CHECK_EQUAL(finalRun.failedFiles, size_t(0));
 };
 
 TEST_SUITE_END()
