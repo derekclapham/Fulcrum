@@ -41,6 +41,7 @@
 #include <QJsonParseError>
 #include <QRegularExpression>
 #include <QSaveFile>
+#include <QSet>
 #include <QTimeZone>
 
 #include <algorithm>
@@ -71,6 +72,7 @@ const QString kPhaseAShardFilePattern = QStringLiteral("segment-shard-*.paseg");
 const QString kPhaseBRunDirName = QStringLiteral("phase_b_runs");
 const QString kPhaseBRunFilePattern = QStringLiteral("run-shard-*-*.pbrun");
 const QString kPhaseBMergedDirName = QStringLiteral("phase_b_merged");
+const QString kPhaseBRunManifestFileName = QStringLiteral("phase_b_run_manifest.json");
 const QString kPhaseBMergeManifestFileName = QStringLiteral("phase_b_merge_manifest.json");
 const QString kPhaseManifestStateBootstrap = QStringLiteral("BOOTSTRAP");
 const QString kPhaseManifestStateRunning = QStringLiteral("A_RUNNING");
@@ -126,6 +128,20 @@ std::optional<size_t> parsePhaseBRunShardIndex(const QString &fileName)
     if (!ok || idx > std::numeric_limits<size_t>::max())
         return std::nullopt;
     return size_t(idx);
+}
+
+std::optional<std::pair<size_t, size_t>> parsePhaseBRunShardAndIndex(const QString &fileName)
+{
+    static const QRegularExpression re(QStringLiteral("^run-shard-(\\d+)-(\\d+)\\.pbrun$"));
+    const auto m = re.match(fileName);
+    if (!m.hasMatch())
+        return std::nullopt;
+    bool okS = false, okI = false;
+    const auto s = m.capturedView(1).toULongLong(&okS);
+    const auto i = m.capturedView(2).toULongLong(&okI);
+    if (!okS || !okI || s > std::numeric_limits<size_t>::max() || i > std::numeric_limits<size_t>::max())
+        return std::nullopt;
+    return std::make_pair(size_t(s), size_t(i));
 }
 
 int comparePhaseBRunRecord(const PhaseBRunRecord &a, const PhaseBRunRecord &b)
@@ -654,13 +670,6 @@ bool Controller::runPhaseBRunGeneration(std::optional<unsigned> *checkpointOut,
         return false;
     }
 
-    const auto existingRuns = runDir.entryList({kPhaseBRunFilePattern}, QDir::Files, QDir::Name);
-    if (!existingRuns.isEmpty()) {
-        Log() << "Phase B run generation: found " << qulonglong(existingRuns.size())
-              << " existing run files in " << runDir.path() << ", skipping generation.";
-        return true;
-    }
-
     QDir segDir(phaseASegmentDirPath());
     if (!segDir.exists())
         return false;
@@ -675,6 +684,36 @@ bool Controller::runPhaseBRunGeneration(std::optional<unsigned> *checkpointOut,
     const size_t flushThresholdRecords = std::max<size_t>(
         1u, options ? size_t(options->phaseBRunFlushRecords) : size_t(Options::defaultPhaseBRunFlushRecords));
 
+    const QString runManifestPath = options->datadir + QDir::separator() + kPhaseBRunManifestFileName;
+    const QString mergeManifestPath = options->datadir + QDir::separator() + kPhaseBMergeManifestFileName;
+
+    const auto clearPhaseBArtifactsForFreshRun = [&]() {
+        const auto runs = runDir.entryInfoList({kPhaseBRunFilePattern}, QDir::Files, QDir::Name);
+        for (const auto &fi : runs)
+            QFile::remove(fi.absoluteFilePath());
+        QDir mergedDir(phaseBMergedDirPath());
+        if (mergedDir.exists()) {
+            const auto merged = mergedDir.entryInfoList(QDir::Files | QDir::NoDotAndDotDot);
+            for (const auto &fi : merged)
+                QFile::remove(fi.absoluteFilePath());
+        }
+        QFile::remove(mergeManifestPath);
+    };
+
+    const auto readRunRecordCount = [](const QString &path) -> std::optional<quint64> {
+        QFile f(path);
+        if (!f.open(QIODevice::ReadOnly))
+            return std::nullopt;
+        QDataStream ds(&f);
+        ds.setByteOrder(QDataStream::LittleEndian);
+        quint32 magic = 0, version = 0;
+        quint64 count = 0;
+        ds >> magic >> version >> count;
+        if (ds.status() != QDataStream::Ok || magic != kPhaseBRunFileMagic || version != kPhaseBRunFileVersion)
+            return std::nullopt;
+        return count;
+    };
+
     std::vector<std::vector<PhaseBRunRecord>> shardBuffers(shardCount);
     std::vector<quint64> shardRunIndex(shardCount, 0u);
     quint64 bufferedRecords = 0;
@@ -682,6 +721,106 @@ bool Controller::runPhaseBRunGeneration(std::optional<unsigned> *checkpointOut,
     quint64 totalRunFiles = 0;
     std::optional<unsigned> maxHeightSeen;
     bool generationFailed = false;
+    QSet<QString> completedSourceFiles;
+    bool runGenerationComplete = false;
+
+    {
+        QFile mf(runManifestPath);
+        if (mf.exists() && mf.open(QIODevice::ReadOnly)) {
+            QJsonParseError err;
+            const auto doc = QJsonDocument::fromJson(mf.readAll(), &err);
+            if (err.error == QJsonParseError::NoError && doc.isObject()) {
+                const auto m = doc.object().toVariantMap();
+                runGenerationComplete = m.value("run_generation_complete").toBool();
+                const auto completed = m.value("completed_source_files").toList();
+                for (const auto &v : completed)
+                    completedSourceFiles.insert(v.toString());
+                bool ok = false;
+                const auto cp = m.value("phase_b_checkpoint_height").toULongLong(&ok);
+                if (ok && cp <= std::numeric_limits<unsigned>::max())
+                    maxHeightSeen = unsigned(cp);
+            }
+        }
+    }
+
+    const auto existingRunInfos = runDir.entryInfoList({kPhaseBRunFilePattern}, QDir::Files, QDir::Name);
+    if (!QFile::exists(runManifestPath) && !existingRunInfos.isEmpty()) {
+        Warning() << "Phase B run generation: run files exist but run manifest is missing; resetting run artifacts";
+        clearPhaseBArtifactsForFreshRun();
+        completedSourceFiles.clear();
+        runGenerationComplete = false;
+    }
+
+    if (runGenerationComplete) {
+        if (!existingRunInfos.isEmpty()) {
+            for (const auto &fi : existingRunInfos) {
+                if (const auto c = readRunRecordCount(fi.absoluteFilePath()); c.has_value())
+                    totalRunRecords += *c;
+                ++totalRunFiles;
+            }
+            if (checkpointOut && maxHeightSeen.has_value())
+                *checkpointOut = *maxHeightSeen;
+            if (runRecordsOut)
+                *runRecordsOut = totalRunRecords;
+            if (runFilesOut)
+                *runFilesOut = totalRunFiles;
+            Log() << "Phase B run generation: run manifest already complete, reusing existing runs "
+                  << "(files=" << qulonglong(totalRunFiles)
+                  << ", records=" << qulonglong(totalRunRecords)
+                  << ", checkpoint=" << (maxHeightSeen.has_value() ? QString::number(*maxHeightSeen) : QStringLiteral("<none>"))
+                  << ")";
+            return true;
+        }
+        Warning() << "Phase B run generation: run manifest says complete but no run files exist; rebuilding.";
+        runGenerationComplete = false;
+        completedSourceFiles.clear();
+    }
+
+    for (const auto &fi : existingRunInfos) {
+        if (const auto pair = parsePhaseBRunShardAndIndex(fi.fileName()); pair.has_value()) {
+            const auto [sh, idx] = *pair;
+            if (sh < shardRunIndex.size())
+                shardRunIndex[sh] = std::max<quint64>(shardRunIndex[sh], quint64(idx + 1u));
+        }
+        if (const auto c = readRunRecordCount(fi.absoluteFilePath()); c.has_value())
+            totalRunRecords += *c;
+        ++totalRunFiles;
+    }
+
+    const auto persistRunManifest = [&](const bool forceWrite, const bool complete) -> bool {
+        Q_UNUSED(forceWrite);
+        QVariantList completed;
+        {
+            QStringList sorted = completedSourceFiles.values();
+            sorted.sort();
+            completed.reserve(sorted.size());
+            for (const auto &f : sorted)
+                completed.push_back(f);
+        }
+        QVariantMap m{
+            { "schema_version", kPhaseManifestSchemaVersion },
+            { "phase", "B" },
+            { "state", complete ? "B_RUNS_READY" : "B_RUN_GENERATION" },
+            { "run_generation_complete", complete },
+            { "completed_source_files", completed },
+            { "run_files", qulonglong(totalRunFiles) },
+            { "run_records", qulonglong(totalRunRecords) },
+            { "updated_at_utc", QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs) },
+        };
+        if (maxHeightSeen.has_value())
+            m["phase_b_checkpoint_height"] = qulonglong(*maxHeightSeen);
+        QSaveFile sf(runManifestPath);
+        if (!sf.open(QIODevice::WriteOnly | QIODevice::Text)) {
+            Warning() << "Phase B run generation: unable to write run manifest: " << sf.fileName() << ": " << sf.errorString();
+            return false;
+        }
+        const auto json = QJsonDocument::fromVariant(m).toJson(QJsonDocument::Indented);
+        if (sf.write(json) != json.size() || !sf.commit()) {
+            Warning() << "Phase B run generation: failed to persist run manifest: " << sf.fileName() << ": " << sf.errorString();
+            return false;
+        }
+        return true;
+    };
 
     const auto flushShard = [&](const size_t shard) -> bool {
         auto &buf = shardBuffers[shard];
@@ -740,6 +879,8 @@ bool Controller::runPhaseBRunGeneration(std::optional<unsigned> *checkpointOut,
             return false;
         }
         const auto fileName = files.at(i);
+        if (completedSourceFiles.contains(fileName))
+            continue;
         const auto path = segDir.filePath(fileName);
         Log() << "Phase B run generation: [" << (i + 1) << "/" << files.size()
               << "] scanning " << fileName;
@@ -779,9 +920,14 @@ bool Controller::runPhaseBRunGeneration(std::optional<unsigned> *checkpointOut,
             Warning() << "Phase B run generation: unable to recover " << fileName << ", aborting run build";
             return false;
         }
+        completedSourceFiles.insert(fileName);
+        if (!persistRunManifest(false, false))
+            return false;
     }
 
     if (!flushAll())
+        return false;
+    if (!persistRunManifest(true, true))
         return false;
 
     if (checkpointOut && maxHeightSeen.has_value())
@@ -947,6 +1093,7 @@ bool Controller::runPhaseBShardMerge(std::optional<unsigned> *checkpointOut,
         ds << quint64(0);
 
         quint64 shardCount = 0u;
+        std::optional<PhaseBRunRecord> lastWritten;
         for (;;) {
             int best = -1;
             for (int i = 0; i < int(readers.size()); ++i) {
@@ -962,12 +1109,16 @@ bool Controller::runPhaseBShardMerge(std::optional<unsigned> *checkpointOut,
             if (best < 0)
                 break;
             const auto &rec = readers[size_t(best)]->current();
-            ds << quint32(rec.height);
-            if (sf.write(rec.txhash.data(), qint64(rec.txhash.size())) != qint64(rec.txhash.size())) {
-                Warning() << "Phase B shard merge: short write in merged output: " << outPath;
-                return false;
+            const bool isDup = lastWritten.has_value() && comparePhaseBRunRecord(*lastWritten, rec) == 0;
+            if (!isDup) {
+                ds << quint32(rec.height);
+                if (sf.write(rec.txhash.data(), qint64(rec.txhash.size())) != qint64(rec.txhash.size())) {
+                    Warning() << "Phase B shard merge: short write in merged output: " << outPath;
+                    return false;
+                }
+                lastWritten = rec;
+                ++shardCount;
             }
-            ++shardCount;
             if (!readers[size_t(best)]->advance()) {
                 Warning() << "Phase B shard merge: corrupt/short run input while reading shard " << qulonglong(shard);
                 return false;
