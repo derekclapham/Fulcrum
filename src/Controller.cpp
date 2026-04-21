@@ -35,6 +35,7 @@
 
 #include <QDateTime>
 #include <QDir>
+#include <QDataStream>
 #include <QFile>
 #include <QJsonDocument>
 #include <QJsonParseError>
@@ -55,10 +56,75 @@
 namespace {
 constexpr int kPhaseManifestSchemaVersion = 1;
 const QString kPhaseManifestFileName = QStringLiteral("phase_manifest.json");
+const QString kPhaseASegmentDirName = QStringLiteral("phase_a_segments");
+const QString kPhaseASegmentFileName = QStringLiteral("segment-000001.paseg");
 const QString kPhaseManifestStateBootstrap = QStringLiteral("BOOTSTRAP");
 const QString kPhaseManifestStateRunning = QStringLiteral("A_RUNNING");
 const QString kPhaseManifestStateReady = QStringLiteral("PHASE_A_READY");
 constexpr unsigned kPhaseManifestCheckpointInterval = 1000;
+constexpr quint32 kPhaseAFrameMagic = 0x50414631u; // "PAF1"
+constexpr quint32 kPhaseAFrameVersion = 1u;
+
+quint32 crc32_ieee(const char *data, const size_t len)
+{
+    static quint32 table[256]{};
+    static bool init = false;
+    if (!init) {
+        for (quint32 i = 0; i < 256; ++i) {
+            quint32 c = i;
+            for (int j = 0; j < 8; ++j)
+                c = (c & 1u) ? (0xEDB88320u ^ (c >> 1u)) : (c >> 1u);
+            table[i] = c;
+        }
+        init = true;
+    }
+    quint32 c = 0xFFFFFFFFu;
+    for (size_t i = 0; i < len; ++i)
+        c = table[(c ^ quint8(data[i])) & 0xFFu] ^ (c >> 8u);
+    return c ^ 0xFFFFFFFFu;
+}
+
+QByteArray buildPhaseAFramePayload(const PreProcessedBlock &ppb)
+{
+    QByteArray headerSer = BTC::Serialize(ppb.header);
+    QByteArray payload;
+    payload.reserve(256 + int(ppb.txInfos.size()) * 32);
+    QDataStream ds(&payload, QIODevice::WriteOnly);
+    ds.setByteOrder(QDataStream::LittleEndian);
+    ds << quint32(kPhaseAFrameVersion);
+    ds << quint64(ppb.height);
+    ds << quint64(ppb.sizeBytes);
+    ds << quint64(ppb.estimatedThisSizeBytes);
+    ds << quint32(ppb.txInfos.size());
+    ds << quint32(ppb.inputs.size());
+    ds << quint32(ppb.outputs.size());
+    ds << quint32(ppb.hashXAggregated.size());
+    ds << quint32(headerSer.size());
+    ds.writeRawData(ppb.hash.constData(), ppb.hash.size());
+    ds.writeRawData(headerSer.constData(), headerSer.size());
+    // Include tx hashes so later phases can at least rebuild coarse boundaries without querying bitcoind.
+    for (const auto &txi : ppb.txInfos)
+        ds.writeRawData(txi.hash.constData(), txi.hash.size());
+    return payload;
+}
+
+QByteArray buildPhaseAFrame(const PreProcessedBlock &ppb)
+{
+    const QByteArray payload = buildPhaseAFramePayload(ppb);
+    const quint32 payloadSize = quint32(payload.size());
+    const quint32 payloadCrc = crc32_ieee(payload.constData(), payload.size());
+    QByteArray frame;
+    frame.reserve(16 + payload.size());
+    QDataStream ds(&frame, QIODevice::WriteOnly);
+    ds.setByteOrder(QDataStream::LittleEndian);
+    ds << quint32(kPhaseAFrameMagic);
+    ds << quint32(payloadSize);
+    ds << quint32(payloadCrc);
+    ds << quint32(kPhaseAFrameVersion);
+    frame.append(payload);
+    return frame;
+}
+
 } // namespace
 
 
@@ -158,6 +224,11 @@ void Controller::persistPhaseAManifest(const QString &state, const std::optional
     const auto tip = storage ? storage->latestTip().first : -1;
     if (tip >= 0)
         toWrite["storage_tip_height"] = qlonglong(tip);
+    if (phaseASegmentCapture.enabled) {
+        toWrite["phase_a_segment_file"] = phaseASegmentFilePath();
+        toWrite["phase_a_segment_bytes"] = qulonglong(phaseASegmentCapture.bytesWritten);
+        toWrite["phase_a_segment_frames"] = qulonglong(phaseASegmentCapture.framesWritten);
+    }
     toWrite["updated_at_utc"] = QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
 
     QVariantMap oldCache;
@@ -184,6 +255,114 @@ void Controller::persistPhaseAManifest(const QString &state, const std::optional
     }
 }
 
+QString Controller::phaseASegmentDirPath() const
+{
+    return options->datadir + QDir::separator() + kPhaseASegmentDirName;
+}
+
+QString Controller::phaseASegmentFilePath() const
+{
+    return phaseASegmentDirPath() + QDir::separator() + kPhaseASegmentFileName;
+}
+
+bool Controller::recoverPhaseASegmentCapture()
+{
+    QFile file(phaseASegmentFilePath());
+    if (!file.open(QIODevice::ReadWrite)) {
+        Warning() << "Unable to open Phase A segment file for recovery: " << file.fileName() << ": " << file.errorString();
+        return false;
+    }
+    const qint64 sz = file.size();
+    qint64 validEnd = 0;
+    quint64 validFrames = 0;
+    constexpr qint64 frameHeaderSize = 16;
+    constexpr quint32 maxPayloadSize = 64u * 1024u * 1024u; // defensive bound
+
+    while (validEnd + frameHeaderSize <= sz) {
+        if (!file.seek(validEnd))
+            break;
+        const QByteArray hdr = file.read(frameHeaderSize);
+        if (hdr.size() != frameHeaderSize)
+            break;
+        QDataStream hs(hdr);
+        hs.setByteOrder(QDataStream::LittleEndian);
+        quint32 magic = 0, payloadSize = 0, payloadCrc = 0, frameVersion = 0;
+        hs >> magic >> payloadSize >> payloadCrc >> frameVersion;
+        if (magic != kPhaseAFrameMagic || frameVersion != kPhaseAFrameVersion || payloadSize == 0 || payloadSize > maxPayloadSize)
+            break;
+        if (validEnd + frameHeaderSize + payloadSize > sz)
+            break;
+        const QByteArray payload = file.read(payloadSize);
+        if (payload.size() != int(payloadSize))
+            break;
+        if (crc32_ieee(payload.constData(), payload.size()) != payloadCrc)
+            break;
+        // quick sanity check: payload starts with payload version field
+        if (payload.size() < 4)
+            break;
+        QDataStream ps(payload);
+        ps.setByteOrder(QDataStream::LittleEndian);
+        quint32 payloadVersion = 0;
+        ps >> payloadVersion;
+        if (payloadVersion != kPhaseAFrameVersion)
+            break;
+        validEnd += frameHeaderSize + payloadSize;
+        ++validFrames;
+    }
+
+    if (validEnd != sz) {
+        Warning() << "Phase A segment had partial/corrupt tail; truncating from " << sz << " to " << validEnd << " bytes";
+        if (!file.resize(validEnd)) {
+            Warning() << "Failed to truncate Phase A segment file: " << file.fileName() << ": " << file.errorString();
+            return false;
+        }
+    }
+    phaseASegmentCapture.bytesWritten = quint64(validEnd);
+    phaseASegmentCapture.framesWritten = validFrames;
+    return true;
+}
+
+bool Controller::initPhaseASegmentCapture()
+{
+    phaseASegmentCapture = {};
+    QDir dir;
+    if (!dir.mkpath(phaseASegmentDirPath())) {
+        Warning() << "Unable to create Phase A segment directory: " << phaseASegmentDirPath();
+        return false;
+    }
+    if (!recoverPhaseASegmentCapture())
+        return false;
+    phaseASegmentCapture.enabled = true;
+    return true;
+}
+
+bool Controller::appendPhaseASegmentRecord(const PreProcessedBlockPtr &ppb)
+{
+    if (!ppb || !phaseASegmentCapture.enabled)
+        return true;
+    const QByteArray frame = buildPhaseAFrame(*ppb);
+    QFile file(phaseASegmentFilePath());
+    if (!file.open(QIODevice::ReadWrite)) {
+        Warning() << "Unable to open Phase A segment for append: " << file.fileName() << ": " << file.errorString();
+        phaseASegmentCapture.enabled = false;
+        return false;
+    }
+    if (!file.seek(qint64(phaseASegmentCapture.bytesWritten))) {
+        Warning() << "Unable to seek Phase A segment for append: " << file.fileName() << ": " << file.errorString();
+        phaseASegmentCapture.enabled = false;
+        return false;
+    }
+    const auto written = file.write(frame);
+    if (written != frame.size()) {
+        Warning() << "Unable to append full Phase A frame (wanted " << frame.size() << ", wrote " << written << ")";
+        phaseASegmentCapture.enabled = false;
+        return false;
+    }
+    phaseASegmentCapture.bytesWritten += quint64(frame.size());
+    ++phaseASegmentCapture.framesWritten;
+    return true;
+}
+
 void Controller::startup()
 {
     /// Note: we tried doing this using AsyncOnObject rather than a signal/slot connection, but on Linux at least those
@@ -200,6 +379,9 @@ void Controller::startup()
 
     storage->startup(); // may throw here
     loadPhaseAManifestFromDisk();
+    if (!initPhaseASegmentCapture()) {
+        Warning() << "Phase A segment capture is disabled due to initialization/recovery errors";
+    }
     const auto startupTip = storage->latestTip().first;
     persistPhaseAManifest(storage->isPhaseAReady() ? kPhaseManifestStateReady : kPhaseManifestStateBootstrap,
                           startupTip >= 0 ? std::make_optional<unsigned>(unsigned(startupTip)) : std::nullopt,
@@ -1736,6 +1918,10 @@ bool Controller::process_VerifyAndAddBlock(PreProcessedBlockPtr ppb)
         const bool saveUndoInfo = !sm->suppressSaveUndo && int(ppb->height) > (sm->ht - int(storage->configuredUndoDepth()));
 
         storage->addBlock(ppb, saveUndoInfo, nLeft, masterNotifySubsFlag, options->zmqAllowHashTx);
+        if (!appendPhaseASegmentRecord(ppb)) {
+            Warning() << "Phase A segment capture append failed at height " << ppb->height
+                      << "; continuing with normal indexing path";
+        }
 
     } catch (const HeaderVerificationFailure & e) {
         DebugM("addBlock exception: ", e.what());

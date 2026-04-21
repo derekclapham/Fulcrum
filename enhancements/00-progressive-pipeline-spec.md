@@ -790,9 +790,14 @@ This checklist is the build order for the first production implementation.
 ### E. Phase A Implementation (Fast Capture)
 
 - [ ] Implement `Fetch -> Decode -> Pack -> Flush` pipeline with bounded queues.
+- [x] Add initial append-only frame capture path in Controller:
+  - records are appended to `datadir/phase_a_segments/segment-000001.paseg`
+  - each frame has magic/version/size/crc + payload
+  - payload currently includes height/hash/header + coarse block counters + tx hash list
 - [ ] Implement fixed memory pools and global watermark backpressure.
 - [ ] Implement large chunked segment writes and checkpoint cadence.
-- [ ] Implement crash-safe truncate/replay from last durable frame.
+- [x] Implement startup recovery/truncate to last valid Phase A frame.
+- [ ] Implement full crash-safe truncate/replay from last durable frame (including multi-segment rollover).
 - [ ] Validate `PHASE_A_READY` transition and replay determinism.
   - [x] `PHASE_A_READY` transition now persists durable manifest state (`state=PHASE_A_READY`) at download completion.
 

@@ -231,6 +231,18 @@ private:
     mutable std::mutex phaseAManifestMut;
     QVariantMap phaseAManifestCache;
 
+    // Phase A append-only segment capture (initial implementation).
+    QString phaseASegmentDirPath() const;
+    QString phaseASegmentFilePath() const;
+    bool initPhaseASegmentCapture();
+    bool recoverPhaseASegmentCapture();
+    bool appendPhaseASegmentRecord(const PreProcessedBlockPtr &ppb);
+    struct PhaseASegmentCaptureState {
+        bool enabled = false;
+        quint64 bytesWritten = 0;
+        quint64 framesWritten = 0;
+    } phaseASegmentCapture;
+
     /// Stores ZMQ notification state for "hashblock" and "hashtx" ZMQ topics from remote bitcoind.
     struct ZmqPvt {
         struct Topic {
