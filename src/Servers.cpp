@@ -430,36 +430,38 @@ ServerBase::ProgressiveReadiness ServerBase::currentProgressiveReadiness() const
 
 bool ServerBase::methodIsReadyForProgressiveMode(QStringView method, ProgressiveReadiness *requiredOut) const
 {
-    using PR = ProgressiveReadiness;
-    PR required = PR::Bootstrap;
-
-    if (method.startsWith(u"server.")) {
-        required = PR::Bootstrap;
-    } else if (method == u"blockchain.block.header" || method == u"blockchain.block.headers"
-               || method == u"blockchain.header.get" || method == u"blockchain.headers.get_tip"
-               || method == u"blockchain.headers.subscribe" || method == u"blockchain.headers.unsubscribe"
-               || method == u"blockchain.estimatefee" || method == u"blockchain.relayfee"
-               || method == u"mempool.get_fee_histogram" || method == u"mempool.get_info"
-               || method == u"daemon.passthrough"
-               || method.startsWith(u"blockchain.transaction.dsproof.")
-               || method.startsWith(u"blockchain.transaction.")) {
-        required = PR::PhaseAReady;
-    } else if (method == u"blockchain.scripthash.get_balance" || method == u"blockchain.scripthash.listunspent"
-               || method == u"blockchain.address.get_balance" || method == u"blockchain.address.listunspent"
-               || method == u"blockchain.utxo.get_info"
-               || method.startsWith(u"blockchain.rpa.")
-               || method.startsWith(u"blockchain.reusable.")) {
-        required = PR::PhaseCReady;
-    } else if (method.startsWith(u"blockchain.scripthash.")
-               || method.startsWith(u"blockchain.address.")) {
-        required = PR::PhaseBReady;
-    }
-
+    const auto required = requiredReadinessForMethod(method);
     if (requiredOut)
         *requiredOut = required;
 
     const auto current = currentProgressiveReadiness();
     return int(current) >= int(required);
+}
+
+ServerBase::ProgressiveReadiness ServerBase::requiredReadinessForMethod(QStringView method) const
+{
+    using PR = ProgressiveReadiness;
+    if (method.startsWith(u"server."))
+        return PR::Bootstrap;
+    if (method == u"blockchain.block.header" || method == u"blockchain.block.headers"
+        || method == u"blockchain.header.get" || method == u"blockchain.headers.get_tip"
+        || method == u"blockchain.headers.subscribe" || method == u"blockchain.headers.unsubscribe"
+        || method == u"blockchain.estimatefee" || method == u"blockchain.relayfee"
+        || method == u"mempool.get_fee_histogram" || method == u"mempool.get_info"
+        || method == u"daemon.passthrough"
+        || method.startsWith(u"blockchain.transaction.dsproof.")
+        || method.startsWith(u"blockchain.transaction."))
+        return PR::PhaseAReady;
+    if (method == u"blockchain.scripthash.get_balance" || method == u"blockchain.scripthash.listunspent"
+        || method == u"blockchain.address.get_balance" || method == u"blockchain.address.listunspent"
+        || method == u"blockchain.utxo.get_info"
+        || method.startsWith(u"blockchain.rpa.")
+        || method.startsWith(u"blockchain.reusable."))
+        return PR::PhaseCReady;
+    if (method.startsWith(u"blockchain.scripthash.")
+        || method.startsWith(u"blockchain.address."))
+        return PR::PhaseBReady;
+    return PR::Bootstrap;
 }
 
 QString ServerBase::buildMethodNotReadyMessage(QStringView method, const ProgressiveReadiness current,
@@ -518,6 +520,19 @@ QVariant ServerBase::stats() const
         clientList.push_back(QVariantMap({{name, map}}));
     }
     m["clients"] = clientList;
+    if (shouldApplyProgressiveReadinessGate()) {
+        QVariantMap requiredByMethod;
+        auto methodNames = methods.keys();
+        std::sort(methodNames.begin(), methodNames.end());
+        for (const auto &methodName : methodNames) {
+            requiredByMethod.insert(methodName, progressiveReadinessToString(requiredReadinessForMethod(methodName)));
+        }
+        m["progressiveReadiness"] = QVariantMap{
+            { "mode", options->progressiveBootModeString() },
+            { "current", progressiveReadinessToString(currentProgressiveReadiness()) },
+            { "required_by_method", std::move(requiredByMethod) },
+        };
+    }
     return QVariantMap{{prettyName(), m}};
 }
 

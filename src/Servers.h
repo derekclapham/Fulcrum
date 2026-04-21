@@ -230,6 +230,7 @@ protected slots:
 protected:
     static QString progressiveReadinessToString(ProgressiveReadiness);
     ProgressiveReadiness currentProgressiveReadiness() const;
+    ProgressiveReadiness requiredReadinessForMethod(QStringView method) const;
     bool methodIsReadyForProgressiveMode(QStringView method, ProgressiveReadiness *requiredOut = nullptr) const;
     QString buildMethodNotReadyMessage(QStringView method, ProgressiveReadiness current,
                                        ProgressiveReadiness required) const;

@@ -831,6 +831,8 @@ This checklist is the build order for the first production implementation.
   - pre-ready calls now return `METHOD_NOT_READY` (`Code_App_MethodNotReady`)
   - payload includes `method`, `current_readiness`, `required_readiness` (JSON string in error message)
 - [ ] Implement full status API fields for readiness, phase, indexed coverage, and required readiness map.
+  - [x] `Server` stats now expose `progressiveReadiness.current` and `progressiveReadiness.required_by_method`.
+  - [ ] still pending: explicit `phase`, `phase_tip_height`, and `fully_indexed_height`.
 - [ ] Implement strict/progressive/dual endpoint behavior exactly as specified.
 - [ ] Add operator docs for startup, tuning, and recovery procedures.
 
