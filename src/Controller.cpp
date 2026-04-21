@@ -702,6 +702,18 @@ bool Controller::runPhaseBRunGeneration(std::optional<unsigned> *checkpointOut,
     files.removeDuplicates();
     if (files.isEmpty())
         return false;
+    const bool tipFirst = options ? options->phaseBTipFirst : Options::defaultPhaseBTipFirst;
+    if (tipFirst) {
+        std::stable_sort(files.begin(), files.end(), [](const QString &a, const QString &b) {
+            const auto ia = parsePhaseASegmentIndex(a);
+            const auto ib = parsePhaseASegmentIndex(b);
+            if (ia.has_value() && ib.has_value())
+                return *ia > *ib; // newest sequential segment first
+            if (ia.has_value() != ib.has_value())
+                return ia.has_value(); // prioritize sequential segments over shard catch-all files
+            return a > b; // fallback: reverse lexical for remaining files
+        });
+    }
 
     const size_t shardCount = std::max<size_t>(1u, options ? size_t(options->phaseBShards)
                                                             : size_t(Options::defaultPhaseBShards));
@@ -894,7 +906,8 @@ bool Controller::runPhaseBRunGeneration(std::optional<unsigned> *checkpointOut,
 
     Log() << "Phase B run generation: building sharded/sorted runs from " << qulonglong(files.size())
           << " capture files, shards=" << qulonglong(shardCount)
-          << ", flush_threshold_records=" << qulonglong(flushThresholdRecords);
+          << ", flush_threshold_records=" << qulonglong(flushThresholdRecords)
+          << ", order=" << (tipFirst ? QStringLiteral("tip-first") : QStringLiteral("oldest-first"));
 
     std::vector<QByteArray> txHashesScratch;
     for (int i = 0; i < files.size(); ++i) {

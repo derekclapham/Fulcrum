@@ -1843,6 +1843,16 @@ void App::parseArgs()
         Util::AsyncOnObject(this, [val] { DebugM("config: phase_b_merge_enable = ", val); });
     }
 
+    // conf: phase_b_tip_first
+    if (conf.hasValue("phase_b_tip_first")) {
+        bool ok{};
+        const bool val = conf.boolValue("phase_b_tip_first", Options::defaultPhaseBTipFirst, &ok);
+        if (!ok)
+            throw BadArgs("phase_b_tip_first: bad value. Specify a boolean value such as 0, 1, true, false, yes, no");
+        options->phaseBTipFirst = val;
+        Util::AsyncOnObject(this, [val] { DebugM("config: phase_b_tip_first = ", val); });
+    }
+
     // conf: phase_b_ingest_batch_records
     if (conf.hasValue("phase_b_ingest_batch_records")) {
         bool ok{};

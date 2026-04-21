@@ -895,7 +895,9 @@ This checklist is the build order for the first production implementation.
   - [x] persist shard completion journal in `phase_b_merge_manifest.json`
   - [x] skip/reuse already merged shard outputs on restart when manifest entries are valid
   - [x] persist run-generation replay state in `phase_b_run_manifest.json` (`completed_source_files`, checkpoint, run file counters)
-- [ ] Implement tip-first backfill policy option for fastest user-visible utility.
+- [x] Implement tip-first backfill policy option for fastest user-visible utility.
+  - [x] new config `phase_b_tip_first` prioritizes newer Phase A segment files first during run generation
+  - [x] startup/log output now reports run-generation ordering mode (`tip-first` vs `oldest-first`)
 - [ ] Implement `PHASE_B_PARTIAL` then `PHASE_B_READY` transitions.
 
 ### G. Phase C Implementation (Spend-State Correctness)
@@ -926,6 +928,7 @@ This checklist is the build order for the first production implementation.
     - `phase_b_shards`
     - `phase_b_run_flush_records`
     - `phase_b_merge_enable`
+    - `phase_b_tip_first`
     - `phase_b_ingest_batch_records`
     - `phase_b_compaction_throttle`
 - [x] Surface readiness in startup and stats:

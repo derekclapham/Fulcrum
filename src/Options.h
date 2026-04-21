@@ -442,6 +442,11 @@ public:
     static constexpr bool defaultPhaseBMergeEnable = true;
     bool phaseBMergeEnable = defaultPhaseBMergeEnable;
 
+    // config: phase_b_tip_first
+    // If true, Phase B run-generation prioritizes newer capture files first (tip-biased backfill).
+    static constexpr bool defaultPhaseBTipFirst = false;
+    bool phaseBTipFirst = defaultPhaseBTipFirst;
+
     // config: phase_b_ingest_batch_records
     // Target number of merged records per RocksDB batch write during Phase B bulk ingest.
     static constexpr unsigned defaultPhaseBIngestBatchRecords = 20000,
