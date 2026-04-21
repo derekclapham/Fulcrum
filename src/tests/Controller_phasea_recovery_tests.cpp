@@ -25,9 +25,12 @@
 #include <QTemporaryDir>
 
 #include <algorithm>
+#include <atomic>
+#include <mutex>
 #include <numeric>
 #include <random>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -487,6 +490,115 @@ TEST_CASE(live_like_restart_cycles_with_shard_reconfig_and_tail_crashes) {
     TEST_CHECK(finalRun.summary.checkpoint.has_value());
     TEST_CHECK_EQUAL(*finalRun.summary.checkpoint, kTip);
     TEST_CHECK_EQUAL(finalRun.failedFiles, size_t(0));
+};
+
+TEST_CASE(multithreaded_live_capture_abort_cycles_recover_durable_prefix) {
+    constexpr unsigned kBaseFloor = 2000u;
+    constexpr unsigned kTip = 2239u;
+    constexpr size_t kShardCount = 8u;
+    constexpr size_t kMaxCycles = 24u;
+    std::mt19937_64 masterPrng(0xA11CEB00B5ULL);
+
+    QTemporaryDir tmp;
+    TEST_CHECK(tmp.isValid());
+    QDir dir(tmp.path());
+
+    std::vector<std::vector<unsigned>> shardHeights(kShardCount);
+    for (unsigned h = kBaseFloor; h <= kTip; ++h)
+        shardHeights[size_t(h % kShardCount)].push_back(h);
+    std::vector<size_t> shardPos(kShardCount, 0u);
+
+    std::vector<unsigned> committedHeights;
+    committedHeights.reserve(size_t(kTip - kBaseFloor + 1u) * 2u);
+    std::mutex committedMut;
+
+    for (size_t cycle = 0; cycle < kMaxCycles; ++cycle) {
+        size_t remaining = 0u;
+        for (size_t s = 0; s < kShardCount; ++s)
+            remaining += (shardHeights[s].size() - shardPos[s]);
+        if (!remaining)
+            break;
+
+        const bool crashCycle = remaining > 24u;
+        const size_t stopAfter = crashCycle ? size_t(6u + (masterPrng() % std::min<size_t>(remaining - 1u, 60u)))
+                                            : std::numeric_limits<size_t>::max();
+
+        std::atomic<bool> abort{false};
+        std::atomic<size_t> commitCounter{0u};
+        std::vector<std::thread> workers;
+        workers.reserve(kShardCount);
+
+        for (size_t shard = 0; shard < kShardCount; ++shard) {
+            workers.emplace_back([&, shard]() {
+                std::mt19937_64 prng(0xC0DEC0DEULL ^ (quint64(cycle) << 16) ^ quint64(shard));
+                const auto path = shardPath(dir, shard);
+                size_t &posRef = shardPos[shard];
+
+                QFile file(path);
+                if (!file.open(QIODevice::ReadWrite | QIODevice::Append))
+                    throw std::runtime_error(QString("Unable to open shard file in live test: %1").arg(path).toStdString());
+
+                while (posRef < shardHeights[shard].size()) {
+                    if (abort.load(std::memory_order_relaxed))
+                        break;
+
+                    const unsigned h = shardHeights[shard][posRef];
+                    const auto frame = Controller::buildPhaseATestFrame(h);
+                    if (file.write(frame) != frame.size())
+                        throw std::runtime_error(QString("Unable to append frame in live test: %1").arg(path).toStdString());
+                    ++posRef;
+
+                    {
+                        std::lock_guard g(committedMut);
+                        committedHeights.push_back(h);
+                        if ((prng() % 10u) == 0u)
+                            committedHeights.push_back(h); // duplicate overlap like shard-generation churn
+                    }
+                    if ((prng() % 10u) == 0u && file.write(frame) != frame.size())
+                        throw std::runtime_error(QString("Unable to append duplicate frame in live test: %1").arg(path).toStdString());
+
+                    const auto c = commitCounter.fetch_add(1u, std::memory_order_relaxed) + 1u;
+                    if (c >= stopAfter) {
+                        abort.store(true, std::memory_order_relaxed);
+                        break;
+                    }
+                }
+
+                // Simulate abrupt stop during an in-flight frame on crash cycles.
+                if (abort.load(std::memory_order_relaxed) && posRef < shardHeights[shard].size()) {
+                    const auto frame = Controller::buildPhaseATestFrame(shardHeights[shard][posRef]);
+                    const int n = std::max(1, int(prng() % quint64(frame.size() - 1u)));
+                    if (file.write(frame.constData(), n) != n)
+                        throw std::runtime_error(QString("Unable to append partial frame in live test: %1").arg(path).toStdString());
+                }
+            });
+        }
+        for (auto &th : workers)
+            th.join();
+
+        std::vector<unsigned> expected;
+        {
+            std::lock_guard g(committedMut);
+            expected = committedHeights;
+        }
+        const auto expectedSummary = Controller::computePhaseARecoveryCheckpoint(expected, kBaseFloor);
+
+        const auto first = replaySummaryFromDir(tmp.path(), kBaseFloor);
+        TEST_CHECK_EQUAL(first.failedFiles, size_t(0));
+        TEST_CHECK_EQUAL(first.summary.checkpoint, expectedSummary.checkpoint);
+        TEST_CHECK_EQUAL(first.summary.firstGapHeight, expectedSummary.firstGapHeight);
+
+        const auto second = replaySummaryFromDir(tmp.path(), kBaseFloor);
+        TEST_CHECK_EQUAL(second.failedFiles, size_t(0));
+        TEST_CHECK_EQUAL(second.truncatedFiles, size_t(0));
+        TEST_CHECK_EQUAL(second.summary.checkpoint, first.summary.checkpoint);
+        TEST_CHECK_EQUAL(second.summary.firstGapHeight, first.summary.firstGapHeight);
+    }
+
+    const auto final = replaySummaryFromDir(tmp.path(), kBaseFloor);
+    TEST_CHECK_EQUAL(final.failedFiles, size_t(0));
+    TEST_CHECK(final.summary.checkpoint.has_value());
+    TEST_CHECK_EQUAL(*final.summary.checkpoint, kTip);
 };
 
 TEST_SUITE_END()
