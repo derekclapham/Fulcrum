@@ -162,6 +162,13 @@ public:
     // necessarily the options used in practice (those can be determined by querying the Util::ThreadPool).
     int workQueue = -1;
     int workerThreads = -1;
+    static constexpr int defaultWorkerThreadsReservePct = 25;
+    static constexpr int defaultWorkerThreadsAutoMin = 2;
+    static constexpr int defaultWorkerThreadsAutoMax = 32;
+    int workerThreadsReservePct = defaultWorkerThreadsReservePct;
+    int workerThreadsAutoMin = defaultWorkerThreadsAutoMin;
+    int workerThreadsAutoMax = defaultWorkerThreadsAutoMax;
+    int workerThreadsDetected = -1;
 
     static constexpr int defaultMaxPendingConnections = 60, minMaxPendingConnections = 10, maxMaxPendingConnections = 9999;
     int maxPendingConnections = defaultMaxPendingConnections; ///< comes from config 'max_pending_connections'.
@@ -345,6 +352,23 @@ public:
     static constexpr ProgressiveBootMode defaultProgressiveBootMode = ProgressiveBootMode::Strict;
     ProgressiveBootMode progressiveBootMode = defaultProgressiveBootMode;
     QString progressiveBootModeString() const;
+
+    // config: phase_a_shards
+    // Number of shard files for Phase A capture.
+    // 0 = auto (derive from effective worker thread count, capped internally).
+    static constexpr unsigned defaultPhaseAShards = 0, phaseAShardsMin = 1, phaseAShardsMax = 256;
+    static constexpr bool isPhaseAShardsInRange(unsigned n) {
+        return n == 0 || (n >= phaseAShardsMin && n <= phaseAShardsMax);
+    }
+    unsigned phaseAShards = defaultPhaseAShards;
+
+    // config: phase_a_inflight
+    // Maximum number of in-flight Phase A async shard write jobs.
+    static constexpr unsigned defaultPhaseAInFlight = 256, phaseAInFlightMin = 1, phaseAInFlightMax = 8192;
+    static constexpr bool isPhaseAInFlightInRange(unsigned n) {
+        return n >= phaseAInFlightMin && n <= phaseAInFlightMax;
+    }
+    unsigned phaseAInFlight = defaultPhaseAInFlight;
 };
 
 /// A class encapsulating a simple read-only config file format.  The format is similar to the bitcoin.conf format

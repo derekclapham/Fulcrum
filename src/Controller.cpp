@@ -41,6 +41,8 @@
 #include <QJsonParseError>
 #include <QRegularExpression>
 #include <QSaveFile>
+#include <QSemaphore>
+#include <QtConcurrent/QtConcurrentRun>
 
 #include <algorithm>
 #include <cassert>
@@ -73,6 +75,10 @@ constexpr unsigned kPhaseAAdaptiveBacklogCapHighPressure = 96u;
 constexpr unsigned kPhaseAAdaptiveBacklogCapMediumPressure = 160u;
 constexpr unsigned kPhaseAAdaptiveExtraThrottleHighPressureMsec = 40u;
 constexpr unsigned kPhaseAAdaptiveExtraThrottleMediumPressureMsec = 20u;
+constexpr int kPhaseAFastCaptureAutoShardCap = 16;
+const QString inconsistentStateSorry("\n\nThe database is now likely in an inconsistent state. "
+                                     "To recover, you will need to delete the datadir and do a full resynch. "
+                                     "Sorry!\n");
 
 std::optional<quint32> parsePhaseASegmentIndex(const QString &fileName)
 {
@@ -520,6 +526,138 @@ bool Controller::appendPhaseASegmentRecord(const PreProcessedBlockPtr &ppb)
     return true;
 }
 
+QString Controller::phaseAShardFilePath(const size_t shard) const
+{
+    return phaseASegmentDirPath() + QStringLiteral("/segment-shard-%1.paseg").arg(qulonglong(shard), 2, 10, QLatin1Char('0'));
+}
+
+void Controller::resetPhaseAFastCapture()
+{
+    auto &fc = phaseAFastCapture;
+    if (fc.slotSem && fc.maxInFlight > 0) {
+        // Wait for all async shard writes to finish before we tear down files/state.
+        fc.slotSem->acquire(fc.maxInFlight);
+        fc.slotSem->release(fc.maxInFlight);
+    }
+    for (auto &shPtr : fc.shards) {
+        if (!shPtr || !shPtr->file)
+            continue;
+        std::lock_guard g(shPtr->mut);
+        if (shPtr->file->isOpen() && !shPtr->file->flush()) {
+            Warning() << "Unable to flush Phase A shard file: " << shPtr->file->fileName()
+                      << ": " << shPtr->file->errorString();
+        }
+        shPtr->file.reset();
+        shPtr->bytesSinceFlush = 0;
+    }
+    fc.enabled = false;
+    fc.baseHeight = fc.endHeight = fc.totalBlocks = fc.completedBlocks = 0;
+    fc.contiguousHeight = 0;
+    fc.shardCount = 0;
+    fc.maxInFlight = 0;
+    fc.seen.clear();
+    fc.shards.clear();
+    fc.slotSem.reset();
+}
+
+void Controller::initPhaseAFastCapture(const unsigned baseHeight, const unsigned endHeight)
+{
+    resetPhaseAFastCapture();
+
+    if (endHeight < baseHeight)
+        return;
+
+    auto &fc = phaseAFastCapture;
+    fc.baseHeight = baseHeight;
+    fc.endHeight = endHeight;
+    fc.totalBlocks = endHeight - baseHeight + 1u;
+    fc.completedBlocks = 0u;
+    fc.contiguousHeight = baseHeight - 1u; // unsigned wrap is fine for baseHeight == 0
+    const auto workerThreads = std::max(1, options ? options->workerThreads : 1);
+    const auto autoShardTarget = std::max<size_t>(1u,
+                                                  std::min<size_t>(size_t(workerThreads),
+                                                                   size_t(kPhaseAFastCaptureAutoShardCap)));
+    const auto configuredShards = options ? size_t(options->phaseAShards) : size_t(0u);
+    const auto configuredInFlight = options ? int(options->phaseAInFlight) : int(Options::defaultPhaseAInFlight);
+    const bool inFlightWasConfigured = options && options->phaseAInFlight != Options::defaultPhaseAInFlight;
+    fc.shardCount = configuredShards ? configuredShards : autoShardTarget;
+    fc.maxInFlight = std::max(1, configuredInFlight);
+    fc.seen.assign(fc.totalBlocks, 0u);
+    fc.shards.reserve(fc.shardCount);
+    for (size_t i = 0; i < fc.shardCount; ++i)
+        fc.shards.emplace_back(std::make_unique<PhaseAFastCaptureState::ShardWriter>());
+    fc.slotSem = std::make_unique<QSemaphore>(fc.maxInFlight);
+    if (!QDir().mkpath(phaseASegmentDirPath()))
+        Warning() << "Unable to create Phase A segment directory for sharded capture: " << phaseASegmentDirPath();
+    fc.enabled = true;
+    Log() << "Phase A sharded capture enabled: shards=" << qulonglong(fc.shardCount)
+          << (configuredShards ? " (configured)" : " (auto)")
+          << ", auto_shard_target=" << qulonglong(autoShardTarget)
+          << ", worker_threads=" << workerThreads
+          << ", inflight=" << fc.maxInFlight
+          << ", inflight_source=" << (inFlightWasConfigured ? "configured" : "default")
+          << ", range=" << baseHeight << " -> " << endHeight;
+}
+
+bool Controller::appendPhaseAShardFrame(const size_t shard, const QByteArray &frame)
+{
+    auto &fc = phaseAFastCapture;
+    if (!fc.enabled || shard >= fc.shards.size() || !fc.shards[shard])
+        return false;
+    auto &sh = *fc.shards[shard];
+    std::lock_guard g(sh.mut);
+    if (!sh.file) {
+        sh.file = std::make_unique<QFile>(phaseAShardFilePath(shard));
+        if (!sh.file->open(QIODevice::ReadWrite | QIODevice::Append)) {
+            Warning() << "Unable to open Phase A shard file for append: " << sh.file->fileName()
+                      << ": " << sh.file->errorString();
+            sh.file.reset();
+            return false;
+        }
+    }
+    const auto written = sh.file->write(frame);
+    if (written != frame.size()) {
+        Warning() << "Unable to append full Phase A shard frame to " << sh.file->fileName()
+                  << " (wanted " << frame.size() << ", wrote " << written << ")";
+        return false;
+    }
+    sh.bytesSinceFlush += quint64(frame.size());
+    if (sh.bytesSinceFlush >= kPhaseAFlushEveryBytes) {
+        if (!sh.file->flush()) {
+            Warning() << "Unable to flush Phase A shard file: " << sh.file->fileName()
+                      << ": " << sh.file->errorString();
+            return false;
+        }
+        sh.bytesSinceFlush = 0;
+    }
+    return true;
+}
+
+void Controller::enqueuePhaseAFastCapture(const PreProcessedBlockPtr &ppb)
+{
+    if (!ppb || !sm || !phaseAFastCapture.enabled || !phaseAFastCapture.slotSem)
+        return;
+
+    const auto frame = buildPhaseAFrame(*ppb);
+    const auto height = ppb->height;
+    const auto nTx = ppb->txInfos.size();
+    const auto nIns = ppb->inputs.size();
+    const auto nOuts = ppb->outputs.size();
+    const auto nSH = ppb->hashXAggregated.size();
+    const auto rawBlockSizeBytes = ppb->sizeBytes;
+    const size_t shard = phaseAFastCapture.shardCount ? (size_t(height) % phaseAFastCapture.shardCount) : 0u;
+
+    phaseAFastCapture.slotSem->acquire();
+    QtConcurrent::run([this, shard, frame, height, nTx, nIns, nOuts, nSH, rawBlockSizeBytes]() {
+        const bool ok = appendPhaseAShardFrame(shard, frame);
+        if (phaseAFastCapture.slotSem)
+            phaseAFastCapture.slotSem->release();
+        Util::AsyncOnObject(this, [this, ok, height, nTx, nIns, nOuts, nSH, rawBlockSizeBytes] {
+            onPhaseAFastCaptureComplete(ok, height, nTx, nIns, nOuts, nSH, rawBlockSizeBytes);
+        }, 0, Qt::TimerType::PreciseTimer);
+    });
+}
+
 void Controller::startup()
 {
     /// Note: we tried doing this using AsyncOnObject rather than a signal/slot connection, but on Linux at least those
@@ -841,6 +979,7 @@ void Controller::cleanup()
     stopFlag = true;
     phaseAAdaptiveExtraThrottleMsec.store(0u, std::memory_order_relaxed);
     phaseAAdaptiveBacklogCap.store(0u, std::memory_order_relaxed);
+    resetPhaseAFastCapture();
     if (!flushPhaseASegmentCaptureFile())
         Warning() << "Phase A segment flush failed during cleanup";
     phaseASegmentCapture.activeFile.reset();
@@ -1352,6 +1491,48 @@ struct Controller::StateMachine
     QByteArray mostRecentZmqHashTxNotif;
 };
 
+void Controller::onPhaseAFastCaptureComplete(const bool ok, const unsigned height, const size_t nTx, const size_t nIns,
+                                             const size_t nOuts, const size_t nSH, const size_t rawBlockSizeBytes)
+{
+    if (!sm || sm->state != StateMachine::State::DownloadingBlocks || !phaseAFastCapture.enabled)
+        return;
+    if (!ok) {
+        Fatal() << "Phase A sharded append failed at height " << height << inconsistentStateSorry;
+        sm->state = StateMachine::State::Failure;
+        AGAIN();
+        return;
+    }
+    auto &fc = phaseAFastCapture;
+    if (height < fc.baseHeight || height > fc.endHeight)
+        return;
+
+    process_PrintProgress(QStringLiteral("Captured"), height, nTx, nIns, nOuts, nSH, rawBlockSizeBytes, false);
+
+    const auto idx = size_t(height - fc.baseHeight);
+    if (!fc.seen[idx]) {
+        fc.seen[idx] = 1u;
+        ++fc.completedBlocks;
+    }
+
+    while (fc.contiguousHeight < fc.endHeight) {
+        const unsigned nextHeight = fc.contiguousHeight + 1u;
+        const auto nextIdx = size_t(nextHeight - fc.baseHeight);
+        if (nextIdx >= fc.seen.size() || !fc.seen[nextIdx])
+            break;
+        fc.contiguousHeight = nextHeight;
+    }
+
+    sm->dlResultsHtNext.store(fc.contiguousHeight + 1u, std::memory_order_relaxed);
+
+    if (!storage->isPhaseAReady() && !(fc.contiguousHeight % kPhaseManifestCheckpointInterval))
+        persistPhaseAManifest(kPhaseManifestStateRunning, fc.contiguousHeight, false);
+
+    if (fc.completedBlocks >= fc.totalBlocks && fc.contiguousHeight >= fc.endHeight) {
+        sm->state = StateMachine::State::FinishedDL;
+        AGAIN();
+    }
+}
+
 unsigned Controller::downloadTaskRecommendedThrottleTimeMsec(unsigned bnum) const
 {
     std::shared_lock g(smLock); // this lock guarantees that 'sm' won't be deleted from underneath us
@@ -1719,7 +1900,8 @@ void Controller::process(bool beSilentIfUpToDate)
     } else if (sm->state == State::GetBlocks) {
         FatalAssert(sm->ht >= 0, "Inconsistent state -- sm->ht cannot be negative in State::GetBlocks! FIXME!"); // paranoia
         size_t base = size_t(storage->latestTip().first + 1);
-        if (shouldUseProgressivePhaseAFastPath()) {
+        const bool progressiveFastPath = shouldUseProgressivePhaseAFastPath();
+        if (progressiveFastPath) {
             if (const auto cp = phaseAManifestCheckpointHeight(); cp.has_value()) {
                 const size_t checkpointBase = size_t(*cp) + 1u;
                 if (checkpointBase > base)
@@ -1728,7 +1910,7 @@ void Controller::process(bool beSilentIfUpToDate)
         }
         const size_t tipExclusive = size_t(sm->ht) + 1u;
         if (base >= tipExclusive) {
-            if (shouldUseProgressivePhaseAFastPath()) {
+            if (progressiveFastPath) {
                 // Progressive Phase A already captured this tip (manifest checkpoint is source of truth here).
                 storage->setPhaseAReady(true);
                 persistPhaseAManifest(kPhaseManifestStateReady, unsigned(sm->ht), true, true);
@@ -1736,6 +1918,7 @@ void Controller::process(bool beSilentIfUpToDate)
                 Log() << "Phase A capture reached tip at height " << sm->ht
                       << "; no additional strict block download needed.";
             }
+            resetPhaseAFastCapture();
             sm->state = State::End;
             AGAIN();
             return;
@@ -1750,6 +1933,10 @@ void Controller::process(bool beSilentIfUpToDate)
         sm->lastProgTs = Util::getTimeSecs();
         sm->dlResultsHtNext = sm->startheight = unsigned(base);
         sm->endHeight = unsigned(sm->ht);
+        if (progressiveFastPath)
+            initPhaseAFastCapture(unsigned(base), unsigned(sm->ht));
+        else
+            resetPhaseAFastCapture();
         for (size_t i = 0; i < nTasks; ++i) {
             add_DLBlocksTask(unsigned(base + i), unsigned(sm->ht), nTasks, false);
         }
@@ -1765,6 +1952,7 @@ void Controller::process(bool beSilentIfUpToDate)
                   << ", hashed " << sm->nIns << " " << Util::Pluralize("input", sm->nIns) << " in " << sm->nTx << " "
                   << Util::Pluralize("tx", sm->nTx) << ", added to DB ok.";
         } else {
+            resetPhaseAFastCapture();
             const bool progressivePhaseA = options->progressiveBootMode == Options::ProgressiveBootMode::Progressive
                                            && !storage->isPhaseAReady();
             if (progressivePhaseA) {
@@ -1794,6 +1982,7 @@ void Controller::process(bool beSilentIfUpToDate)
     } else if (sm->state == State::Retry) {
         // normally the result of Rewinding due to reorg, retry right away.
         DebugM("Retrying task again ...");
+        resetPhaseAFastCapture();
         {
             std::lock_guard g(smLock);
             sm.reset();
@@ -1802,6 +1991,7 @@ void Controller::process(bool beSilentIfUpToDate)
     } else if (sm->state == State::RetryInIBD) {
         constexpr double tooFastThresh = 1.0; // seconds
         const bool tooFast = Util::getTimeSecs() - sm->startedTs < tooFastThresh;
+        resetPhaseAFastCapture();
         // in either case reset the state machine
         {
             std::lock_guard g(smLock);
@@ -1820,6 +2010,7 @@ void Controller::process(bool beSilentIfUpToDate)
     } else if (sm->state == State::Failure) {
         // We will try again later via the pollTimer
         Error() << "Failed to synch blocks and/or mempool";
+        resetPhaseAFastCapture();
         {
             std::lock_guard g(smLock);
             sm.reset();
@@ -1827,6 +2018,7 @@ void Controller::process(bool beSilentIfUpToDate)
         enablePollTimer = true;
         emit synchFailure();
     } else if (sm->state == State::End) {
+        resetPhaseAFastCapture();
         // Marker for "Phase B" readiness: only set when strict indexed tip is actually caught up.
         if (!storage->isPhaseBReady()) {
             const auto strictTip = storage->latestTip().first;
@@ -2012,6 +2204,12 @@ void Controller::on_putCommon(CtlTask *task, const T &p, const int expectedState
 // runs in our thread as the slot for putBlock
 void Controller::on_putBlock(CtlTask *task, PreProcessedBlockPtr p)
 {
+    if (sm && shouldUseProgressivePhaseAFastPath() && phaseAFastCapture.enabled) {
+        if (!isTaskDeleted(task) && sm->state == StateMachine::State::DownloadingBlocks && !stopFlag) {
+            enqueuePhaseAFastCapture(p);
+            return;
+        }
+    }
     on_putCommon(task, p, StateMachine::State::DownloadingBlocks, QStringLiteral("DownloadingBlocks"));
 }
 
@@ -2154,12 +2352,6 @@ void Controller::process_DownloadingBlocks()
     //if (auto backlog = sm->dlResults.size(); backlog < 100 || ct > 100) {
     //    DebugM("dlresults - processed: ", ct, ", backlog: ", backlog);
     //}
-}
-
-namespace {
-    const QString inconsistentStateSorry("\n\nThe database is now likely in an inconsistent state. "
-                                         "To recover, you will need to delete the datadir and do a full resynch. "
-                                         "Sorry!\n");
 }
 
 bool Controller::process_VerifyAndAddBlock(PreProcessedBlockPtr ppb)

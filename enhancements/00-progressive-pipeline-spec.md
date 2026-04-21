@@ -45,6 +45,12 @@ Expected operator flow (fresh boot):
 4. If restarted, Fulcrum resumes from latest committed phase checkpoint.
 5. When Phase C completes, state becomes FULL_READY.
 
+Advanced tuning keys (optional, not required for default UX):
+1. `worker_threads` (+ `worker_threads_reserve_pct`, `worker_threads_min`, `worker_threads_max`) for CPU-side processing parallelism.
+2. `bitcoind_clients` for RPC fetch concurrency to bitcoind.
+3. `phase_a_shards` for Phase A shard-file parallelism (`0` = auto).
+4. `phase_a_inflight` for maximum in-flight async Phase A shard-write jobs.
+
 ## 5. Phase Model
 
 ## Phase A: Canonical Block Capture
@@ -111,6 +117,12 @@ Crash/restart durability:
 
 Outcome target:
 - Phase A should be bounded primarily by sustained sequential write bandwidth and decode CPU, not by random metadata I/O.
+
+Current implementation status (2026-04-21):
+1. Phase A sharded capture is active and writes to `datadir/phase_a_segments/segment-shard-*.paseg`.
+2. Shard count auto-derives from effective `worker_threads` (capped at 16) unless `phase_a_shards` is explicitly configured.
+3. In-flight write depth is explicitly tunable via `phase_a_inflight` (default `256`), enforced by a semaphore.
+4. Startup logs now report shard-mode (`auto` vs `configured`) with effective shard/worker/inflight values.
 
 ## Phase B: Confirmed History Construction
 
@@ -673,6 +685,7 @@ Structured log events for:
 4. readiness changes,
 5. recovery and rewind events,
 6. per-phase throughput snapshots.
+7. effective startup concurrency selections (worker threads, bitcoind RPC clients, Phase A shard count, Phase A inflight window).
 
 Metrics (counters/gauges):
 1. `progressive_phase{phase}`
@@ -803,6 +816,13 @@ This checklist is the build order for the first production implementation.
 - [x] Enable progressive Phase A fast path:
   - in `progressive` mode before `PHASE_A_READY`, block processing uses append-only capture (skips strict `storage->addBlock` path)
   - download base can resume from manifest checkpoint (`phase_a_checkpoint_height`) to avoid reprocessing loops
+- [x] Tie Phase A shard parallelism to worker-thread sizing and expose override.
+  - [x] `phase_a_shards=0` (default) now auto-selects shard count from effective `worker_threads` (capped)
+  - [x] `phase_a_shards>0` pins shard count explicitly
+  - [x] startup capture log reports `shards`, mode (`auto|configured`), and `worker_threads`
+- [x] Expose Phase A in-flight write depth as a tunable config (`phase_a_inflight`).
+  - [x] default remains `256` for parity with prior behavior
+  - [x] startup capture log reports effective `inflight` and source (`default|configured`)
 - [ ] Implement fixed memory pools and global watermark backpressure.
   - [ ] add adaptive backlog throttling for progressive Phase A based on:
     - segment flush pressure (`flush()` latency tiers)
@@ -856,10 +876,14 @@ This checklist is the build order for the first production implementation.
 ### I. API and Operator Surface
 
 - [x] Implement `progressive_boot_mode` (`progressive|strict|dual`) config parsing.
+- [x] Implement Phase A shard-count config parsing (`phase_a_shards` with `0=auto`, bounded positive override).
+- [x] Implement Phase A inflight-window config parsing (`phase_a_inflight`, bounded positive integer).
 - [ ] Implement all `progressive_b_*`, `progressive_c_*`, `progressive_d_*` config parsing.
 - [x] Surface readiness in startup and stats:
   - startup log includes mode + `PHASE_A_READY`/`PHASE_B_READY`
   - `/stats` includes `Controller.Progressive Boot` map
+  - startup log includes effective worker-thread selection and bitcoind RPC client count
+  - startup capture log includes effective `shards` + `inflight` selections
 - [x] Implement progressive-mode RPC readiness gate for the main Electrum server:
   - pre-ready calls now return `METHOD_NOT_READY` (`Code_App_MethodNotReady`)
   - payload includes `method`, `current_readiness`, `required_readiness` (JSON string in error message)

@@ -1143,21 +1143,80 @@ void App::parseArgs()
         Util::AsyncOnObject(this, [this]{ Debug() << "config: workqueue = " << tpool->extantJobLimit(); });
     } else
         options->workQueue = tpool->extantJobLimit(); // so stats() knows what was auto-configured
+    // Worker thread auto-tuning controls:
+    // - worker_threads > 0: explicit manual override
+    // - worker_threads = 0 or unset: auto size based on detected cores, reserve %, min/max clamps.
+    int workerThreadsReservePct = Options::defaultWorkerThreadsReservePct;
+    if (conf.hasValue("worker_threads_reserve_pct")) {
+        bool ok;
+        const int val = conf.intValue("worker_threads_reserve_pct", workerThreadsReservePct, &ok);
+        if (!ok || val < 0 || val > 90)
+            throw BadArgs("worker_threads_reserve_pct: bad value. Specify an integer in [0, 90]");
+        workerThreadsReservePct = val;
+    }
+    int workerThreadsAutoMin = Options::defaultWorkerThreadsAutoMin;
+    if (conf.hasValue("worker_threads_min")) {
+        bool ok;
+        const int val = conf.intValue("worker_threads_min", workerThreadsAutoMin, &ok);
+        if (!ok || val < 1)
+            throw BadArgs("worker_threads_min: bad value. Specify an integer >= 1");
+        workerThreadsAutoMin = val;
+    }
+    int workerThreadsAutoMax = Options::defaultWorkerThreadsAutoMax;
+    if (conf.hasValue("worker_threads_max")) {
+        bool ok;
+        const int val = conf.intValue("worker_threads_max", workerThreadsAutoMax, &ok);
+        if (!ok || val < 1)
+            throw BadArgs("worker_threads_max: bad value. Specify an integer >= 1");
+        workerThreadsAutoMax = val;
+    }
+
+    const int detectedVirtualThreads = std::max(1, tpool->maxThreadCount());
+    const int detectedPhysicalCores = int(std::max(1u, Util::getNPhysicalProcessors()));
+    const int detectedThreads = std::max(1, std::min(detectedVirtualThreads, detectedPhysicalCores));
+    const int effectiveAutoMin = std::min(workerThreadsAutoMin, detectedThreads);
+    const int effectiveAutoMax = std::min(workerThreadsAutoMax, detectedThreads);
+    if (effectiveAutoMax < effectiveAutoMin) {
+        throw BadArgs(QString("worker_threads_max (%1) cannot be less than worker_threads_min (%2) after clamping to detected cores (%3)")
+                      .arg(workerThreadsAutoMax).arg(workerThreadsAutoMin).arg(detectedThreads));
+    }
+    const int reserveThreads = (detectedThreads * workerThreadsReservePct + 99) / 100; // ceil(detected*pct/100)
+    const int autoWorkerThreads = std::clamp(std::max(1, detectedThreads - reserveThreads),
+                                             effectiveAutoMin, effectiveAutoMax);
+
+    options->workerThreadsDetected = detectedThreads;
+    options->workerThreadsReservePct = workerThreadsReservePct;
+    options->workerThreadsAutoMin = workerThreadsAutoMin;
+    options->workerThreadsAutoMax = workerThreadsAutoMax;
+
+    int configuredWorkerThreads = autoWorkerThreads;
     if (conf.hasValue("worker_threads")) {
         bool ok;
-        int val = conf.intValue("worker_threads", 0, &ok);
+        const int val = conf.intValue("worker_threads", 0, &ok);
         if (!ok || val < 0)
             throw BadArgs("worker_threads: bad value. Specify an integer >= 0");
         if (val > int(Util::getNVirtualProcessors()))
             throw BadArgs(QString("worker_threads: Specified value of %1 exceeds the detected number of virtual processors of %2")
                           .arg(val).arg(Util::getNVirtualProcessors()));
-        if (val > 0 && !tpool->setMaxThreadCount(val))
-            throw BadArgs(QString("worker_threads: Unable to set worker threads to %1").arg(val));
-        options->workerThreads = val; // save advisory value for stats(), etc code
-        // log this later in case we are in syslog mode
-        Util::AsyncOnObject(this, [val,this]{ Debug() << "config: worker_threads = " << val << " (configured: " << tpool->maxThreadCount() << ")"; });
-    } else
-        options->workerThreads = tpool->maxThreadCount(); // so stats() knows what was auto-configured
+        if (val > 0)
+            configuredWorkerThreads = val;
+    }
+    if (!tpool->setMaxThreadCount(configuredWorkerThreads))
+        throw BadArgs(QString("worker_threads: Unable to set worker threads to %1").arg(configuredWorkerThreads));
+    options->workerThreads = configuredWorkerThreads; // save advisory value for stats(), etc code
+    // log this later in case we are in syslog mode
+        Util::AsyncOnObject(this, [this, configuredWorkerThreads, autoWorkerThreads, detectedThreads,
+                               workerThreadsReservePct, workerThreadsAutoMin, workerThreadsAutoMax]{
+        const bool manualOverride = configuredWorkerThreads != autoWorkerThreads;
+        Log() << "Worker threads: " << configuredWorkerThreads
+              << (manualOverride ? " (manual override)" : " (auto)")
+              << ", detected_cores = " << detectedThreads
+              << ", reserve_pct = " << workerThreadsReservePct
+              << ", min = " << workerThreadsAutoMin
+              << ", max = " << workerThreadsAutoMax
+              << ", auto_target = " << autoWorkerThreads
+              << ", configured = " << tpool->maxThreadCount();
+    });
     // max_pending_connections
     if (conf.hasValue("max_pending_connections")) {
         bool ok;
@@ -1404,7 +1463,7 @@ void App::parseArgs()
             throw BadArgs(QString("%1: please specify a value in the range [%2, %3]").arg(name)
                           .arg(options->bdNClientsMin).arg(options->bdNClientsMax));
         options->bdNClients = n;
-        Util::AsyncOnObject(this, [n, name]{ DebugM("config: ", name, " = ", n); });
+        Util::AsyncOnObject(this, [n, name]{ LogM("Bitcoin RPC clients: ", n, " (", name, ")"); });
     }
 
     // conf: max_reorg
@@ -1637,6 +1696,28 @@ void App::parseArgs()
                           .arg(mode));
         }
         Util::AsyncOnObject(this, [mode] { DebugM("config: progressive_boot_mode = ", mode); });
+    }
+
+    // conf: phase_a_shards
+    if (conf.hasValue("phase_a_shards")) {
+        bool ok{};
+        const int val = conf.intValue("phase_a_shards", int(Options::defaultPhaseAShards), &ok);
+        if (!ok || val < 0 || !Options::isPhaseAShardsInRange(unsigned(val)))
+            throw BadArgs(QString("phase_a_shards: bad value. Specify 0 (auto) or an integer in [%1, %2]")
+                          .arg(Options::phaseAShardsMin).arg(Options::phaseAShardsMax));
+        options->phaseAShards = unsigned(val);
+        Util::AsyncOnObject(this, [val] { DebugM("config: phase_a_shards = ", val); });
+    }
+
+    // conf: phase_a_inflight
+    if (conf.hasValue("phase_a_inflight")) {
+        bool ok{};
+        const int val = conf.intValue("phase_a_inflight", int(Options::defaultPhaseAInFlight), &ok);
+        if (!ok || val < 0 || !Options::isPhaseAInFlightInRange(unsigned(val)))
+            throw BadArgs(QString("phase_a_inflight: bad value. Specify an integer in [%1, %2]")
+                          .arg(Options::phaseAInFlightMin).arg(Options::phaseAInFlightMax));
+        options->phaseAInFlight = unsigned(val);
+        Util::AsyncOnObject(this, [val] { DebugM("config: phase_a_inflight = ", val); });
     }
 
     // CLI: --db-upgrade

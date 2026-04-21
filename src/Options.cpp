@@ -149,6 +149,10 @@ QVariantMap Options::toMap() const
     m["max_history"] = maxHistory;
     m["workqueue"] = workQueue;
     m["worker_threads"] = workerThreads;
+    m["worker_threads_detected"] = workerThreadsDetected;
+    m["worker_threads_reserve_pct"] = workerThreadsReservePct;
+    m["worker_threads_min"] = workerThreadsAutoMin;
+    m["worker_threads_max"] = workerThreadsAutoMax;
     m["max_pending_connections"] = maxPendingConnections;
     // tor related
     m["tor_hostname"] = torHostName.has_value() ? QVariant(*torHostName) : QVariant();
@@ -206,6 +210,10 @@ QVariantMap Options::toMap() const
     m["upnp"] = upnp;
     // progressive boot mode
     m["progressive_boot_mode"] = progressiveBootModeString();
+    // phase_a_shards
+    m["phase_a_shards"] = phaseAShards;
+    // phase_a_inflight
+    m["phase_a_inflight"] = phaseAInFlight;
 
     return m;
 }
