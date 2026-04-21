@@ -300,6 +300,7 @@ private:
                              quint64 *mergedRecordsOut = nullptr, quint64 *mergedFilesOut = nullptr);
     bool runPhaseBBulkIngest(std::optional<unsigned> *checkpointOut = nullptr,
                              quint64 *ingestedRecordsOut = nullptr, quint64 *ingestedFilesOut = nullptr);
+    bool runPhaseBProgressivePipeline(const QString &trigger, bool prepareResources);
     bool shouldUseProgressivePhaseAFastPath() const;
     bool isProgressivePhaseACaughtUpTo(int daemonTipHeight) const;
     mutable std::mutex phaseAManifestMut;

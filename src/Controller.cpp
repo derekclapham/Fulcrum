@@ -1422,6 +1422,82 @@ bool Controller::runPhaseBBulkIngest(std::optional<unsigned> *checkpointOut,
     return true;
 }
 
+bool Controller::runPhaseBProgressivePipeline(const QString &trigger, const bool prepareResources)
+{
+    if (!storage || options->progressiveBootMode != Options::ProgressiveBootMode::Progressive)
+        return false;
+    if (!storage->isPhaseAReady() || storage->isPhaseBReady())
+        return false;
+
+    if (prepareResources) {
+        // Ensure Phase A hot-path state is fully drained before heavy Phase B file/DB work starts.
+        resetPhaseAFastCapture();
+        if (!flushPhaseASegmentCaptureFile())
+            Warning() << "Phase B prep: Phase A segment flush failed before starting Phase B";
+        phaseASegmentCapture.activeFile.reset();
+        Log() << "Phase B prep: drained Phase A workers/queues and flushed capture files.";
+    }
+
+    Log() << "Phase B start trigger: " << trigger;
+
+    quint64 phaseBFrames = 0, phaseBTxHashes = 0;
+    std::optional<unsigned> phaseBCp;
+    if (const auto recoveredBCp = recoverPhaseBCheckpointFromSegments(&phaseBFrames, &phaseBTxHashes);
+        recoveredBCp.has_value()) {
+        phaseBCp = *recoveredBCp;
+        const auto priorCp = phaseBManifestCheckpointHeight();
+        if (!priorCp.has_value() || *priorCp != *recoveredBCp) {
+            Log() << "Phase B checkpoint reconciled from segment replay: "
+                  << (priorCp.has_value() ? QString::number(*priorCp) : QStringLiteral("<none>"))
+                  << " -> " << *recoveredBCp;
+        }
+    }
+    quint64 runRecords = 0, runFiles = 0;
+    const bool runGenOk = runPhaseBRunGeneration(&phaseBCp, &runRecords, &runFiles);
+    if (runGenOk) {
+        Log() << "Phase B startup run generation status: run_files=" << qulonglong(runFiles)
+              << ", run_records=" << qulonglong(runRecords)
+              << ", checkpoint=" << (phaseBCp.has_value() ? QString::number(*phaseBCp) : QStringLiteral("<none>"));
+    }
+    quint64 mergedRecords = 0, mergedFiles = 0;
+    bool mergeOk = false;
+    if (options->phaseBMergeEnable) {
+        mergeOk = runPhaseBShardMerge(&phaseBCp, &mergedRecords, &mergedFiles);
+        if (mergeOk) {
+            Log() << "Phase B startup shard-merge status: merged_files=" << qulonglong(mergedFiles)
+                  << ", merged_records=" << qulonglong(mergedRecords)
+                  << ", checkpoint=" << (phaseBCp.has_value() ? QString::number(*phaseBCp) : QStringLiteral("<none>"));
+        }
+    } else {
+        Log() << "Phase B startup shard-merge skipped (phase_b_merge_enable=0)";
+    }
+    quint64 ingestedRecords = 0, ingestedFiles = 0;
+    const bool ingestOk = runPhaseBBulkIngest(&phaseBCp, &ingestedRecords, &ingestedFiles);
+    if (ingestOk) {
+        Log() << "Phase B startup bulk-ingest status: ingested_files=" << qulonglong(ingestedFiles)
+              << ", ingested_records=" << qulonglong(ingestedRecords)
+              << ", checkpoint=" << (phaseBCp.has_value() ? QString::number(*phaseBCp) : QStringLiteral("<none>"));
+    }
+
+    const bool phaseBPartial = runGenOk || mergeOk || ingestOk;
+    const bool phaseBReadyNow = ingestOk && phaseBCp.has_value();
+    if (phaseBReadyNow && !storage->isPhaseBReady()) {
+        storage->setPhaseBReady(true);
+        Log() << "Phase B transition: " << kPhaseManifestStateBReady;
+    } else if (phaseBPartial) {
+        Log() << "Phase B transition: " << kPhaseManifestStateBPartial;
+    }
+
+    const QString phaseBState = phaseBReadyNow ? kPhaseManifestStateBReady
+                            : (phaseBPartial ? kPhaseManifestStateBPartial
+                                             : (phaseBCp.has_value() ? kPhaseManifestStateBRunning
+                                                                     : kPhaseManifestStateBBootstrap));
+    persistPhaseBManifest(phaseBState, phaseBCp, phaseBReadyNow, phaseBFrames, phaseBTxHashes,
+                          runRecords, runFiles, mergedRecords, mergedFiles,
+                          ingestedRecords, ingestedFiles, true);
+    return true;
+}
+
 Controller::PhaseARecoveryCheckpointSummary
 Controller::computePhaseARecoveryCheckpoint(std::vector<unsigned> heights, const unsigned baseFloor)
 {
@@ -2390,62 +2466,8 @@ void Controller::startup()
     bool phaseBReady = storage->isPhaseBReady();
     if (options->progressiveBootMode == Options::ProgressiveBootMode::Progressive) {
         if (phaseAReady && !phaseBReady) {
-            quint64 phaseBFrames = 0, phaseBTxHashes = 0;
-            std::optional<unsigned> phaseBCp;
-            if (const auto recoveredBCp = recoverPhaseBCheckpointFromSegments(&phaseBFrames, &phaseBTxHashes);
-                recoveredBCp.has_value()) {
-                phaseBCp = *recoveredBCp;
-                const auto priorCp = phaseBManifestCheckpointHeight();
-                if (!priorCp.has_value() || *priorCp != *recoveredBCp) {
-                    Log() << "Phase B checkpoint reconciled from segment replay: "
-                          << (priorCp.has_value() ? QString::number(*priorCp) : QStringLiteral("<none>"))
-                          << " -> " << *recoveredBCp;
-                }
-            }
-            quint64 runRecords = 0, runFiles = 0;
-            const bool runGenOk = runPhaseBRunGeneration(&phaseBCp, &runRecords, &runFiles);
-            if (runGenOk) {
-                Log() << "Phase B startup run generation status: run_files=" << qulonglong(runFiles)
-                      << ", run_records=" << qulonglong(runRecords)
-                      << ", checkpoint=" << (phaseBCp.has_value() ? QString::number(*phaseBCp) : QStringLiteral("<none>"));
-            }
-            quint64 mergedRecords = 0, mergedFiles = 0;
-            bool mergeOk = false;
-            if (options->phaseBMergeEnable) {
-                mergeOk = runPhaseBShardMerge(&phaseBCp, &mergedRecords, &mergedFiles);
-                if (mergeOk) {
-                    Log() << "Phase B startup shard-merge status: merged_files=" << qulonglong(mergedFiles)
-                          << ", merged_records=" << qulonglong(mergedRecords)
-                          << ", checkpoint=" << (phaseBCp.has_value() ? QString::number(*phaseBCp) : QStringLiteral("<none>"));
-                }
-            } else {
-                Log() << "Phase B startup shard-merge skipped (phase_b_merge_enable=0)";
-            }
-            quint64 ingestedRecords = 0, ingestedFiles = 0;
-            const bool ingestOk = runPhaseBBulkIngest(&phaseBCp, &ingestedRecords, &ingestedFiles);
-            if (ingestOk) {
-                Log() << "Phase B startup bulk-ingest status: ingested_files=" << qulonglong(ingestedFiles)
-                      << ", ingested_records=" << qulonglong(ingestedRecords)
-                      << ", checkpoint=" << (phaseBCp.has_value() ? QString::number(*phaseBCp) : QStringLiteral("<none>"));
-            }
-
-            const bool phaseBPartial = runGenOk || mergeOk || ingestOk;
-            const bool phaseBReadyNow = ingestOk && phaseBCp.has_value();
-            if (phaseBReadyNow && !storage->isPhaseBReady()) {
-                storage->setPhaseBReady(true);
-                phaseBReady = true;
-                Log() << "Phase B transition: " << kPhaseManifestStateBReady;
-            } else if (phaseBPartial) {
-                Log() << "Phase B transition: " << kPhaseManifestStateBPartial;
-            }
-
-            const QString phaseBState = phaseBReadyNow ? kPhaseManifestStateBReady
-                                    : (phaseBPartial ? kPhaseManifestStateBPartial
-                                                     : (phaseBCp.has_value() ? kPhaseManifestStateBRunning
-                                                                             : kPhaseManifestStateBBootstrap));
-            persistPhaseBManifest(phaseBState, phaseBCp, phaseBReadyNow, phaseBFrames, phaseBTxHashes,
-                                  runRecords, runFiles, mergedRecords, mergedFiles,
-                                  ingestedRecords, ingestedFiles, true);
+            runPhaseBProgressivePipeline(QStringLiteral("startup"), false);
+            phaseBReady = storage->isPhaseBReady();
         } else if (phaseBReady) {
             const auto tip = storage->latestTip().first;
             persistPhaseBManifest(kPhaseManifestStateBReady,
@@ -3897,6 +3919,12 @@ void Controller::process(bool beSilentIfUpToDate)
                 storage->setPhaseAReady(true);
             persistPhaseAManifest(kPhaseManifestStateReady, sm->endHeight, true, true);
             maybeEmitUpToDateForProgressiveServing();
+            if (progressivePhaseA) {
+                // Release any residual download staging state before kicking off Phase B in-process.
+                sm->dlResults.clear();
+                sm->dlResultsApproxBytes.store(0u, std::memory_order_relaxed);
+                runPhaseBProgressivePipeline(QStringLiteral("phase-a-complete"), true);
+            }
         }
         {
             std::lock_guard g(smLock);
