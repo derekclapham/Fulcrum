@@ -43,9 +43,11 @@
 #include <QJsonDocument>
 #include <QJsonParseError>
 #include <QRegularExpression>
+#include <QCoreApplication>
 #include <QSaveFile>
 #include <QSet>
 #include <QTimeZone>
+#include <QTimer>
 
 #include <algorithm>
 #include <array>
@@ -2068,27 +2070,40 @@ bool Controller::runPhaseCFastPipeline(const QString &trigger)
     if (!storage->isPhaseBReady() || storage->isPhaseCReady())
         return false;
 
-    // Crash-recovery precondition: if a prior fast-sync attempt left the FAST_SYNC_IN_PROGRESS
-    // marker set, the DB has partial writes (headers / txnum2txhash DRAs, utxoset, etc.) that
-    // can't be safely combined with a fresh attempt. Refuse cleanly and instruct the operator.
+    // Crash-recovery preconditions.
+    //
+    // The DB must be in a clean state — either truly empty (fresh progressive-fast boot) or at
+    // least untouched by any prior Phase C writer. Two checks cover the failure modes:
+    //
+    //   1. FAST_SYNC_IN_PROGRESS marker set — a prior fast-sync attempt crashed between
+    //      launchFastC3Builder (which stamps the marker) and commitFastSyncReady (which clears
+    //      it). The DB has partial writes that can't safely merge with a fresh attempt.
+    //   2. headers DRA has rows — something wrote to the canonical indexes. Could be a crashed
+    //      fast-sync that didn't even get to stamp its marker, or a partially-run traditional
+    //      Phase C. Either way, FAST-C.3's appendHeader path requires an empty DRA.
+    //
+    // If either fires, we EXIT Fulcrum cleanly with a prominent instruction to wipe the
+    // datadir. Falling back to traditional Phase C here is worse: it would hit the same DRA
+    // invariant violation and crash non-obviously. Exiting cleanly surfaces the actionable
+    // "wipe and retry" to the operator rather than burying it in a FATAL stack trace.
+    //
+    // Use QTimer::singleShot(0, quit) so we return cleanly from the current callback first,
+    // letting any in-flight async work finish without racing with app shutdown.
+    const auto refuseAndExit = [](const QString &reason) {
+        Warning() << "Phase C fast-sync: " << reason
+                  << " The DB is in a half-synced state that cannot be safely resumed. "
+                  << "Wipe the datadir and retry (or disable progressive-fast mode for "
+                  << "traditional Phase C resync). Exiting.";
+        QTimer::singleShot(0, qApp, []{ qApp->quit(); });
+    };
     if (storage->isFastSyncInProgress()) {
-        Warning() << "Phase C fast-sync: FAST_SYNC_IN_PROGRESS marker is set from a prior "
-                  << "incomplete attempt. The DB is in a half-synced state — wipe the datadir "
-                  << "and retry (or disable progressive-fast mode to resync via traditional "
-                  << "Phase C from scratch). Refusing to start.";
-        return false;
+        refuseAndExit(QStringLiteral("FAST_SYNC_IN_PROGRESS marker is set from a prior incomplete attempt."));
+        return true; // suppress fallback — we're exiting
     }
-
-    // Crash-recovery precondition: if the headers DRA has ANY rows at this point, some prior
-    // sync (traditional Phase C or a crashed fast-sync that didn't even manage to set its
-    // marker) wrote to the canonical indexes. FAST-C.3's appendHeader path requires the DRA
-    // to start empty (height 0), so we'd immediately fail the invariant. Surface the issue
-    // before doing anything else.
     if (const auto tipOpt = storage->latestHeight(); tipOpt.has_value()) {
-        Warning() << "Phase C fast-sync: storage already reports latestHeight=" << *tipOpt
-                  << " — the headers DRA is non-empty. A prior sync attempt started writing. "
-                  << "Wipe the datadir and retry. Refusing to start.";
-        return false;
+        refuseAndExit(QStringLiteral("headers DRA is non-empty (latestHeight=%1) — a prior sync started writing.")
+                          .arg(*tipOpt));
+        return true; // suppress fallback — we're exiting
     }
 
     Log() << "Phase C fast-sync start trigger: " << trigger;
