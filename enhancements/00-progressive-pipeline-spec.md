@@ -925,12 +925,20 @@ This checklist is the build order for the first production implementation.
   - [x] progressive Phase A append-only fast path now disables automatically after `PHASE_B_READY`.
   - [x] node re-enters strict `addBlock` replay path for spend-state/full-table parity construction.
   - [x] `PHASE_C_READY` transition now occurs on strict catch-up completion (`tip-already-synced` and `strict-replay-catchup` triggers).
-- [ ] Implement large batch write path and idempotent commit boundaries.
-- [ ] Implement rollback delta windows and bounded reorg rewind.
-- [ ] Implement invariants:
+- [x] Implement large batch write path and idempotent commit boundaries.
+  - [x] strict replay now emits deterministic Phase C checkpoint commits with monotonic `c_commit_seq`.
+  - [x] checkpoint commits are windowed by `phase_c_checkpoint_window_blocks` and persisted crash-safely in `phase_c_manifest.json`.
+- [x] Implement rollback delta windows and bounded reorg rewind.
+  - [x] reorg metadata now tracked with monotonic `c_reorg_epoch`.
+  - [x] bounded rewind policy enforced with `phase_c_reorg_delta_window_blocks` and checkpoint rewind logging.
+  - [x] deep reorg during progressive serving clears `PHASE_C_READY` and re-enters `C_RUNNING`.
+- [x] Implement invariants:
   - `balance == fold(listunspent)`
   - consistent spend/unspent state per height view
-- [ ] Implement parity checks vs strict reference path before `PHASE_C_READY`.
+  - [x] sampled HashX invariants are checked before `PHASE_C_READY` transition; failures block readiness.
+- [x] Implement parity checks vs strict reference path before `PHASE_C_READY`.
+  - [x] readiness transition now requires txnum->txhash probe + checkpoint parity (`phase_a`, `phase_b`, storage tip).
+  - [x] readiness transition is blocked with explicit reason if parity probes fail.
 
 ### H. Phase D Implementation (Stewardship)
 
@@ -957,6 +965,9 @@ This checklist is the build order for the first production implementation.
     - `phase_b_tip_first`
     - `phase_b_ingest_batch_records`
     - `phase_b_compaction_throttle`
+  - [x] initial Phase C parsing now exists for:
+    - `phase_c_checkpoint_window_blocks`
+    - `phase_c_reorg_delta_window_blocks`
   - [ ] add Phase D promotion config surface (including enable/disable for automatic strict promotion after `PHASE_D_READY`).
 - [x] Surface readiness in startup and stats:
   - startup log includes mode + `PHASE_A_READY`/`PHASE_B_READY`/`PHASE_C_READY`
@@ -974,7 +985,7 @@ This checklist is the build order for the first production implementation.
     - balance/listunspent/utxo/rpa/reusable methods require `PHASE_C_READY`
 - [ ] Implement full status API fields for readiness, phase, indexed coverage, and required readiness map.
   - [x] `Server` stats now expose `progressiveReadiness.current` and `progressiveReadiness.required_by_method`.
-  - [ ] still pending: explicit `phase`, `phase_tip_height`, and `fully_indexed_height`.
+  - [x] `Server` stats now expose explicit `phase`, `phase_tip_height`, and `fully_indexed_height`.
 - [ ] Implement strict/progressive/dual endpoint behavior exactly as specified.
   - [x] progressive startup no longer requires strict indexed tip parity before exposing the server
   - [ ] full strict/progressive/dual endpoint matrix still pending
