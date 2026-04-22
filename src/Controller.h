@@ -243,6 +243,7 @@ private:
         QString trigger;          ///< trigger string from the original runPhaseCFastPipeline caller
         QString snapshotPath;     ///< cached from options at launch time
         quint32 snapshotHeight{}; ///< resolved snapshot base-block height
+        QByteArray snapshotBaseBlockHash; ///< 32 bytes, internal byte order — from snapshot header
         bool smokeMode = false;   ///< true when endHeight was overridden via fastsync_smoke_end_height;
                                   ///< suppresses FAST-C.2/6 so the partial-range path doesn't produce an
                                   ///< inconsistent DB (utxoset at snapshotHeight vs indexes only up to endHeight)

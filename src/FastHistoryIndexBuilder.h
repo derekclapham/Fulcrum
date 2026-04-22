@@ -18,11 +18,14 @@
 //
 #pragma once
 
+#include "BlockScanner.h"
+
 #include <QByteArray>
 #include <QObject>
 #include <QString>
 
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <vector>
 
@@ -44,39 +47,48 @@ namespace rocksdb { class WriteBatch; }
 ///   4. Call `Storage::finalizeFastSync` once the last batch commits.
 ///   5. Emit `finished(ok, msg)`.
 ///
-/// Current implementation is SEQUENTIAL — one in-flight RPC at a time,
-/// chained via callbacks on the Controller thread. Parallelism across
-/// block ranges is a follow-up optimization: the writer path (DBRecordArray
-/// appends) is strictly sequential, so parallelism can only target the
-/// parser side (getblock → parseGetBlockV3). This class's public shape
-/// already allows that future change without API churn.
+/// Parallelism model: up to `inFlightDepth` RPC chains (getblockhash → getblock v=3 → parse)
+/// run concurrently. Because bitcoind processes each connection's requests sequentially, the
+/// real concurrency comes from BitcoinDMgr's multi-client pool — different heights can be
+/// fetched against different bitcoind TCP connections in parallel.
 ///
-/// Thread affinity: this QObject lives on the Controller thread. All
-/// callbacks from `BitcoinDMgr` are queued back to the same thread. Batch
-/// commits block that thread briefly (a few ms per ~100-block commit).
+/// The writer side (`Storage::applyFastSyncBlock`) is strictly sequential: the `headers` and
+/// `txnum2txhash` column families are DBRecordArray-backed, which means strictly-increasing
+/// record numbers. We enforce in-order writes via a reorder buffer (`completed` map):
+/// parsed blocks are keyed by height and drained in ascending order to the writer whenever
+/// the next-expected height becomes available.
+///
+/// On error at any stage, the builder latches a `cancelled` flag so stale in-flight RPC
+/// callbacks become no-ops, then emits `finished(false, err)` once.
+///
+/// Thread affinity: this QObject lives on the Controller thread. All callbacks from
+/// `BitcoinDMgr` are queued back to the same thread, so no additional synchronization is
+/// required across the builder's internal state.
 class FastHistoryIndexBuilder : public QObject
 {
     Q_OBJECT
 public:
-    /// @param bdmgr        Bitcoin RPC manager — lifetime must outlive this object.
-    /// @param storage      Storage instance to write into.
-    /// @param segmentDir   Absolute path to `datadir/phase_a_segments/`.
-    /// @param startHeight  First block height to fetch & index (inclusive). Typically 0.
-    /// @param endHeight    Last block height to fetch & index (inclusive). For fast-sync
-    ///                     this is `snapshotHeight - reorgBuffer` so that FAST-C.5's
-    ///                     tip catch-up produces undo info for the reorg-protection window.
-    /// @param parent       QObject parent — typically the Controller.
+    /// @param bdmgr          Bitcoin RPC manager — lifetime must outlive this object.
+    /// @param storage        Storage instance to write into.
+    /// @param segmentDir     Absolute path to `datadir/phase_a_segments/`.
+    /// @param startHeight    First block height to fetch & index (inclusive). Typically 0.
+    /// @param endHeight      Last block height to fetch & index (inclusive).
+    /// @param inFlightDepth  Max concurrent RPC chains. 0 = pick a sensible default (4).
+    ///                       Larger values parallelize across bitcoind RPC connections but
+    ///                       also increase peak memory (one ParsedBlock per in-flight height).
+    /// @param parent         QObject parent — typically the Controller.
     FastHistoryIndexBuilder(BitcoinDMgr *bdmgr,
                             Storage *storage,
                             QString segmentDir,
                             uint32_t startHeight,
                             uint32_t endHeight,
+                            unsigned inFlightDepth,
                             QObject *parent = nullptr);
     ~FastHistoryIndexBuilder() override;
 
     /// Kick off the pipeline. The pre-pass runs synchronously (fast, local-disk),
-    /// then the first `getblockhash` RPC is fired. Returns immediately — observe
-    /// the `progress` and `finished` signals for completion.
+    /// then the first `inFlightDepth` getblockhash RPCs are fired. Returns immediately.
+    /// Observe the `progress` and `finished` signals for completion.
     /// Returns false if the pre-pass failed (bad .paseg files, height range
     /// inconsistent with prefix-sum map). On false, `*errorOut` is populated.
     bool start(QString *errorOut);
@@ -92,10 +104,19 @@ signals:
     void finished(bool ok, QString message);
 
 private:
-    void fetchNext();
+    /// Ensure in-flight RPC chains are topped up to `inFlightDepth`. Called after every
+    /// successful write so completed heights free up a slot for new fetches.
+    void pumpFetches();
+    /// Fire a getblockhash for a specific height; the chain proceeds to getblock v=3 on success.
+    void fireFetchForHeight(uint32_t height);
     void onBlockhashResult(uint32_t height, const QByteArray &hashHex);
     void onBlockResult(uint32_t height, const QVariantMap &response);
     void onRpcFailure(uint32_t height, const QString &where, const QString &err);
+    /// Drain any consecutive heights starting from `nextWriteHeight` out of the `completed`
+    /// reorder buffer into the batch. Calls `Storage::applyFastSyncBlock` in height order.
+    /// Returns false on write-side error (stream has ended for this run); caller surfaces.
+    bool drainCompletedBlocks(QString *errorOut);
+    /// Force-commit the current batch. Mirrors the old single-threaded commit path.
     bool commitBatch(QString *errorOut);
     void finishOK();
     void finishWithError(const QString &err);
@@ -105,18 +126,34 @@ private:
     const QString segmentDir;
     const uint32_t startHeight;
     const uint32_t endHeight;
+    const unsigned inFlightDepth;
 
     /// (height → txNum0) prefix sum; index is absolute block height.
     std::vector<quint64> txNum0ByHeight;
 
-    uint32_t nextHeight{};
+    /// Next height to dispatch a getblockhash for. Monotonically advances up to endHeight+1.
+    uint32_t nextFetchHeight{};
+    /// Next height the writer will consume. Blocks are written in strict ascending order.
+    uint32_t nextWriteHeight{};
+    /// How many RPC chains are currently in flight (dispatched but not yet delivered).
+    unsigned inFlightCount = 0;
+    /// Reorder buffer: parsed blocks awaiting in-order write. Keyed by height for O(log n)
+    /// min-find. On regtest this is tiny; on mainnet bounded by `inFlightDepth`.
+    std::map<uint32_t, BlockScanner::ParsedBlock> completed;
+
     std::unique_ptr<rocksdb::WriteBatch> batch;
     unsigned blocksInBatch = 0;
     uint64_t bytesInBatch = 0;
 
+    /// Latches on first error. Subsequent callbacks become no-ops so we don't double-emit
+    /// `finished` or attempt further writes on a corrupt batch.
+    bool cancelled = false;
     bool done = false;
 
     /// Commit the current batch whenever it reaches either threshold.
     static constexpr unsigned kBatchBlockThreshold = 100;
     static constexpr uint64_t kBatchByteThreshold = 32u * 1024u * 1024u; // 32 MiB
+    /// Fallback default for inFlightDepth when caller passes 0. Matches BitcoinDMgr's default
+    /// bdNClients — one RPC per connection keeps the pool busy without over-saturating.
+    static constexpr unsigned kDefaultInFlightDepth = 4;
 };

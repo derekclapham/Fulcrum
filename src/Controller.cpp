@@ -2068,6 +2068,29 @@ bool Controller::runPhaseCFastPipeline(const QString &trigger)
     if (!storage->isPhaseBReady() || storage->isPhaseCReady())
         return false;
 
+    // Crash-recovery precondition: if a prior fast-sync attempt left the FAST_SYNC_IN_PROGRESS
+    // marker set, the DB has partial writes (headers / txnum2txhash DRAs, utxoset, etc.) that
+    // can't be safely combined with a fresh attempt. Refuse cleanly and instruct the operator.
+    if (storage->isFastSyncInProgress()) {
+        Warning() << "Phase C fast-sync: FAST_SYNC_IN_PROGRESS marker is set from a prior "
+                  << "incomplete attempt. The DB is in a half-synced state — wipe the datadir "
+                  << "and retry (or disable progressive-fast mode to resync via traditional "
+                  << "Phase C from scratch). Refusing to start.";
+        return false;
+    }
+
+    // Crash-recovery precondition: if the headers DRA has ANY rows at this point, some prior
+    // sync (traditional Phase C or a crashed fast-sync that didn't even manage to set its
+    // marker) wrote to the canonical indexes. FAST-C.3's appendHeader path requires the DRA
+    // to start empty (height 0), so we'd immediately fail the invariant. Surface the issue
+    // before doing anything else.
+    if (const auto tipOpt = storage->latestHeight(); tipOpt.has_value()) {
+        Warning() << "Phase C fast-sync: storage already reports latestHeight=" << *tipOpt
+                  << " — the headers DRA is non-empty. A prior sync attempt started writing. "
+                  << "Wipe the datadir and retry. Refusing to start.";
+        return false;
+    }
+
     Log() << "Phase C fast-sync start trigger: " << trigger;
 
     // Prerequisite: snapshot path must be configured and readable. The path may point at either:
@@ -2137,6 +2160,7 @@ bool Controller::runPhaseCFastPipeline(const QString &trigger)
     fastSyncState = FastSyncState{};
     fastSyncState.trigger = trigger;
     fastSyncState.snapshotPath = options->fastsyncSnapshotPath;
+    fastSyncState.snapshotBaseBlockHash = hdr.baseBlockHash;
 
     // ---- Branch A: operator override via fastsync_smoke_end_height ----
     // When set > 0, FAST-C.3 runs ONLY for [0, smoke_end_height]. FAST-C.2 / FAST-C.6 are
@@ -2214,10 +2238,15 @@ bool Controller::launchFastC3Builder(quint32 endHeight, const QString &trigger, 
         if (errorOut) *errorOut = QStringLiteral("FastHistoryIndexBuilder already active");
         return false;
     }
+
     const QString segmentDir = phaseASegmentDirPath();
 
+    // In-flight depth: reuse the `fastsync_shist_workers` option. 0 = use the builder's
+    // internal default (currently 4). The builder treats this as a parser-side parallelism
+    // knob; the writer path remains sequential.
+    const unsigned inFlightDepth = options->fastsyncShistWorkers;
     fastC3Builder = std::make_unique<FastHistoryIndexBuilder>(
-        bitcoindmgr.get(), storage.get(), segmentDir, 0u, endHeight, this);
+        bitcoindmgr.get(), storage.get(), segmentDir, 0u, endHeight, inFlightDepth, this);
 
     connect(fastC3Builder.get(), &FastHistoryIndexBuilder::progress, this,
             [](uint32_t currentHeight, uint32_t totalBlocks) {
@@ -2234,6 +2263,13 @@ bool Controller::launchFastC3Builder(quint32 endHeight, const QString &trigger, 
         if (errorOut) *errorOut = QStringLiteral("FAST-C.3 start failed: %1").arg(startErr);
         return false;
     }
+
+    // Builder is running. Stamp the FAST_SYNC_IN_PROGRESS marker NOW — once we hit this line,
+    // the next writer batch could land at any moment. If Fulcrum crashes before FAST-C.6 commits,
+    // the marker remains set and the next boot's precondition in runPhaseCFastPipeline forces
+    // the operator to wipe before retrying. This is the only guardrail against silently
+    // combining partial fast-sync writes with a subsequent fresh attempt.
+    storage->setFastSyncInProgress(true);
     return true;
 }
 
@@ -2331,24 +2367,70 @@ void Controller::onFastC3Finished(bool ok, const QString &message, const QString
         return;
     }
 
-    // FAST-C.6: atomic PHASE_C_READY + phase_b_txh:* DeleteRange. After this, the server is
-    // "Phase-C-complete at snapshot height"; traditional addBlock picks up [snapshotHeight+1, tip]
-    // from the controller state machine's natural polling cycle.
-    if (!storage->commitFastSyncReady(&err)) {
-        Warning() << "FAST-C.6 commit failed: " << err
-                  << ". DB is in an ambiguous state — investigate before retrying.";
-        // Don't fall back here — PHASE_C_READY is not set, so the next boot can re-attempt.
-        return;
-    }
+    // Reorg safety re-check — FAST-C.1-extended: between the initial snapshot header resolve
+    // (where we locked in `fastSyncState.snapshotHeight`) and now, a mainnet reorg could have
+    // orphaned the snapshot's base block. If that happened, FAST-C.3's indexes and FAST-C.2's
+    // utxoset reflect a dead chain, and flipping PHASE_C_READY would leave the server serving
+    // stale data.
+    //
+    // Re-query `getblockheader` on the base block hash. If bitcoind reports confirmations < 0,
+    // the hash is not in the main chain — abort FAST-C.6, leave PHASE_C_READY unset. A subsequent
+    // boot can retry or fall back to traditional Phase C.
+    //
+    // The commit itself is deferred to the RPC callback (finishFastSyncAfterReorgCheck).
+    QByteArray baseHashDisplay(fastSyncState.snapshotBaseBlockHash.size(), Qt::Uninitialized);
+    for (int i = 0; i < fastSyncState.snapshotBaseBlockHash.size(); ++i)
+        baseHashDisplay[i] = fastSyncState.snapshotBaseBlockHash[fastSyncState.snapshotBaseBlockHash.size() - 1 - i];
+    const QString baseHashHex = QString::fromLatin1(baseHashDisplay.toHex());
 
-    Log() << "Snapshot fast-sync complete: PHASE_C_READY set at height "
-          << fastSyncState.snapshotHeight << ". "
-          << "Tip catch-up for [" << (fastSyncState.snapshotHeight + 1)
-          << ", bitcoind tip] will proceed via traditional addBlock on the next poll.";
+    Log() << "FAST-C.6 pre-commit: verifying snapshot base block " << baseHashHex
+          << " is still in the main chain ...";
 
-    // Kick the state machine so it starts downloading the post-snapshot blocks without waiting
-    // for the next regular poll interval.
-    AGAIN();
+    auto onReorgResult = [this, trigger](const RPC::Message &resp) {
+        const QVariantMap m = resp.result().toMap();
+        bool ok = false;
+        const auto confirmations = m.value(QStringLiteral("confirmations")).toLongLong(&ok);
+        if (!ok) {
+            Warning() << "FAST-C.6 pre-commit: bitcoind returned unparseable 'confirmations' "
+                      << "on the base-block getblockheader; aborting fast-sync commit.";
+            return;
+        }
+        if (confirmations < 0) {
+            Warning() << "FAST-C.6 pre-commit: snapshot base block was orphaned during fast-sync "
+                      << "(confirmations=" << confirmations << "). "
+                      << "Refusing to flip PHASE_C_READY. Wipe datadir and retry with a fresh "
+                      << "snapshot, or fall back to traditional Phase C on next boot.";
+            // PHASE_C_READY stays unset; partial DB state is recoverable via wipe or retry.
+            return;
+        }
+        QString err;
+        if (!storage->commitFastSyncReady(&err)) {
+            Warning() << "FAST-C.6 commit failed: " << err
+                      << ". DB is in an ambiguous state — investigate before retrying.";
+            return;
+        }
+        Log() << "Snapshot fast-sync complete: PHASE_C_READY set at height "
+              << fastSyncState.snapshotHeight
+              << " (base block confirmed with " << confirmations << " confirmations). "
+              << "Tip catch-up for [" << (fastSyncState.snapshotHeight + 1)
+              << ", bitcoind tip] will proceed via traditional addBlock on the next poll.";
+        AGAIN();
+    };
+    auto onReorgError = [this, baseHashHex](const RPC::Message &resp) {
+        Warning() << "FAST-C.6 pre-commit: getblockheader " << baseHashHex
+                  << " returned error (snapshot base may have been orphaned): "
+                  << resp.errorMessage()
+                  << ". Refusing to flip PHASE_C_READY.";
+    };
+    auto onReorgFail = [this, baseHashHex](const RPC::Message::Id &, const QString &msg) {
+        Warning() << "FAST-C.6 pre-commit: getblockheader " << baseHashHex
+                  << " transport failure: " << msg
+                  << ". Refusing to flip PHASE_C_READY (conservative — bitcoind may be down).";
+    };
+
+    bitcoindmgr->submitRequest(this, IdMixin::newId(), QStringLiteral("getblockheader"),
+                               QVariantList{baseHashHex, true},
+                               onReorgResult, onReorgError, onReorgFail);
 }
 
 bool Controller::maybeTransitionToPhaseCReady(const unsigned checkpointHeight, const QStringView trigger)

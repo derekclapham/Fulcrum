@@ -559,10 +559,11 @@ public:
     std::optional<TxNum> resolveTxNum(const QByteArray &txHash) const;
 
     /// FAST-C.6 atomic commit: flip `PHASE_C_READY` in the meta CF AND `DeleteRange` the
-    /// `phase_b_txh:*` temp index that Phase B populated and fast-sync no longer needs.
-    /// Both writes go into a single `rocksdb::WriteBatch`, so either both land or neither does
-    /// — if Fulcrum crashes mid-commit, startup sees PHASE_C_READY unset and `phase_b_txh`
-    /// still intact, and fast-sync or traditional Phase C can retry safely.
+    /// `phase_b_txh:*` temp index that Phase B populated and fast-sync no longer needs, AND
+    /// clear the `FAST_SYNC_IN_PROGRESS` marker. All three writes go into a single
+    /// `rocksdb::WriteBatch`, so either all land or none do — if Fulcrum crashes mid-commit,
+    /// startup sees PHASE_C_READY unset, `phase_b_txh` still intact, and the
+    /// FAST_SYNC_IN_PROGRESS marker still set. The operator can choose to wipe + retry.
     ///
     /// Preconditions:
     ///   - `PHASE_B_READY` must be set (we enforce this, not the caller).
@@ -572,6 +573,20 @@ public:
     ///
     /// Returns false on DB error or precondition violation.
     bool commitFastSyncReady(QString *errorOut);
+
+    /// Write the `FAST_SYNC_IN_PROGRESS` marker to meta CF. Called by
+    /// Controller::runPhaseCFastPipeline BEFORE launching the FAST-C.3 builder. If Fulcrum
+    /// crashes before FAST-C.6 commits, the marker stays set — the next boot's
+    /// isFastSyncInProgress() check surfaces that the DB is in a half-complete fast-sync state
+    /// and the operator must wipe before retrying.
+    ///
+    /// Deliberately NOT idempotent at the RocksDB level: every call writes unconditionally,
+    /// even if already set. Call once per fast-sync attempt.
+    void setFastSyncInProgress(bool val);
+
+    /// Query the FAST_SYNC_IN_PROGRESS marker. Returns true if a prior fast-sync attempt wrote
+    /// the marker and did not subsequently clear it via commitFastSyncReady. Thread-safe.
+    bool isFastSyncInProgress() const;
 
 signals:
     /// Emitted as one of the last things in startup(), after the DB has been fully opened and is ready to go.

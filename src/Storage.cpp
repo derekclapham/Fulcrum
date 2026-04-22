@@ -55,6 +55,7 @@
 #include <QByteArray>
 #include <QDir>
 #include <QFileInfo>
+#include <QRandomGenerator> // used by bulkLoadUtxosFromSnapshot's sampled validator
 #include <QStorageInfo> // used to check disk size when upgrading db from Fulcrum 1.x -> 2.x
 #include <QSysInfo>
 #include <QVector> // we use this for the Height2Hash cache to save on memcopies since it's implicitly shared.
@@ -167,6 +168,7 @@ namespace {
     static const bool falseMem = false, trueMem = true;
     static const rocksdb::Slice kMeta{"meta"}, kDirty{"dirty"}, kUtxoCount{"utxo_count"}, kRpaNeedsFullCheck{"rpa_needs_full_check"},
                                 kPhaseAReady{"PHASE_A_READY"}, kPhaseBReady{"PHASE_B_READY"}, kPhaseCReady{"PHASE_C_READY"},
+                                kFastSyncInProgress{"FAST_SYNC_IN_PROGRESS"},
                                 kTrue(reinterpret_cast<const char *>(&trueMem), sizeof(trueMem)),
                                 kFalse(reinterpret_cast<const char *>(&falseMem), sizeof(falseMem));
     static const QByteArray kPhaseBTxHashHeightPrefix{"phase_b_txh:"};
@@ -4573,6 +4575,32 @@ bool Storage::bulkLoadUtxosFromSnapshot(::CoreUtxoSetReader::Reader &reader,
     quint64 lastProgressAt = 0;
     const quint64 expected = reader.coinsCount();
 
+    // Sampled consistency validator: before streaming begins, pick a random set of entry indices.
+    // As we encounter matching indices during the stream we stash a copy of the canonical (TXO,
+    // TXOInfo) pair. After all batches commit, we re-read each sample from the utxoset CF and
+    // compare byte-for-byte. Catches any corruption in the hashX computation, txNum resolution,
+    // Amount conversion, or TXOInfo serialization that would otherwise silently produce wrong
+    // query results.
+    //
+    // Sample size: min(kSampleTarget, expected). On regtest with 516 UTXOs we sample ~100 (20%);
+    // on mainnet with 140M we sample 100 (~7e-5%) — weak but catches gross corruption, and the
+    // cost is negligible (100 extra GenericDBGet calls).
+    constexpr quint64 kSampleTarget = 100u;
+    std::unordered_set<quint64> sampledIndices;
+    std::vector<std::pair<TXO, TXOInfo>> sampledEntries;
+    if (expected > 0) {
+        const quint64 sampleN = std::min<quint64>(kSampleTarget, expected);
+        sampledIndices.reserve(sampleN);
+        sampledEntries.reserve(sampleN);
+        // Fischer-Yates-style sampling without replacement: pick sampleN unique indices from
+        // [0, expected). For small sampleN vs expected, simple rejection sampling is fine.
+        auto *rng = QRandomGenerator::global();
+        while (quint64(sampledIndices.size()) < sampleN) {
+            const quint64 idx = rng->generate64() % expected;
+            sampledIndices.insert(idx);
+        }
+    }
+
     // Helper: commit the current write batch and reset it. The batch is moved-in so we don't
     // thrash allocations on tight loops.
     auto commitBatch = [&](rocksdb::WriteBatch &batch, size_t entriesInBatch) -> bool {
@@ -4661,6 +4689,13 @@ bool Storage::bulkLoadUtxosFromSnapshot(::CoreUtxoSetReader::Reader &reader,
         TXO txo{.txHash = entry.txHash, .outN = static_cast<IONum>(entry.outN)};
         const CompactTXO ctxo(info.txNum, txo.outN);
 
+        // Sampled validator: if this entry's ordinal position is in our pre-selected sample set,
+        // stash a COPY of (TXO, TXOInfo) before it gets moved into the batch. We'll re-read from
+        // the utxoset CF after all commits and confirm the stored bytes round-trip.
+        if (sampledIndices.contains(totalEntries)) {
+            sampledEntries.emplace_back(txo, info);
+        }
+
         // UTXOBatch::add enqueues both the utxoset and shunspent writes, and advances utxoCt.
         ub->add(std::move(txo), std::move(info), ctxo);
 
@@ -4714,6 +4749,61 @@ bool Storage::bulkLoadUtxosFromSnapshot(::CoreUtxoSetReader::Reader &reader,
     }
 
     Log() << "Snapshot bulk-load complete: " << totalEntries << " utxos written in " << t0.msecStr() << " msec";
+
+    // Sampled consistency validator. For every entry we stashed during the stream, re-read its
+    // (TXO → TXOInfo) from the utxoset CF and compare against the expected serialized bytes.
+    // Any mismatch indicates a write bug, a hashX-computation regression, a txNum-resolution
+    // error, or silent amount/script corruption — all of which would manifest as wrong query
+    // results to Electrum clients. Better to fail loud here than ship a broken DB.
+    if (!sampledEntries.empty()) {
+        const Tic tValidate;
+        size_t checked = 0, mismatched = 0;
+        QString firstMismatch;
+        for (const auto &[txo, expectedInfo] : sampledEntries) {
+            static const QString errCtx("bulkLoadUtxosFromSnapshot: sampled validator");
+            const auto readback = GenericDBGet<TXOInfo>(p->db, p->db.utxoset, ToSlice(Serialize(txo)),
+                                                        /*missingOk=*/true, errCtx,
+                                                        /*acceptExtraBytesAtEnd=*/false,
+                                                        p->db.defReadOpts);
+            ++checked;
+            if (!readback.has_value()) {
+                ++mismatched;
+                if (firstMismatch.isEmpty()) {
+                    firstMismatch = QStringLiteral("txo %1:%2 missing from utxoset after commit")
+                                        .arg(QString(txo.txHash.toHex())).arg(txo.outN);
+                }
+                continue;
+            }
+            // Compare the critical fields; tokenDataPtr is null for BTC so isn't checked.
+            if (readback->amount != expectedInfo.amount
+                || readback->hashX != expectedInfo.hashX
+                || readback->confirmedHeight != expectedInfo.confirmedHeight
+                || readback->txNum != expectedInfo.txNum) {
+                ++mismatched;
+                if (firstMismatch.isEmpty()) {
+                    // Amount → int64 via `x / satoshi()`; confirmedHeight is std::optional so
+                    // unwrap with value_or(UINT32_MAX) as a sentinel (real heights never hit that).
+                    firstMismatch = QStringLiteral("txo %1:%2 readback mismatch: amount=%3 vs %4, hashX=%5 vs %6, height=%7 vs %8, txNum=%9 vs %10")
+                                        .arg(QString(txo.txHash.toHex())).arg(txo.outN)
+                                        .arg(qlonglong(readback->amount / bitcoin::Amount::satoshi()))
+                                        .arg(qlonglong(expectedInfo.amount / bitcoin::Amount::satoshi()))
+                                        .arg(QString(readback->hashX.toHex()))
+                                        .arg(QString(expectedInfo.hashX.toHex()))
+                                        .arg(readback->confirmedHeight.value_or(std::numeric_limits<BlockHeight>::max()))
+                                        .arg(expectedInfo.confirmedHeight.value_or(std::numeric_limits<BlockHeight>::max()))
+                                        .arg(qulonglong(readback->txNum))
+                                        .arg(qulonglong(expectedInfo.txNum));
+                }
+            }
+        }
+        if (mismatched > 0) {
+            if (errorOut) *errorOut = QStringLiteral("sampled validator: %1/%2 mismatches — first: %3")
+                                          .arg(mismatched).arg(checked).arg(firstMismatch);
+            return false;
+        }
+        Log() << "Snapshot bulk-load: sampled validator passed " << checked << "/" << checked
+              << " spot-checks in " << tValidate.msecStr() << " msec";
+    }
 
     // Emit a final progress tick only if the in-loop throttle didn't already emit at this exact
     // (totalEntries, expected) pair. Avoids a duplicate log line at 100%.
@@ -4995,6 +5085,24 @@ bool Storage::finalizeFastSync(QString *errorOut)
     }
 }
 
+void Storage::setFastSyncInProgress(const bool val)
+{
+    if (!p->db.meta) return;
+    static const QString errPrefix("Error saving FAST_SYNC_IN_PROGRESS marker to the meta db");
+    const auto &slice = val ? kTrue : kFalse;
+    GenericDBPut(p->db, p->db.meta, kFastSyncInProgress, slice, errPrefix, p->db.defWriteOpts);
+    DebugM("Wrote FAST_SYNC_IN_PROGRESS = ", val, " to db");
+}
+
+bool Storage::isFastSyncInProgress() const
+{
+    if (!p->db.meta) return false;
+    static const QString errPrefix("Error reading FAST_SYNC_IN_PROGRESS marker from the meta db");
+    const auto opt = GenericDBGet<bool>(p->db, p->db.meta, kFastSyncInProgress, /*missingOk=*/true,
+                                        errPrefix, /*acceptExtraBytesAtEnd=*/false, p->db.defReadOpts);
+    return opt.value_or(false);
+}
+
 std::optional<TxNum> Storage::resolveTxNum(const QByteArray &txHash) const
 {
     // Thin wrapper over the txhash2txnumMgr lookup, exposed publicly so FAST-C.2's bulk-loader
@@ -5043,6 +5151,14 @@ bool Storage::commitFastSyncReady(QString *errorOut)
         endKey[endKey.size() - 1] = char(kPhaseBTxHashHeightPrefix.back() + 1);
         if (auto st = batch.DeleteRange(p->db.meta, ToSlice(beginKey), ToSlice(endKey)); !st.ok()) {
             if (errorOut) *errorOut = QStringLiteral("commitFastSyncReady: batch DeleteRange phase_b_txh failed: %1")
+                                          .arg(StatusString(st));
+            return false;
+        }
+        // Clear the FAST_SYNC_IN_PROGRESS marker — fast-sync is now considered successfully
+        // committed. This write is part of the same atomic batch as PHASE_C_READY flip and the
+        // phase_b_txh DeleteRange, so a crash between these three operations is not possible.
+        if (auto st = batch.Put(p->db.meta, kFastSyncInProgress, kFalse); !st.ok()) {
+            if (errorOut) *errorOut = QStringLiteral("commitFastSyncReady: batch Put FAST_SYNC_IN_PROGRESS=false failed: %1")
                                           .arg(StatusString(st));
             return false;
         }

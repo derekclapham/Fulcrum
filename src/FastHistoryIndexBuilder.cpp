@@ -32,18 +32,23 @@
 #include <QVariantList>
 #include <QVariantMap>
 
+#include <algorithm>
+#include <utility>
+
 FastHistoryIndexBuilder::FastHistoryIndexBuilder(BitcoinDMgr *bdmgr_,
                                                  Storage *storage_,
                                                  QString segmentDir_,
                                                  uint32_t startHeight_,
                                                  uint32_t endHeight_,
+                                                 unsigned inFlightDepth_,
                                                  QObject *parent)
     : QObject(parent),
       bdmgr(bdmgr_),
       storage(storage_),
       segmentDir(std::move(segmentDir_)),
       startHeight(startHeight_),
-      endHeight(endHeight_)
+      endHeight(endHeight_),
+      inFlightDepth(inFlightDepth_ > 0 ? inFlightDepth_ : kDefaultInFlightDepth)
 {
 }
 
@@ -60,13 +65,12 @@ bool FastHistoryIndexBuilder::start(QString *errorOut)
                                       .arg(startHeight).arg(endHeight);
         return false;
     }
-    if (done) {
+    if (done || cancelled) {
         if (errorOut) *errorOut = QStringLiteral("FastHistoryIndexBuilder: already finished (reuse not supported)");
         return false;
     }
 
     // --- Pre-pass: build the (height → txNum0) prefix-sum map from .paseg files.
-    // This is fast (~seconds on mainnet) and does no bitcoind I/O.
     PhaseASegmentReader::PrefixSumResult psum;
     QString psumErr;
     Log() << "FAST-C.3: building (height → txNum0) prefix-sum from " << segmentDir;
@@ -88,26 +92,35 @@ bool FastHistoryIndexBuilder::start(QString *errorOut)
     Log() << "FAST-C.3: prefix-sum ready — " << psum.totalTxCount << " transactions across "
           << (psum.maxHeight + 1) << " blocks (" << tPsum.msecStr() << " ms)";
 
-    // --- Prepare the first WriteBatch. We carry it across RPC callbacks until it hits the
-    // batch-block/byte threshold, then commit + reset.
+    // --- Prepare the writer-side batch. Same batch handling as before — flushed whenever it
+    //     crosses kBatchBlockThreshold or kBatchByteThreshold.
     batch = std::make_unique<rocksdb::WriteBatch>();
     blocksInBatch = 0;
     bytesInBatch = 0;
-    nextHeight = startHeight;
+    nextFetchHeight = startHeight;
+    nextWriteHeight = startHeight;
+    inFlightCount = 0;
 
-    Log() << "FAST-C.3: main scan starting [" << startHeight << ", " << endHeight << "]";
+    Log() << "FAST-C.3: main scan starting [" << startHeight << ", " << endHeight
+          << "] with " << inFlightDepth << " in-flight RPC chain(s)";
 
-    // Kick off the first RPC. All subsequent fetches are driven by completion callbacks.
-    fetchNext();
+    // Fire the initial in-flight batch. pumpFetches() rate-limits to inFlightDepth.
+    pumpFetches();
     return true;
 }
 
-void FastHistoryIndexBuilder::fetchNext()
+void FastHistoryIndexBuilder::pumpFetches()
 {
-    if (done) return;
-
-    if (nextHeight > endHeight) {
-        // Done with main scan. Commit any remaining batch, then finalize.
+    if (cancelled || done) return;
+    while (inFlightCount < inFlightDepth && nextFetchHeight <= endHeight) {
+        fireFetchForHeight(nextFetchHeight);
+        ++nextFetchHeight;
+        ++inFlightCount;
+    }
+    // Edge case: we've drained all completed blocks AND nothing is in flight AND nothing left
+    // to fetch → we're done. This path covers the case where endHeight < startHeight (empty
+    // range) which should have been caught earlier, but also the final write of the last block.
+    if (inFlightCount == 0 && nextFetchHeight > endHeight && nextWriteHeight > endHeight) {
         QString err;
         if (blocksInBatch > 0 && !commitBatch(&err)) {
             finishWithError(QStringLiteral("final batch commit failed: %1").arg(err));
@@ -118,48 +131,44 @@ void FastHistoryIndexBuilder::fetchNext()
             return;
         }
         finishOK();
-        return;
     }
+}
 
-    const uint32_t h = nextHeight;
-    auto onSuccess = [this, h](const RPC::Message &resp) {
-        if (done) return;
+void FastHistoryIndexBuilder::fireFetchForHeight(uint32_t height)
+{
+    auto onSuccess = [this, height](const RPC::Message &resp) {
+        if (cancelled || done) return;
         const QByteArray hashHex = resp.result().toByteArray();
-        onBlockhashResult(h, hashHex);
+        onBlockhashResult(height, hashHex);
     };
-    auto onError = [this, h](const RPC::Message &resp) {
-        if (done) return;
-        onRpcFailure(h, QStringLiteral("getblockhash"), resp.errorMessage());
+    auto onError = [this, height](const RPC::Message &resp) {
+        if (cancelled || done) return;
+        onRpcFailure(height, QStringLiteral("getblockhash"), resp.errorMessage());
     };
-    auto onFail = [this, h](const RPC::Message::Id &, const QString &msg) {
-        if (done) return;
-        onRpcFailure(h, QStringLiteral("getblockhash"), msg);
+    auto onFail = [this, height](const RPC::Message::Id &, const QString &msg) {
+        if (cancelled || done) return;
+        onRpcFailure(height, QStringLiteral("getblockhash"), msg);
     };
-
     bdmgr->submitRequest(this, IdMixin::newId(), QStringLiteral("getblockhash"),
-                         QVariantList{qulonglong(h)},
+                         QVariantList{qulonglong(height)},
                          onSuccess, onError, onFail);
 }
 
 void FastHistoryIndexBuilder::onBlockhashResult(uint32_t height, const QByteArray &hashHex)
 {
-    if (done) return;
-    // bitcoind returns the hash in display hex (big-endian order). getblock accepts the same
-    // representation verbatim, so we pass it through without decoding here.
+    if (cancelled || done) return;
     auto onSuccess = [this, height](const RPC::Message &resp) {
-        if (done) return;
-        const QVariantMap m = resp.result().toMap();
-        onBlockResult(height, m);
+        if (cancelled || done) return;
+        onBlockResult(height, resp.result().toMap());
     };
     auto onError = [this, height](const RPC::Message &resp) {
-        if (done) return;
+        if (cancelled || done) return;
         onRpcFailure(height, QStringLiteral("getblock v=3"), resp.errorMessage());
     };
     auto onFail = [this, height](const RPC::Message::Id &, const QString &msg) {
-        if (done) return;
+        if (cancelled || done) return;
         onRpcFailure(height, QStringLiteral("getblock v=3"), msg);
     };
-
     bdmgr->submitRequest(this, IdMixin::newId(), QStringLiteral("getblock"),
                          QVariantList{QString::fromLatin1(hashHex), qulonglong(3)},
                          onSuccess, onError, onFail);
@@ -167,7 +176,7 @@ void FastHistoryIndexBuilder::onBlockhashResult(uint32_t height, const QByteArra
 
 void FastHistoryIndexBuilder::onBlockResult(uint32_t height, const QVariantMap &response)
 {
-    if (done) return;
+    if (cancelled || done) return;
 
     BlockScanner::ParsedBlock parsed;
     QString parseErr;
@@ -181,47 +190,65 @@ void FastHistoryIndexBuilder::onBlockResult(uint32_t height, const QVariantMap &
         return;
     }
 
-    // Resolve txNum0 from the pre-pass map.
-    if (height >= txNum0ByHeight.size()) {
-        finishWithError(QStringLiteral("block %1: out of range in prefix-sum map (map size %2)")
-                            .arg(height).arg(txNum0ByHeight.size()));
+    // Parked completed block; drain any in-order prefix.
+    completed.emplace(height, std::move(parsed));
+
+    // This fetch is no longer in flight; we'll top up after draining.
+    Q_ASSERT(inFlightCount > 0);
+    --inFlightCount;
+
+    QString err;
+    if (!drainCompletedBlocks(&err)) {
+        finishWithError(err);
         return;
     }
-    const quint64 txNum0 = txNum0ByHeight[height];
 
-    QString applyErr;
-    if (!storage->applyFastSyncBlock(height, txNum0, parsed, *batch, &applyErr)) {
-        finishWithError(QStringLiteral("applyFastSyncBlock(%1) failed: %2").arg(height).arg(applyErr));
-        return;
-    }
+    // Continue pumping: every drain frees up potentially many slots (if we caught up to a
+    // contiguous run), and the final-block path is handled inside pumpFetches() when there's
+    // nothing left to do.
+    pumpFetches();
+}
 
-    // Rough size accounting. WriteBatch::GetDataSize is authoritative if we want to be
-    // precise; a running estimate based on parsed block size is good enough for cadence
-    // control. We approximate as "number of tx hashes + scripts" to avoid a per-block
-    // measurement cost, scaled by a constant factor picked from traditional Phase C ratios.
-    bytesInBatch += static_cast<uint64_t>(batch->GetDataSize());
-    ++blocksInBatch;
+bool FastHistoryIndexBuilder::drainCompletedBlocks(QString *errorOut)
+{
+    while (true) {
+        auto it = completed.find(nextWriteHeight);
+        if (it == completed.end()) break;  // next expected height not ready yet
 
-    // Emit progress every 1000 blocks to avoid log spam.
-    if (blocksInBatch > 0 && (height % 1000u == 0u)) {
-        emit progress(height, endHeight - startHeight + 1u);
-    }
+        const uint32_t h = it->first;
+        BlockScanner::ParsedBlock pb = std::move(it->second);
+        completed.erase(it);
 
-    // Commit if we've hit either threshold. Note bytesInBatch is the *latest* data size
-    // (includes all un-committed writes), not a per-block delta.
-    if (blocksInBatch >= kBatchBlockThreshold || bytesInBatch >= kBatchByteThreshold) {
-        QString commitErr;
-        if (!commitBatch(&commitErr)) {
-            finishWithError(QStringLiteral("batch commit at block %1 failed: %2").arg(height).arg(commitErr));
-            return;
+        if (h >= txNum0ByHeight.size()) {
+            if (errorOut) *errorOut = QStringLiteral("block %1: out of range in prefix-sum map (map size %2)")
+                                          .arg(h).arg(txNum0ByHeight.size());
+            return false;
+        }
+        const quint64 txNum0 = txNum0ByHeight[h];
+
+        QString applyErr;
+        if (!storage->applyFastSyncBlock(h, txNum0, pb, *batch, &applyErr)) {
+            if (errorOut) *errorOut = QStringLiteral("applyFastSyncBlock(%1) failed: %2").arg(h).arg(applyErr);
+            return false;
+        }
+
+        bytesInBatch = static_cast<uint64_t>(batch->GetDataSize());
+        ++blocksInBatch;
+        ++nextWriteHeight;
+
+        if (h % 1000u == 0u) {
+            emit progress(h, endHeight - startHeight + 1u);
+        }
+
+        if (blocksInBatch >= kBatchBlockThreshold || bytesInBatch >= kBatchByteThreshold) {
+            QString commitErr;
+            if (!commitBatch(&commitErr)) {
+                if (errorOut) *errorOut = QStringLiteral("batch commit at block %1 failed: %2").arg(h).arg(commitErr);
+                return false;
+            }
         }
     }
-
-    ++nextHeight;
-    // Fire the next request synchronously (within the current callback). It's safe because
-    // submitRequest is non-blocking — it enqueues to the BitcoinDMgr thread. The callback
-    // is then marshaled back here asynchronously.
-    fetchNext();
+    return true;
 }
 
 void FastHistoryIndexBuilder::onRpcFailure(uint32_t height, const QString &where, const QString &err)
@@ -231,11 +258,6 @@ void FastHistoryIndexBuilder::onRpcFailure(uint32_t height, const QString &where
 
 bool FastHistoryIndexBuilder::commitBatch(QString *errorOut)
 {
-    // We call through storage's own write path rather than reaching into rocksdb directly,
-    // because the right WriteOptions (WAL disabled during replay) live in storage. Today
-    // Storage doesn't expose a public "commit this batch" method, so we keep the batch
-    // owned here and commit via storage's helper once that exists. For now, the batch is
-    // populated via Storage::applyFastSyncBlock and persisted via Storage::commitFastSyncBatch.
     QString err;
     if (!storage->commitFastSyncBatch(*batch, &err)) {
         if (errorOut) *errorOut = err;
@@ -249,6 +271,7 @@ bool FastHistoryIndexBuilder::commitBatch(QString *errorOut)
 
 void FastHistoryIndexBuilder::finishOK()
 {
+    if (done) return;
     done = true;
     Log() << "FAST-C.3 complete: " << (endHeight - startHeight + 1u) << " blocks indexed";
     emit finished(true, QString());
@@ -256,7 +279,8 @@ void FastHistoryIndexBuilder::finishOK()
 
 void FastHistoryIndexBuilder::finishWithError(const QString &err)
 {
-    if (done) return;
+    if (done || cancelled) return;
+    cancelled = true;
     done = true;
     Warning() << "FAST-C.3 aborted: " << err;
     emit finished(false, err);
