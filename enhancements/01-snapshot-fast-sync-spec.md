@@ -132,47 +132,60 @@ A third path is planned (see §Open items below): Fulcrum creates the FIFO itsel
 
 Note the pipeline order: **FAST-C.3 runs before FAST-C.2**, because FAST-C.2 needs `txhash2txnum` populated to resolve each snapshot entry's `txNum`.
 
-## The shist problem (open design decision)
+## The shist problem (design decision: Option δ)
 
 **Core constraint:** Phase A captures only block headers + txhashes + coarse counters. It does NOT capture scripts. So at the time FAST-C.3 wants to build `shist`, it does not know which hashX each spent input belongs to — that would require knowing the prev-output's scriptPubKey.
 
-Three candidate solutions, each with significant tradeoffs:
+Four candidate solutions evaluated. **Option δ chosen** — it's strictly better than α/β/γ when the operator's bitcoind is v25+ and unpruned (which is the expected deployment).
 
-### Option α — Re-fetch full blocks from bitcoind during FAST-C.3
+### Option α — Re-fetch full raw blocks + in-memory UTXO tracker
 
-Walk `[0, H]` asking bitcoind for each block via `getblock <hash> 0` (raw), parse, and maintain an in-memory UTXO tracker so that each spend can be resolved to its hashX.
+Walk `[0, H]` via `getblock <hash> 0` (raw hex), parse, maintain an in-memory `(txid, outN) → (hashX, txNum)` tracker, resolve each spend against the tracker.
 
-- **Pros:** gives us full pre-snapshot history. Matches current electrum-server semantics exactly.
-- **Cons:**
-  - ~600GB of block data (mainnet) transferred from bitcoind, even over loopback.
-  - In-memory UTXO tracker at ~140M entries × (hashX=20B + txnum=8B + outN=4B + map overhead) ≈ 6–10GB peak. Needs disk-backed spilling or aggressive pruning.
-  - Wall-clock: likely dominated by bitcoind serving blocks. Single-threaded bitcoind block RPC might cap this at a few hundred MB/s → several hours.
-  - This is ~50–70% of the wall-time improvement we're chasing. Questionable ROI.
+- **Cons:** peak tracker size ≈ 2.4B entries × ~80B overhead ≈ 190GB on mainnet. Doesn't fit in memory. Disk-spilling possible but essentially reimplements traditional Phase C with worse data locality. Single-block-at-a-time, not parallelizable.
 
-### Option β — Accept empty pre-H history; build shist only from H onward
+### Option β — No pre-H history
 
-FAST-C.3 builds `txhash2txnum`, `txnum2txhash`, `headers`, `blkinfo` from Phase A data alone (which already has enough). `shist` is only populated by FAST-C.5 (tip catch-up) and traditional `addBlock` going forward.
+Leave `shist` empty for `[0, H]`; populate only from FAST-C.5 onward.
 
-- **Pros:** dramatically simpler; fastest possible Phase C. No re-fetch, no in-memory tracker.
-- **Cons:**
-  - **Breaks wallet recovery for any address with pre-H activity.** Electrum clients call `blockchain.scripthash.get_history` and expect ALL history since genesis. An empty pre-H result silently produces an "empty wallet" view of formerly-active addresses.
-  - This is a **correctness regression** from an Electrum protocol standpoint, not just a performance/feature compromise. It makes Fulcrum unsuitable for wallet-recovery use cases, which are one of the primary reasons people run an Electrum server.
+- **Cons:** silently **breaks** `blockchain.scripthash.get_history` for any address with pre-H activity. Wallet recovery for a formerly-active wallet would show "zero balance." Untenable for general deployment.
 
-### Option γ — Lazy shist build: server-up with empty pre-H, rebuild in background
+### Option γ — Lazy background rebuild
 
-Server reaches `PHASE_C_READY` with pre-H shist empty (per Option β). A background job begins Option α (re-fetch + tracker) and populates shist asynchronously. A marker in meta CF records how far the background build has progressed; `get_history` RPCs can either block, serve partial, or return a diagnostic error for unfinished scripthashes.
+Server reaches `PHASE_C_READY` with pre-H shist empty; background job does α's work asynchronously.
 
-- **Pros:** user-visible fast-sync completion (server reaches tip-in-sync quickly); history backfills over the following hours without blocking tip processing.
-- **Cons:**
-  - RPC semantics become nondeterministic during the backfill window. We have to choose an operator-visible contract (wait? error? partial?) and document it.
-  - More moving parts: background worker lifecycle, interaction with reorg handling, re-entrancy if server restarts mid-backfill.
-  - Still pays Option α's full cost, just asynchronously.
+- **Cons:** adds background worker lifecycle, reorg interaction, restart recovery, RPC contract decisions during backfill. Total work = α + scaffolding for the same end state.
 
-### Recommendation (pending user decision)
+### Option δ — Bitcoin Core `getblock` verbosity=3 (**chosen**)
 
-Option γ gives the best user experience — fast apparent sync, eventual correctness, explicit operator contract for the in-between state. Option α is the honest path for a "production-ready on day one" goal. Option β is untenable for general-purpose deployment.
+Bitcoin Core v25+ exposes `getblock <hash> 3`, which returns each block's transactions **with the `prevout` scriptPubKey inline for every input**. Core uses its own undo data to resolve prev-outputs internally, so the caller needs no UTXO tracker at all.
 
-**The user decision needed:** α or γ, and (if γ) what the `get_history` contract should be during backfill.
+**Requirements:** bitcoind v25.0+, and blocks not pruned (undo info must be present). Pruning is incompatible with Fulcrum generally — every Fulcrum deployment already meets this.
+
+**Process (parallel across non-overlapping height ranges):**
+```
+For block_height in [0, H]:
+  b = getblock(hash_at(block_height), verbosity=3)
+  For tx in b.tx (in block order):
+    assign txNum = next monotonic
+    write txhash2txnum, txnum2txhash
+    For vout in tx.vout:
+      hashX = hashFromScriptPubKey(vout.scriptPubKey)
+      emit (hashX, txNum) CREATE to bucket file
+    For vin in tx.vin (non-coinbase):
+      hashX = hashFromScriptPubKey(vin.prevout.scriptPubKey)  // from bitcoind, no tracker
+      emit (hashX, txNum) SPEND to bucket file
+  write headers[block_height] = b.header
+  write blkinfo[block_height] = {txNum0, nTx}
+```
+
+Wall-time estimate (mainnet H≈900k): dominated by bitcoind's JSON serialization overhead for verbosity=3. With ~4 parallel workers, expected 1–2 hours vs. α's 3–5 hours vs. traditional Phase C's 20–30 hours.
+
+**Advantages over α:** zero memory tracker; embarrassingly parallel across block ranges; no cross-block state to preserve.
+
+**Advantages over γ:** server reaches `PHASE_C_READY` only when history is actually complete — no RPC-contract complexity during any backfill window; deterministic completion.
+
+**Fallback:** if bitcoind rejects `getblock <hash> 3` (pre-v25 or pruned), FAST-C.3 surfaces a clear error and falls back to traditional Phase C. No silent degradation to Option β.
 
 ## Component inventory: what's built, what isn't
 
