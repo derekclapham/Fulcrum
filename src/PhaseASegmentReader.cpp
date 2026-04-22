@@ -85,17 +85,32 @@ inline quint64 decU64LE(const char *p) {
          | (quint64(b[6]) << 48) | (quint64(b[7]) << 56);
 }
 
-/// Enumerate `segment-NNNNNN.paseg` files under `dir`, sorted by segment index ascending.
-/// Rejects shard files (`segment-shard-NN.paseg`) via the regex, matching the convention
-/// used by Controller's recovery path (`parsePhaseASegmentIndex`).
+/// Enumerate Phase A segment files under `dir`. Accepts both capture variants:
+///   - `segment-NNNNNN.paseg`       — rotation-style single-writer captures
+///   - `segment-shard-NN.paseg`     — sharded concurrent-writer captures
+/// Both use the same PAF1 frame format (verified by inspecting produced files in
+/// regtest), and Fulcrum's own Phase B ingest enumerates both via
+/// `kPhaseASegmentFilePattern + kPhaseAShardFilePattern` (src/Controller.cpp:76-77).
+/// If we only scanned the first pattern, we'd miss ALL the block metadata whenever
+/// Phase A chose the sharded path — which is the default on any multi-shard setup.
+///
+/// The two filename styles are NOT disjoint by height: a block's frame may appear in
+/// either shape depending on Phase A's capture mode. `buildTxNum0PrefixSum` is height-
+/// keyed and idempotent — duplicate (height, nTx) pairs across files overwrite to the
+/// same value, so the dedup is trivially safe.
 struct SegmentEntry {
     QString filePath;
-    quint32 index = 0;
+    /// Sort key. Rotation files get their numeric segment index; shard files get a
+    /// large constant offset + shard index, so rotation files are always visited
+    /// first. Order within a group is the only thing that matters for deterministic
+    /// reproducibility — the prefix-sum build doesn't care about file order itself.
+    quint64 sortKey = 0;
 };
 
 std::vector<SegmentEntry> listSegmentFiles(const QString &dir) {
     std::vector<SegmentEntry> out;
-    static const QRegularExpression re(QStringLiteral("^segment-(\\d+)\\.paseg$"));
+    static const QRegularExpression reRotation(QStringLiteral("^segment-(\\d+)\\.paseg$"));
+    static const QRegularExpression reShard   (QStringLiteral("^segment-shard-(\\d+)\\.paseg$"));
 
     QDir d(dir);
     if (!d.exists())
@@ -103,17 +118,24 @@ std::vector<SegmentEntry> listSegmentFiles(const QString &dir) {
     const auto entries = d.entryList(QStringList() << QStringLiteral("segment-*.paseg"),
                                      QDir::Files | QDir::Readable, QDir::Name);
     for (const QString &name : entries) {
-        const auto m = re.match(name);
-        if (!m.hasMatch())
-            continue; // skip segment-shard-*.paseg and other near-misses
         bool ok = false;
-        const quint32 idx = m.capturedView(1).toUInt(&ok);
+        quint64 key = 0;
+        if (const auto m = reRotation.match(name); m.hasMatch()) {
+            key = m.capturedView(1).toUInt(&ok);
+        } else if (const auto m2 = reShard.match(name); m2.hasMatch()) {
+            // Shard index is typically small (0..255). Shift above uint32::max so it
+            // always sorts AFTER any rotation segment.
+            const quint64 shardIdx = m2.capturedView(1).toULongLong(&ok);
+            key = (1ULL << 32) + shardIdx;
+        } else {
+            continue; // unrelated .paseg-ish file
+        }
         if (!ok)
             continue;
-        out.push_back(SegmentEntry{d.absoluteFilePath(name), idx});
+        out.push_back(SegmentEntry{d.absoluteFilePath(name), key});
     }
     std::sort(out.begin(), out.end(),
-              [](const SegmentEntry &a, const SegmentEntry &b) { return a.index < b.index; });
+              [](const SegmentEntry &a, const SegmentEntry &b) { return a.sortKey < b.sortKey; });
     return out;
 }
 

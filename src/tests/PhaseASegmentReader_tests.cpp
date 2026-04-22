@@ -223,25 +223,23 @@ TEST_SUITE(phase_a_segment_reader) {
     };
 
     // ==============================================
-    // scanMinimal: shard files (segment-shard-NN.paseg) are skipped
+    // scanMinimal: shard files (segment-shard-NN.paseg) ARE visited alongside rotation files
     // ==============================================
-    TEST_CASE(shard_files_skipped) {
+    TEST_CASE(shard_files_included) {
         QTemporaryDir tdir;
         TEST_CHECK(tdir.isValid());
 
-        // Write a normal segment (index 1) plus a shard file (index 02). The shard file
-        // contains garbage; if the reader accidentally parsed it, we'd see an error or
-        // bogus data.
+        // Rotation-style segment (index 1) contains one frame at height 500.
         writeSegmentFile(segPath(tdir.path(), 1),
                          { buildFrame(buildPayload(500, 5)) });
 
-        const QString shardPath = QDir(tdir.path()).absoluteFilePath(
-            QStringLiteral("segment-shard-02.paseg"));
-        QFile f(shardPath);
-        TEST_CHECK(f.open(QIODevice::WriteOnly));
-        const QByteArray garbage(128, '\xcc');
-        f.write(garbage);
-        f.close();
+        // Two shard files at different heights.
+        const QString shard0 = QDir(tdir.path()).absoluteFilePath(
+            QStringLiteral("segment-shard-00.paseg"));
+        const QString shard1 = QDir(tdir.path()).absoluteFilePath(
+            QStringLiteral("segment-shard-01.paseg"));
+        writeSegmentFile(shard0, { buildFrame(buildPayload(501, 2)) });
+        writeSegmentFile(shard1, { buildFrame(buildPayload(502, 3)) });
 
         PhaseASegmentReader::ScanStats stats;
         QString err;
@@ -249,9 +247,12 @@ TEST_SUITE(phase_a_segment_reader) {
         TEST_CHECK(PhaseASegmentReader::scanMinimal(tdir.path(),
             [&](const PhaseASegmentReader::BlockMeta &m) { heights.push_back(m.height); return true; },
             &stats, &err));
-        TEST_CHECK_EQUAL(stats.segmentFilesVisited, 1u);
-        TEST_CHECK_EQUAL(heights.size(), size_t(1));
-        TEST_CHECK_EQUAL(heights[0], 500u);
+        // All three files visited; rotation files first, then shards by index.
+        TEST_CHECK_EQUAL(stats.segmentFilesVisited, 3u);
+        TEST_CHECK_EQUAL(heights.size(), size_t(3));
+        TEST_CHECK_EQUAL(heights[0], 500u);  // rotation file
+        TEST_CHECK_EQUAL(heights[1], 501u);  // shard-00
+        TEST_CHECK_EQUAL(heights[2], 502u);  // shard-01
     };
 
     // ==============================================

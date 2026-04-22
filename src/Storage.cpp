@@ -4762,14 +4762,19 @@ bool Storage::applyFastSyncBlock(BlockHeight height,
         ExclusiveLockGuard g(p->blocksLock);
 
         // Sequential-append invariant checks — these catch orchestrator bugs early.
-        if (const auto nHeaders = p->db.headersDRA->numRecords(); nHeaders != height) {
+        const auto nHeadersPre = p->db.headersDRA->numRecords();
+        const auto nTxNumsPre  = p->db.txNumsDRA->numRecords();
+        DebugM("applyFastSyncBlock: entry height=", height, " txNum0=", txNum0,
+               " nTxs=", parsed.txs.size(),
+               " headersDRA.numRecords=", nHeadersPre, " txNumsDRA.numRecords=", nTxNumsPre);
+        if (nHeadersPre != height) {
             if (errorOut) *errorOut = QStringLiteral("applyFastSyncBlock: headersDRA expects next height %1, got %2")
-                                          .arg(nHeaders).arg(height);
+                                          .arg(nHeadersPre).arg(height);
             return false;
         }
-        if (const auto nTxNums = p->db.txNumsDRA->numRecords(); nTxNums != txNum0) {
+        if (nTxNumsPre != txNum0) {
             if (errorOut) *errorOut = QStringLiteral("applyFastSyncBlock: txNumsDRA expects next txNum %1, got %2")
-                                          .arg(nTxNums).arg(txNum0);
+                                          .arg(nTxNumsPre).arg(txNum0);
             return false;
         }
 

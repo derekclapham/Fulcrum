@@ -1861,7 +1861,9 @@ bool Controller::runPhaseBBulkIngest(std::optional<unsigned> *checkpointOut,
 
 bool Controller::runPhaseBProgressivePipeline(const QString &trigger, const bool prepareResources)
 {
-    if (!storage || options->progressiveBootMode != Options::ProgressiveBootMode::Progressive)
+    if (!storage
+        || (options->progressiveBootMode != Options::ProgressiveBootMode::Progressive
+            && options->progressiveBootMode != Options::ProgressiveBootMode::ProgressiveFast))
         return false;
     if (!storage->isPhaseAReady() || storage->isPhaseBReady())
         return false;
@@ -2551,15 +2553,19 @@ std::optional<unsigned> Controller::recoverPhaseBCheckpointFromSegments(quint64 
 bool Controller::shouldUseProgressivePhaseAFastPath() const
 {
     // Progressive Phase A append-only capture runs until PHASE_B_READY. Once Phase B is ready,
-    // progressive mode must switch back to strict replay to build Phase C spend-state indexes.
-    return options->progressiveBootMode == Options::ProgressiveBootMode::Progressive
+    // progressive mode must switch back to strict replay (Progressive) or the snapshot-fast-sync
+    // pipeline (ProgressiveFast) to build Phase C spend-state indexes.
+    return (options->progressiveBootMode == Options::ProgressiveBootMode::Progressive
+            || options->progressiveBootMode == Options::ProgressiveBootMode::ProgressiveFast)
            && bool(storage)
            && !storage->isPhaseBReady();
 }
 
 bool Controller::isProgressivePhaseACaughtUpTo(const int daemonTipHeight) const
 {
-    if (daemonTipHeight < 0 || options->progressiveBootMode != Options::ProgressiveBootMode::Progressive)
+    if (daemonTipHeight < 0
+        || (options->progressiveBootMode != Options::ProgressiveBootMode::Progressive
+            && options->progressiveBootMode != Options::ProgressiveBootMode::ProgressiveFast))
         return false;
     const auto cp = phaseAManifestCheckpointHeight();
     return cp.has_value() && int(*cp) >= daemonTipHeight;
@@ -2567,7 +2573,9 @@ bool Controller::isProgressivePhaseACaughtUpTo(const int daemonTipHeight) const
 
 void Controller::maybeEmitUpToDateForProgressiveServing()
 {
-    if (options->progressiveBootMode != Options::ProgressiveBootMode::Progressive || !storage || srvmgr)
+    if ((options->progressiveBootMode != Options::ProgressiveBootMode::Progressive
+         && options->progressiveBootMode != Options::ProgressiveBootMode::ProgressiveFast)
+        || !storage || srvmgr)
         return;
     if (!storage->isPhaseAReady())
         return;
@@ -3172,7 +3180,9 @@ void Controller::startup()
     const bool phaseAReady = storage->isPhaseAReady();
 
     // Crash-safe resume: rebuild contiguous checkpoint from durable Phase A segment artifacts.
-    if (!phaseAReady && options->progressiveBootMode == Options::ProgressiveBootMode::Progressive) {
+    if (!phaseAReady
+        && (options->progressiveBootMode == Options::ProgressiveBootMode::Progressive
+            || options->progressiveBootMode == Options::ProgressiveBootMode::ProgressiveFast)) {
         if (const auto recoveredCp = recoverPhaseACheckpointFromSegments(); recoveredCp.has_value()) {
             const auto priorCp = phaseAManifestCheckpointHeight();
             if (!priorCp.has_value() || *priorCp != *recoveredCp) {
@@ -3413,8 +3423,10 @@ void Controller::startup()
     // Assumption: tx #1 is not a bitcoind wallet tx. (If it is, then we will get a possible false positive here).
     auto connPtr2 = std::make_shared<QMetaObject::Connection>();
     *connPtr2 = connect(this, &Controller::upToDate, this, [this, connPtr2] {
-        if (options->progressiveBootMode == Options::ProgressiveBootMode::Progressive) {
-            // Progressive mode intentionally defers strict txnum2txhash assumptions during startup.
+        if (options->progressiveBootMode == Options::ProgressiveBootMode::Progressive
+            || options->progressiveBootMode == Options::ProgressiveBootMode::ProgressiveFast) {
+            // Progressive / progressive-fast modes intentionally defer strict txnum2txhash
+            // assumptions during startup (Phase C replay / FAST-C.3 respectively builds them).
             disconnect(*connPtr2);
             Log() << "Progressive mode: deferring strict txindex verification probe during startup.";
             return;
@@ -4676,6 +4688,18 @@ void Controller::process(bool beSilentIfUpToDate)
         } else { DebugM("Spurious Controller::process() call while waiting for the chain info task to complete, ignoring"); }
     } else if (sm->state == State::GetBlocks) {
         FatalAssert(sm->ht >= 0, "Inconsistent state -- sm->ht cannot be negative in State::GetBlocks! FIXME!"); // paranoia
+
+        // FAST-C.3 interlock: if the snapshot-fast-sync history-index builder is active, the state
+        // machine MUST NOT spawn block-download tasks — those would drive traditional addBlock() via
+        // on_putBlock(), racing with the builder on the shared DRA-backed CFs (headers, txnum2txhash)
+        // and triggering the "TxNum file and internal txNumNext counter disagree" FATAL. We park
+        // here; the builder's `finished` signal runs onFastC3Finished which in turn calls
+        // runPhaseCProgressivePipeline, at which point the state machine picks up naturally from
+        // wherever the builder left off.
+        if (fastC3Builder) {
+            DebugM("GetBlocks: deferring block download — FAST-C.3 builder is active");
+            return; // process() will be re-entered from onFastC3Finished / normal polling
+        }
         size_t base = size_t(storage->latestTip().first + 1);
         const bool progressiveFastPath = shouldUseProgressivePhaseAFastPath();
         if (progressiveFastPath) {
@@ -4730,8 +4754,10 @@ void Controller::process(bool beSilentIfUpToDate)
                   << Util::Pluralize("tx", sm->nTx) << ", added to DB ok.";
         } else {
             resetPhaseAFastCapture();
-            const bool progressivePhaseA = options->progressiveBootMode == Options::ProgressiveBootMode::Progressive
-                                           && !storage->isPhaseAReady();
+            const bool progressivePhaseA =
+                (options->progressiveBootMode == Options::ProgressiveBootMode::Progressive
+                 || options->progressiveBootMode == Options::ProgressiveBootMode::ProgressiveFast)
+                && !storage->isPhaseAReady();
             if (progressivePhaseA) {
                 Log() << "Captured " << N << " " << Util::Pluralize("block", N) << " for Phase A with "
                       << sm->nTx << " " << Util::Pluralize("tx", sm->nTx)
