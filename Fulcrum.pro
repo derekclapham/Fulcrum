@@ -358,6 +358,7 @@ SOURCES += \
     CoreUtxoSetReader.cpp \
     CoTask.cpp \
     DSProof.cpp \
+    FastHistoryIndexBuilder.cpp \
     Json/Json.cpp \
     Json/Json_Parser.cpp \
     Json/tests.cpp \
@@ -415,6 +416,7 @@ HEADERS += \
     CoreUtxoSetReader.h \
     CoTask.h \
     DSProof.h \
+    FastHistoryIndexBuilder.h \
     Json/Json.h \
     Logger.h \
     Mempool.h \

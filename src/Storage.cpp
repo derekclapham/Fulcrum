@@ -4865,6 +4865,24 @@ bool Storage::applyFastSyncBlock(BlockHeight height,
     }
 }
 
+bool Storage::commitFastSyncBatch(rocksdb::WriteBatch &batch, QString *errorOut)
+{
+    // Thin wrapper around rocksdb::DB::Write using the same WAL-disabled options as
+    // bulkLoadUtxosFromSnapshot / Phase C replay (`replayWriteOpts`). The FAST-C.3 writer
+    // calls this between per-block applyFastSyncBlock invocations once the batch crosses
+    // its block-count / byte threshold; the caller clears the batch on success.
+    if (!p->db.get()) {
+        if (errorOut) *errorOut = QStringLiteral("commitFastSyncBatch: DB not open");
+        return false;
+    }
+    const auto st = p->db->Write(p->db.replayWriteOpts, &batch);
+    if (!st.ok()) {
+        if (errorOut) *errorOut = QStringLiteral("commitFastSyncBatch: RocksDB Write failed: %1").arg(StatusString(st));
+        return false;
+    }
+    return true;
+}
+
 bool Storage::finalizeFastSync(QString *errorOut)
 {
     // Called once by the FAST-C.3 orchestrator after the last block's WriteBatch has been

@@ -531,6 +531,14 @@ public:
                             rocksdb::WriteBatch &batch,
                             QString *errorOut);
 
+    /// Commit a WriteBatch built up by applyFastSyncBlock. Uses the same WAL-disabled write
+    /// options as bulkLoadUtxosFromSnapshot / Phase C replay, because recovery during the
+    /// fast-sync window is driven by the caller's manifest rather than RocksDB's WAL.
+    ///
+    /// Returns false on RocksDB error; `*errorOut` set. The batch is NOT cleared by this
+    /// method — the caller should `batch.Clear()` on success before reusing it.
+    bool commitFastSyncBatch(rocksdb::WriteBatch &batch, QString *errorOut);
+
     /// Reload the in-memory caches (`blkInfos`, `blkInfosByTxNum`, `txNumNext`) from disk after
     /// FAST-C.3 has finished writing all per-block CF data. Call exactly once at the end of the
     /// fast-sync pipeline, before publishing any state that reads those caches.
