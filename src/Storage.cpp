@@ -4902,8 +4902,10 @@ bool Storage::finalizeFastSync(QString *errorOut)
     // Validation: headers count, txNums count, and sum-of-blkinfo-nTx must all agree.
 
     try {
-        ExclusiveLockGuard bg(p->blocksLock);
-        ExclusiveLockGuard bi(p->blkInfoLock);
+        // Lock order must match addBlock's: blocksLock → headerVerifierLock → blkInfoLock.
+        // Grabbing them via std::scoped_lock deadlocks safely if anyone else happens to hold
+        // a subset.
+        std::scoped_lock guard(p->blocksLock, p->headerVerifierLock, p->blkInfoLock);
 
         if (!p->db.headersDRA || !p->db.txNumsDRA || !p->db.blkinfo) {
             if (errorOut) *errorOut = QStringLiteral("finalizeFastSync: DB not fully open");
@@ -4954,11 +4956,113 @@ bool Storage::finalizeFastSync(QString *errorOut)
             return false;
         }
 
+        // Reconcile the in-memory header verifier with what FAST-C.3 wrote to the headers DRA.
+        // FAST-C.3's appendHeader path writes raw bytes to the DRA but does NOT run them through
+        // BTC::HeaderVerifier — yet `Storage::latestTip()` queries the verifier to report the
+        // current tip. Without this step, latestTip() returns -1 even when the headers DRA is
+        // full, which tricks the Controller's state machine into re-downloading from block 0 on
+        // the next poll. Feed every header into the verifier now; mirrors the loop in
+        // loadCheckHeadersAndTip() that runs at startup.
+        if (nHeaders > 0) {
+            QString hdrErr;
+            auto hVec = headersFromHeight_nolock_nocheck(0, unsigned(nHeaders), &hdrErr);
+            if (!hdrErr.isEmpty() || hVec.size() != nHeaders) {
+                if (errorOut) *errorOut = QStringLiteral("finalizeFastSync: could not read back %1 headers (%2)")
+                                              .arg(nHeaders).arg(hdrErr.isEmpty() ? "short read" : hdrErr);
+                return false;
+            }
+            // headerVerifierLock is already held via the outer scoped_lock.
+            BTC::HeaderVerifier freshVerifier;
+            QString vErr;
+            for (uint32_t i = 0; i < hVec.size(); ++i) {
+                if (!freshVerifier(hVec[i], &vErr)) {
+                    if (errorOut) *errorOut = QStringLiteral("finalizeFastSync: header verifier rejected block %1: %2")
+                                                  .arg(i).arg(vErr);
+                    return false;
+                }
+            }
+            p->headerVerifier = std::move(freshVerifier);
+            if (p->genesisHash.isEmpty())
+                p->genesisHash = BTC::HashRev(hVec.front());
+        }
+
         Log() << "Fast-sync finalize: " << nHeaders << " blocks, " << nTxNums
-              << " transactions, caches reloaded";
+              << " transactions, caches + header verifier reloaded";
         return true;
     } catch (const std::exception &e) {
         if (errorOut) *errorOut = QStringLiteral("finalizeFastSync exception: %1").arg(QString::fromUtf8(e.what()));
+        return false;
+    }
+}
+
+std::optional<TxNum> Storage::resolveTxNum(const QByteArray &txHash) const
+{
+    // Thin wrapper over the txhash2txnumMgr lookup, exposed publicly so FAST-C.2's bulk-loader
+    // can resolve each snapshot entry's txNum against the index that FAST-C.3 just populated.
+    // Inherits thread safety from TxHash2TxNumMgr::find().
+    if (!p->db.txhash2txnumMgr)
+        return std::nullopt;
+    return p->db.txhash2txnumMgr->find(txHash);
+}
+
+bool Storage::commitFastSyncReady(QString *errorOut)
+{
+    // FAST-C.6 terminal step. Atomic WriteBatch:
+    //   - Put(meta, "PHASE_C_READY", true)
+    //   - DeleteRange(meta, "phase_b_txh:", "phase_b_txh;")   ← ';' > ':' in ASCII, so the
+    //     end-key is exclusive-past the prefix and bounds the range to the temp index
+    // Either both land or neither does — recovery from a crash here leaves PHASE_C_READY unset
+    // and `phase_b_txh:*` intact, so the next boot can retry fast-sync or fall back to
+    // traditional Phase C without losing the Phase B oracle.
+
+    try {
+        ExclusiveLockGuard g(p->blocksLock);
+
+        if (!p->db.meta) {
+            if (errorOut) *errorOut = QStringLiteral("commitFastSyncReady: DB not open");
+            return false;
+        }
+        if (!p->progressiveReadiness.phaseBReadyCachedVal) {
+            if (errorOut) *errorOut = QStringLiteral("commitFastSyncReady: PHASE_B_READY is not set");
+            return false;
+        }
+
+        rocksdb::WriteBatch batch;
+        // Flip PHASE_C_READY.
+        if (auto st = batch.Put(p->db.meta, kPhaseCReady, kTrue); !st.ok()) {
+            if (errorOut) *errorOut = QStringLiteral("commitFastSyncReady: batch Put PHASE_C_READY failed: %1")
+                                          .arg(StatusString(st));
+            return false;
+        }
+        // DeleteRange the phase_b_txh:* temp index. The end key is the prefix with its last byte
+        // bumped by 1 ('`:' + 1 = ';'`), giving an exclusive upper bound that covers every row
+        // under the prefix.
+        const QByteArray beginKey = kPhaseBTxHashHeightPrefix;
+        QByteArray endKey = kPhaseBTxHashHeightPrefix;
+        // Replace the last byte ':' with ';' for the exclusive upper bound.
+        endKey[endKey.size() - 1] = char(kPhaseBTxHashHeightPrefix.back() + 1);
+        if (auto st = batch.DeleteRange(p->db.meta, ToSlice(beginKey), ToSlice(endKey)); !st.ok()) {
+            if (errorOut) *errorOut = QStringLiteral("commitFastSyncReady: batch DeleteRange phase_b_txh failed: %1")
+                                          .arg(StatusString(st));
+            return false;
+        }
+
+        // Commit atomically. Use defWriteOpts (WAL enabled) because this is the one commit we
+        // want to be durable regardless of what happens next — it's the transition from
+        // "fast-sync window" back to normal operation.
+        if (auto st = p->db->Write(p->db.defWriteOpts, &batch); !st.ok()) {
+            if (errorOut) *errorOut = QStringLiteral("commitFastSyncReady: RocksDB Write failed: %1")
+                                          .arg(StatusString(st));
+            return false;
+        }
+
+        // Update in-memory cached flag to match. Downstream code reads this without hitting RocksDB.
+        p->progressiveReadiness.phaseCReadyCachedVal = 1;
+
+        Log() << "commitFastSyncReady: PHASE_C_READY set; phase_b_txh:* temp index purged.";
+        return true;
+    } catch (const std::exception &e) {
+        if (errorOut) *errorOut = QStringLiteral("commitFastSyncReady exception: %1").arg(QString::fromUtf8(e.what()));
         return false;
     }
 }

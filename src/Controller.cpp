@@ -2121,18 +2121,6 @@ bool Controller::runPhaseCFastPipeline(const QString &trigger)
 
     snapshotFile.close();
 
-    // FAST-C.3 smoke test path: when `fastsync_smoke_end_height` is set, launch the history-index
-    // builder for [0, smoke_end_height]. This is EXPERIMENTAL — FAST-C.2/5/6 are not wired yet,
-    // so even a successful completion falls back to traditional Phase C for the tip catch-up.
-    // Its purpose is to exercise the real-bitcoind code path for FAST-C.3 so we can measure and
-    // debug before committing to full-pipeline integration.
-    const quint32 smokeEndHeight = options->fastsyncSmokeEndHeight;
-    if (smokeEndHeight == 0u) {
-        Log() << "Phase C fast-sync: `fastsync_smoke_end_height` is 0 (disabled); "
-              << "falling back to traditional Phase C replay. Snapshot validation confirmed OK.";
-        return false;
-    }
-
     if (fastC3Builder) {
         Warning() << "Phase C fast-sync: a FastHistoryIndexBuilder is already active; "
                   << "this should not happen. Falling back.";
@@ -2144,12 +2132,92 @@ bool Controller::runPhaseCFastPipeline(const QString &trigger)
         return false;
     }
 
+    // Stash per-run state so the async chain below can find snapshotPath etc. without
+    // recomputing it. Reset smokeMode/snapshotHeight; they'll be set below.
+    fastSyncState = FastSyncState{};
+    fastSyncState.trigger = trigger;
+    fastSyncState.snapshotPath = options->fastsyncSnapshotPath;
+
+    // ---- Branch A: operator override via fastsync_smoke_end_height ----
+    // When set > 0, FAST-C.3 runs ONLY for [0, smoke_end_height]. FAST-C.2 / FAST-C.6 are
+    // suppressed because the snapshot's UTXO set is at snapshotHeight, not at smoke_end_height,
+    // and loading it would produce an inconsistent DB. This path is for isolated testing of
+    // FAST-C.3 itself; on completion we fall back to traditional Phase C.
+    if (const quint32 smokeEndHeight = options->fastsyncSmokeEndHeight; smokeEndHeight > 0u) {
+        fastSyncState.smokeMode = true;
+        fastSyncState.snapshotHeight = smokeEndHeight; // recorded for logging, not authoritative here
+        Log() << "Phase C fast-sync: smoke-test mode active (fastsync_smoke_end_height="
+              << smokeEndHeight << ") — FAST-C.2/6 suppressed, will fall back to traditional after FAST-C.3.";
+        QString startErr;
+        if (!launchFastC3Builder(smokeEndHeight, trigger, &startErr)) {
+            Warning() << "Phase C fast-sync: " << startErr;
+            return false;
+        }
+        return true;
+    }
+
+    // ---- Branch B: full pipeline — auto-resolve snapshot height via getblockheader RPC ----
+    // The snapshot header carries the base block hash in internal byte order. Bitcoind's RPC
+    // takes the hash as DISPLAY-order hex (reversed), so we reverse it here before sending.
+    QByteArray baseHashDisplay(hdr.baseBlockHash.size(), Qt::Uninitialized);
+    for (int i = 0; i < hdr.baseBlockHash.size(); ++i)
+        baseHashDisplay[i] = hdr.baseBlockHash[hdr.baseBlockHash.size() - 1 - i];
+    const QString baseHashHex = QString::fromLatin1(baseHashDisplay.toHex());
+
+    Log() << "Phase C fast-sync: resolving snapshot base-block height via getblockheader "
+          << baseHashHex << " ...";
+
+    auto onHeaderResult = [this, trigger, baseHashHex](const RPC::Message &resp) {
+        const QVariantMap m = resp.result().toMap();
+        bool ok = false;
+        const auto h = m.value(QStringLiteral("height")).toLongLong(&ok);
+        if (!ok || h < 0 || quint64(h) > std::numeric_limits<quint32>::max()) {
+            Warning() << "Phase C fast-sync: bitcoind returned unparseable height for "
+                      << baseHashHex << "; falling back.";
+            runPhaseCProgressivePipeline(trigger);
+            return;
+        }
+        const quint32 snapshotHeight = quint32(h);
+        fastSyncState.smokeMode = false;
+        fastSyncState.snapshotHeight = snapshotHeight;
+        Log() << "Phase C fast-sync: snapshot height resolved to " << snapshotHeight
+              << "; launching FAST-C.3 builder for [0, " << snapshotHeight << "]";
+        QString startErr;
+        if (!launchFastC3Builder(snapshotHeight, trigger, &startErr)) {
+            Warning() << "Phase C fast-sync: " << startErr << ". Falling back.";
+            runPhaseCProgressivePipeline(trigger);
+        }
+    };
+    auto onHeaderError = [this, trigger, baseHashHex](const RPC::Message &resp) {
+        Warning() << "Phase C fast-sync: getblockheader " << baseHashHex
+                  << " returned error: " << resp.errorMessage() << ". Falling back.";
+        runPhaseCProgressivePipeline(trigger);
+    };
+    auto onHeaderFail = [this, trigger, baseHashHex](const RPC::Message::Id &, const QString &msg) {
+        Warning() << "Phase C fast-sync: getblockheader " << baseHashHex
+                  << " transport failure: " << msg << ". Falling back.";
+        runPhaseCProgressivePipeline(trigger);
+    };
+
+    bitcoindmgr->submitRequest(this, IdMixin::newId(), QStringLiteral("getblockheader"),
+                               QVariantList{baseHashHex, true},
+                               onHeaderResult, onHeaderError, onHeaderFail);
+
+    // Async path: the getblockheader callback launches the builder, whose `finished` signal
+    // calls onFastC3Finished. Caller must NOT fall back synchronously.
+    return true;
+}
+
+bool Controller::launchFastC3Builder(quint32 endHeight, const QString &trigger, QString *errorOut)
+{
+    if (fastC3Builder) {
+        if (errorOut) *errorOut = QStringLiteral("FastHistoryIndexBuilder already active");
+        return false;
+    }
     const QString segmentDir = phaseASegmentDirPath();
-    Log() << "Phase C fast-sync smoke test: launching FAST-C.3 builder for [0, "
-          << smokeEndHeight << "] against bitcoind (segmentDir=" << segmentDir << ")";
 
     fastC3Builder = std::make_unique<FastHistoryIndexBuilder>(
-        bitcoindmgr.get(), storage.get(), segmentDir, 0u, smokeEndHeight, this);
+        bitcoindmgr.get(), storage.get(), segmentDir, 0u, endHeight, this);
 
     connect(fastC3Builder.get(), &FastHistoryIndexBuilder::progress, this,
             [](uint32_t currentHeight, uint32_t totalBlocks) {
@@ -2162,13 +2230,65 @@ bool Controller::runPhaseCFastPipeline(const QString &trigger)
 
     QString startErr;
     if (!fastC3Builder->start(&startErr)) {
-        Warning() << "Phase C fast-sync: FAST-C.3 start failed: " << startErr;
         fastC3Builder.reset();
+        if (errorOut) *errorOut = QStringLiteral("FAST-C.3 start failed: %1").arg(startErr);
+        return false;
+    }
+    return true;
+}
+
+bool Controller::runFastC2UtxoBulkLoad(QString *errorOut)
+{
+    if (fastSyncState.snapshotPath.isEmpty()) {
+        if (errorOut) *errorOut = QStringLiteral("FAST-C.2: snapshot path empty (state lost?)");
+        return false;
+    }
+    QFile f(fastSyncState.snapshotPath);
+    if (!f.open(QIODevice::ReadOnly)) {
+        if (errorOut) *errorOut = QStringLiteral("FAST-C.2: cannot re-open snapshot: %1").arg(f.errorString());
+        return false;
+    }
+    CoreUtxoSetReader::Reader reader(&f);
+    CoreUtxoSetReader::Header hdr;
+    QString err;
+    if (!reader.readHeader(&hdr, &err)) {
+        if (errorOut) *errorOut = QStringLiteral("FAST-C.2: snapshot re-open header parse failed: %1").arg(err);
         return false;
     }
 
-    // Async path taken — caller must NOT fall back synchronously. onFastC3Finished will trigger
-    // fallback if the builder ultimately fails or completes the smoke-test range.
+    // Resolver closure — FAST-C.3 has (by design) written every tx hash covered by the snapshot
+    // height range into txhash2txnum, so every snapshot entry's txHash should resolve. Any miss
+    // is fatal: either the snapshot contains a tx we didn't index (inconsistent state) or the
+    // snapshot was produced from a chain state we don't have.
+    auto resolver = [this](const QByteArray &txHash, QString *missingErr) -> std::optional<TxNum> {
+        const auto optTxNum = storage->resolveTxNum(txHash);
+        if (!optTxNum.has_value() && missingErr)
+            *missingErr = QStringLiteral("txHash %1 not present in txhash2txnum after FAST-C.3")
+                              .arg(QString(txHash.toHex()));
+        return optTxNum;
+    };
+
+    // Progress callback: a few log lines per run is sufficient; the bulk loader will throttle to
+    // ~1 report per 1% of entries, so on mainnet that's 100 logs over ~15-30 minutes.
+    auto progress = [](quint64 loaded, quint64 total) {
+        if (total > 0) {
+            const double pct = (100.0 * double(loaded)) / double(total);
+            Log() << "FAST-C.2 progress: " << loaded << " / " << total
+                  << " UTXOs (" << QString::number(pct, 'f', 1) << "%)";
+        } else {
+            Log() << "FAST-C.2 progress: " << loaded << " UTXOs loaded";
+        }
+    };
+
+    const Tic t0;
+    Log() << "FAST-C.2: starting UTXO bulk-load (" << hdr.coinsCount
+          << " utxos at snapshot height " << fastSyncState.snapshotHeight << ")";
+    QString loadErr;
+    if (!storage->bulkLoadUtxosFromSnapshot(reader, resolver, progress, &loadErr)) {
+        if (errorOut) *errorOut = QStringLiteral("FAST-C.2 failed: %1").arg(loadErr);
+        return false;
+    }
+    Log() << "FAST-C.2: bulk-load complete in " << t0.msecStr() << " msec";
     return true;
 }
 
@@ -2178,20 +2298,57 @@ void Controller::onFastC3Finished(bool ok, const QString &message, const QString
     // attempt (e.g. operator reconfigures and restarts Fulcrum).
     fastC3Builder.reset();
 
-    if (ok) {
-        Log() << "FAST-C.3 smoke test completed successfully. "
-              << "FAST-C.2/5/6 integration is pending — the indexed blocks are preserved on disk, "
-              << "and we now fall back to traditional Phase C replay for the tip catch-up.";
-    } else {
+    if (!ok) {
         Warning() << "FAST-C.3 builder reported failure: " << message
                   << ". Falling back to traditional Phase C replay.";
+        runPhaseCProgressivePipeline(trigger);
+        AGAIN();
+        return;
     }
 
-    // Regardless of ok/!ok: hand off to traditional Phase C. Until FAST-C.2/5/6 land, that's
-    // where we complete the sync from. On success it picks up wherever FAST-C.3 left off;
-    // on failure it starts fresh (possibly duplicating some work, which traditional Phase C's
-    // idempotent writes tolerate).
-    runPhaseCProgressivePipeline(trigger);
+    // Smoke-test mode: FAST-C.3 ran for a partial range. Loading the snapshot's UTXOs at the
+    // full snapshotHeight would produce an inconsistent DB (UTXOs at H vs indexes only up to
+    // smokeEndHeight). Don't try FAST-C.2/6; fall back to traditional Phase C which will take
+    // over from wherever FAST-C.3 left off.
+    if (fastSyncState.smokeMode) {
+        Log() << "FAST-C.3 smoke-test range complete; FAST-C.2/6 suppressed. "
+              << "Falling back to traditional Phase C for the remaining blocks.";
+        runPhaseCProgressivePipeline(trigger);
+        AGAIN();
+        return;
+    }
+
+    // Full pipeline: chain FAST-C.2 (UTXO bulk-load) synchronously after FAST-C.3. The reader
+    // streams from disk; on regtest this is milliseconds, on mainnet 15-30 minutes. We run it on
+    // the Controller thread because it's I/O-bound against the local RocksDB and doesn't need
+    // bitcoind RPCs.
+    QString err;
+    if (!runFastC2UtxoBulkLoad(&err)) {
+        Warning() << err << ". Falling back to traditional Phase C (the DB may be in an "
+                  << "inconsistent state; operator may need to wipe and resync).";
+        runPhaseCProgressivePipeline(trigger);
+        AGAIN();
+        return;
+    }
+
+    // FAST-C.6: atomic PHASE_C_READY + phase_b_txh:* DeleteRange. After this, the server is
+    // "Phase-C-complete at snapshot height"; traditional addBlock picks up [snapshotHeight+1, tip]
+    // from the controller state machine's natural polling cycle.
+    if (!storage->commitFastSyncReady(&err)) {
+        Warning() << "FAST-C.6 commit failed: " << err
+                  << ". DB is in an ambiguous state — investigate before retrying.";
+        // Don't fall back here — PHASE_C_READY is not set, so the next boot can re-attempt.
+        return;
+    }
+
+    Log() << "Snapshot fast-sync complete: PHASE_C_READY set at height "
+          << fastSyncState.snapshotHeight << ". "
+          << "Tip catch-up for [" << (fastSyncState.snapshotHeight + 1)
+          << ", bitcoind tip] will proceed via traditional addBlock on the next poll.";
+
+    // Kick the state machine so it starts downloading the post-snapshot blocks without waiting
+    // for the next regular poll interval.
+    AGAIN();
 }
 
 bool Controller::maybeTransitionToPhaseCReady(const unsigned checkpointHeight, const QStringView trigger)

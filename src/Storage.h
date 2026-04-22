@@ -550,6 +550,29 @@ public:
     /// Returns false on any invariant violation; `*errorOut` describes which.
     bool finalizeFastSync(QString *errorOut);
 
+    /// Resolve a transaction hash to its assigned TxNum using the canonical `txhash2txnum` CF.
+    /// Returns nullopt if the hash is not in the index. Thread-safe.
+    ///
+    /// Used by FAST-C.2's bulk loader as the `TxNumResolver` callback — after FAST-C.3 has
+    /// populated txhash2txnum for every tx in the indexed range, every snapshot entry's txHash
+    /// should resolve via this call.
+    std::optional<TxNum> resolveTxNum(const QByteArray &txHash) const;
+
+    /// FAST-C.6 atomic commit: flip `PHASE_C_READY` in the meta CF AND `DeleteRange` the
+    /// `phase_b_txh:*` temp index that Phase B populated and fast-sync no longer needs.
+    /// Both writes go into a single `rocksdb::WriteBatch`, so either both land or neither does
+    /// — if Fulcrum crashes mid-commit, startup sees PHASE_C_READY unset and `phase_b_txh`
+    /// still intact, and fast-sync or traditional Phase C can retry safely.
+    ///
+    /// Preconditions:
+    ///   - `PHASE_B_READY` must be set (we enforce this, not the caller).
+    ///   - All prior fast-sync CFs (headers, blkinfo, txhash2txnum, txnum2txhash, utxoset,
+    ///     shunspent, shist) must already be consistent — call this AFTER bulkLoadUtxosFromSnapshot
+    ///     and finalizeFastSync have returned success.
+    ///
+    /// Returns false on DB error or precondition violation.
+    bool commitFastSyncReady(QString *errorOut);
+
 signals:
     /// Emitted as one of the last things in startup(), after the DB has been fully opened and is ready to go.
     void dbSuccessfullyOpened();

@@ -236,6 +236,19 @@ private:
     /// runPhaseCFastPipeline, cleared by onFastC3Finished. Null at all other times.
     std::unique_ptr<FastHistoryIndexBuilder> fastC3Builder;
 
+    /// Fast-sync per-run state. Populated when a fast-sync attempt starts, cleared when it
+    /// finishes (success or failure). All fields are meaningful only while fastC3Builder is
+    /// non-null or immediately after completion.
+    struct FastSyncState {
+        QString trigger;          ///< trigger string from the original runPhaseCFastPipeline caller
+        QString snapshotPath;     ///< cached from options at launch time
+        quint32 snapshotHeight{}; ///< resolved snapshot base-block height
+        bool smokeMode = false;   ///< true when endHeight was overridden via fastsync_smoke_end_height;
+                                  ///< suppresses FAST-C.2/6 so the partial-range path doesn't produce an
+                                  ///< inconsistent DB (utxoset at snapshotHeight vs indexes only up to endHeight)
+    };
+    FastSyncState fastSyncState;
+
     struct StateMachine;
     std::unique_ptr<StateMachine> sm;
     mutable std::shared_mutex smLock;
@@ -341,6 +354,18 @@ private:
     /// Completion handler wired to `FastHistoryIndexBuilder::finished`. Logs the outcome, tears
     /// down the builder, and triggers a fallback to traditional Phase C if appropriate.
     void onFastC3Finished(bool ok, const QString &message, const QString &trigger);
+
+    /// Construct + start the FAST-C.3 builder targeting [0, endHeight]. Factored out of
+    /// runPhaseCFastPipeline so both the smoke-test-override path and the auto-resolve
+    /// (getblockheader RPC) path can share it. Returns false if construction/start failed.
+    bool launchFastC3Builder(quint32 endHeight, const QString &trigger, QString *errorOut);
+
+    /// Synchronous FAST-C.2 step: re-open the configured snapshot, stream through it with
+    /// CoreUtxoSetReader::Reader, bulk-load UTXOs into the utxoset/shunspent CFs via
+    /// Storage::bulkLoadUtxosFromSnapshot with a txhash→txNum resolver backed by the
+    /// freshly-built (by FAST-C.3) txhash2txnum CF. Returns false on any failure; caller is
+    /// responsible for cleanup / fallback.
+    bool runFastC2UtxoBulkLoad(QString *errorOut);
     bool maybeTransitionToPhaseCReady(unsigned checkpointHeight, QStringView trigger);
     bool shouldUseProgressivePhaseAFastPath() const;
     bool isProgressivePhaseACaughtUpTo(int daemonTipHeight) const;
