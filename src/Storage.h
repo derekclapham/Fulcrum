@@ -58,6 +58,7 @@ class WriteBatch;
 namespace BTC { class HeaderVerifier; } // fwd decl used below. #include "BTC.h" to see this type
 namespace Rpa { class Prefix; } // fwd decl, use "Rpa.h" to see this type
 namespace CoreUtxoSetReader { class Reader; } // fwd decl, use "CoreUtxoSetReader.h" to see this type
+namespace BlockScanner { struct ParsedBlock; } // fwd decl, use "BlockScanner.h" to see this type
 
 /// Generic database error
 struct DatabaseError : public Exception { using Exception::Exception; ~DatabaseError() override; };
@@ -497,6 +498,49 @@ public:
                                    const TxNumResolver &resolveTxNum,
                                    const LoadProgressCb &progressCb,
                                    QString *errorOut);
+
+    /// Apply a single parsed block (as produced by BlockScanner from a `getblock v=3` response)
+    /// to a WriteBatch, populating the CFs that traditional addBlock() would populate for the
+    /// non-utxoset pieces: `headers`, `blkinfo`, `txhash2txnum`, `txnum2txhash`, plus `shist`
+    /// merge-ops. Used by FAST-C.3 of the snapshot-fast-sync pipeline to replay the full
+    /// history-index state from bitcoind's verbosity=3 block responses, bypassing the utxoset
+    /// lookups that dominate traditional Phase C.
+    ///
+    /// Preconditions:
+    ///   - `height` must equal the next expected block height: `headersDRA->numRecords()`
+    ///     and `txNumsDRA->numRecords() == txNum0`. Violations indicate an orchestrator bug
+    ///     and are rejected. Callers must issue blocks in strict height-ascending order.
+    ///   - `parsed.height` must equal `height` (sanity check).
+    ///   - `parsed.header.size()` must equal 80 bytes.
+    ///   - `parsed.txs` must be non-empty.
+    ///
+    /// Guarantees:
+    ///   - On success, the provided `batch` has been populated with all the CF writes for this
+    ///     block. The caller is responsible for committing the batch.
+    ///   - The in-memory `blkInfos` cache and `txNumNext` counter are NOT updated here. The
+    ///     caller should invoke `finalizeFastSync()` after the last block's batch commits to
+    ///     reload those caches in one pass.
+    ///   - On failure, returns false and sets `*errorOut`. Some writes may already have been
+    ///     enqueued to `batch` — it's the caller's responsibility to discard the batch.
+    ///
+    /// Thread safety: the method takes `blocksLock` exclusively for the duration; callers
+    /// should not hold it. Typically invoked from a single FAST-C.3 writer thread.
+    bool applyFastSyncBlock(BlockHeight height,
+                            TxNum txNum0,
+                            const ::BlockScanner::ParsedBlock &parsed,
+                            rocksdb::WriteBatch &batch,
+                            QString *errorOut);
+
+    /// Reload the in-memory caches (`blkInfos`, `blkInfosByTxNum`, `txNumNext`) from disk after
+    /// FAST-C.3 has finished writing all per-block CF data. Call exactly once at the end of the
+    /// fast-sync pipeline, before publishing any state that reads those caches.
+    ///
+    /// Performs consistency validation:
+    ///   - `headersDRA->numRecords()` == `blkinfo` CF row count
+    ///   - `txNumsDRA->numRecords()` == sum(blkinfo[h].nTx)
+    ///   - `blkInfos.size()` == `headersDRA->numRecords()`
+    /// Returns false on any invariant violation; `*errorOut` describes which.
+    bool finalizeFastSync(QString *errorOut);
 
 signals:
     /// Emitted as one of the last things in startup(), after the DB has been fully opened and is ready to go.

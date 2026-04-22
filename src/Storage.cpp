@@ -21,6 +21,7 @@
 #include "ByteView.h"
 #include "CostCache.h"
 #include "CoTask.h"
+#include "BlockScanner.h"
 #include "CoreUtxoSetReader.h"
 #include "Mempool.h"
 #include "Merkle.h"
@@ -4719,6 +4720,224 @@ bool Storage::bulkLoadUtxosFromSnapshot(::CoreUtxoSetReader::Reader &reader,
     if (progressCb && lastProgressAt < totalEntries) progressCb(totalEntries, expected);
 
     return true;
+}
+
+bool Storage::applyFastSyncBlock(BlockHeight height,
+                                 TxNum txNum0,
+                                 const ::BlockScanner::ParsedBlock &parsed,
+                                 rocksdb::WriteBatch &batch,
+                                 QString *errorOut)
+{
+    // FAST-C.3 per-block writer. Mirrors the non-utxoset parts of addBlock(): headers DRA,
+    // txnum2txhash DRA, txhash2txnum, blkinfo, and shist merge-ops. Everything utxo-related
+    // is already handled by bulkLoadUtxosFromSnapshot in FAST-C.2, so this path intentionally
+    // skips it.
+    //
+    // Design notes:
+    //   - Both DBRecordArrays (headers, txnum2txhash) are strictly append-only, so this method
+    //     REQUIRES the caller to invoke it in block-height order. The first thing we do after
+    //     lock acquisition is validate that expectation.
+    //   - We do NOT update `p->blkInfos`, `p->blkInfosByTxNum`, or `p->txNumNext` here. Doing
+    //     so per-block would either (a) race with the caller's own batch commit schedule or
+    //     (b) require taking blkInfoLock per block for thousands of tiny critical sections.
+    //     Instead, the orchestrator calls finalizeFastSync() once at the end which reloads
+    //     these caches from disk in a single pass.
+
+    try {
+        if (parsed.height != static_cast<uint32_t>(height)) {
+            if (errorOut) *errorOut = QStringLiteral("applyFastSyncBlock: parsed.height %1 != expected height %2")
+                                          .arg(parsed.height).arg(height);
+            return false;
+        }
+        if (parsed.txs.empty()) {
+            if (errorOut) *errorOut = QStringLiteral("applyFastSyncBlock: block %1 has no transactions").arg(height);
+            return false;
+        }
+        if (parsed.header.size() != 80) {
+            if (errorOut) *errorOut = QStringLiteral("applyFastSyncBlock: block %1 header size is %2, expected 80")
+                                          .arg(height).arg(parsed.header.size());
+            return false;
+        }
+
+        ExclusiveLockGuard g(p->blocksLock);
+
+        // Sequential-append invariant checks — these catch orchestrator bugs early.
+        if (const auto nHeaders = p->db.headersDRA->numRecords(); nHeaders != height) {
+            if (errorOut) *errorOut = QStringLiteral("applyFastSyncBlock: headersDRA expects next height %1, got %2")
+                                          .arg(nHeaders).arg(height);
+            return false;
+        }
+        if (const auto nTxNums = p->db.txNumsDRA->numRecords(); nTxNums != txNum0) {
+            if (errorOut) *errorOut = QStringLiteral("applyFastSyncBlock: txNumsDRA expects next txNum %1, got %2")
+                                          .arg(nTxNums).arg(txNum0);
+            return false;
+        }
+
+        // 1. Append the 80-byte header to the headers DRA.
+        appendHeader(batch, parsed.header, height);
+
+        // 2. Build a minimal TxInfo vector (just hashes populated) so we can feed it to both the
+        //    txNumsDRA appender and the TxHash2TxNumMgr. PreProcessedBlock::TxInfo carries more
+        //    fields (nInputs, nOutputs, etc.) but insertForBlock and the DRA append only read
+        //    .hash — so defaulting the rest is safe.
+        std::vector<PreProcessedBlock::TxInfo> txInfos;
+        txInfos.reserve(parsed.txs.size());
+        for (const auto &tx : parsed.txs) {
+            if (tx.txid.size() != HashLen) {
+                if (errorOut) *errorOut = QStringLiteral("applyFastSyncBlock: block %1 has tx with bad txid size %2")
+                                              .arg(height).arg(tx.txid.size());
+                return false;
+            }
+            PreProcessedBlock::TxInfo ti;
+            ti.hash = tx.txid;
+            txInfos.push_back(std::move(ti));
+        }
+
+        // 3. Append every txhash to the txnum2txhash DRA, in block order. The BatchWriteContext
+        //    d'tor updates the DRA's numRecords counter when the batch commits.
+        {
+            auto ctx = p->db.txNumsDRA->beginBatchWrite(batch);
+            QString err;
+            for (const auto &ti : txInfos) {
+                if (!ctx.append(ti.hash, &err)) {
+                    if (errorOut) *errorOut = QStringLiteral("applyFastSyncBlock: batch append for txNums failed at block %1: %2")
+                                                  .arg(height).arg(err);
+                    return false;
+                }
+            }
+        }
+
+        // 4. Populate the txhash -> txNum reverse index.
+        p->db.txhash2txnumMgr->insertForBlock(batch, txNum0, txInfos);
+
+        // 5. Put the block's blkinfo row.
+        {
+            const BlkInfo blkInfo(txNum0, static_cast<unsigned>(parsed.txs.size()));
+            static const QString blkInfoErr("applyFastSyncBlock: failed to serialize blkinfo");
+            GenericBatchPut(batch, p->db.blkinfo,
+                            SerializeScalarEphemeral</*BigEndian=*/true>(uint32_t(height)),
+                            blkInfo.toBytes(), blkInfoErr);
+        }
+
+        // 6. Aggregate hashX touches per tx and emit one shist merge-op per unique (hashX, block).
+        //    The merge-op value is a serialized std::vector<TxNum>; ConcatOperator appends on merge
+        //    so the final list per hashX contains every touch across every block. Ordering doesn't
+        //    matter for correctness because query-side code sorts before returning.
+        {
+            std::unordered_map<HashX, std::vector<TxNum>, HashHasher> hashXAgg;
+            hashXAgg.reserve(parsed.txs.size() * 2u); // rough guess; grows as needed
+
+            auto recordTouch = [&hashXAgg](const QByteArray &script, TxNum txNum) {
+                if (script.isEmpty()) return; // scripts like bare OP_RETURN with empty push produce empty bytes
+                const HashX hashX = BTC::HashXFromByteView(ByteView(script));
+                auto &vec = hashXAgg[hashX];
+                // Dedup: a tx may touch the same hashX via multiple outputs and/or inputs, but we
+                // only want one entry per (hashX, txNum) to match traditional addBlock's behavior.
+                if (vec.empty() || vec.back() != txNum) vec.push_back(txNum);
+            };
+
+            for (size_t txIdx = 0; txIdx < parsed.txs.size(); ++txIdx) {
+                const auto &tx = parsed.txs[txIdx];
+                const TxNum txNum = txNum0 + static_cast<TxNum>(txIdx);
+                for (const auto &vout : tx.vout)
+                    recordTouch(vout.scriptPubKey, txNum);
+                for (const auto &vin : tx.vin) {
+                    if (vin.coinbase) continue; // coinbase has no prevout
+                    recordTouch(vin.prevoutScriptPubKey, txNum);
+                }
+            }
+
+            for (const auto &kv : hashXAgg) {
+                const auto &hashX = kv.first;
+                const auto &txNums = kv.second;
+                if (auto st = batch.Merge(p->db.shist, ToSlice(hashX), ToSlice(Serialize(txNums))); !st.ok()) {
+                    if (errorOut) *errorOut = QStringLiteral("applyFastSyncBlock: shist merge fail for hashX %1 at block %2: %3")
+                                                  .arg(QString(hashX.toHex())).arg(height).arg(StatusString(st));
+                    return false;
+                }
+            }
+        }
+
+        return true;
+    } catch (const std::exception &e) {
+        if (errorOut) *errorOut = QStringLiteral("applyFastSyncBlock exception: %1").arg(QString::fromUtf8(e.what()));
+        return false;
+    }
+}
+
+bool Storage::finalizeFastSync(QString *errorOut)
+{
+    // Called once by the FAST-C.3 orchestrator after the last block's WriteBatch has been
+    // committed. Reloads the in-memory caches that addBlock normally maintains synchronously,
+    // and validates consistency across the CFs we just wrote.
+    //
+    // Rebuild order:
+    //   1. txNumNext ← txNumsDRA->numRecords()
+    //   2. blkInfos ← scan blkinfo CF in ascending height order
+    //   3. blkInfosByTxNum ← rebuild map from blkInfos
+    //
+    // Validation: headers count, txNums count, and sum-of-blkinfo-nTx must all agree.
+
+    try {
+        ExclusiveLockGuard bg(p->blocksLock);
+        ExclusiveLockGuard bi(p->blkInfoLock);
+
+        if (!p->db.headersDRA || !p->db.txNumsDRA || !p->db.blkinfo) {
+            if (errorOut) *errorOut = QStringLiteral("finalizeFastSync: DB not fully open");
+            return false;
+        }
+
+        const uint64_t nHeaders = p->db.headersDRA->numRecords();
+        const uint64_t nTxNums = p->db.txNumsDRA->numRecords();
+
+        // Sync internal txNumNext with what's actually on disk.
+        p->txNumNext.store(nTxNums, std::memory_order_relaxed);
+
+        // Scan blkinfo CF in ascending BE-encoded-height order (the key encoding is big-endian
+        // for exactly this: forward iteration yields blocks in height order).
+        p->blkInfos.clear();
+        p->blkInfosByTxNum.clear();
+        p->blkInfos.reserve(nHeaders);
+
+        // Use per-height GenericDBGet rather than an iterator so we reuse the exact same
+        // deserialization path as startup's loadCheckTxNumsDRAAndBlkInfo(). This also lets us
+        // detect gaps immediately via the "missing" code path.
+        uint64_t nTxSum = 0;
+        for (uint64_t h = 0; h < nHeaders; ++h) {
+            static const QString errMsg("finalizeFastSync: failed to read blkInfo from db");
+            const auto blkInfo = GenericDBGetFailIfMissing<BlkInfo>(
+                p->db, p->db.blkinfo,
+                SerializeScalarEphemeral</*BigEndian=*/true>(uint32_t(h)),
+                errMsg, false, p->db.defReadOpts);
+            if (blkInfo.txNum0 != nTxSum) {
+                if (errorOut) *errorOut = QStringLiteral("finalizeFastSync: blkinfo[%1].txNum0 %2 != running sum %3")
+                                              .arg(h).arg(blkInfo.txNum0).arg(nTxSum);
+                return false;
+            }
+            p->blkInfosByTxNum[blkInfo.txNum0] = unsigned(p->blkInfos.size());
+            p->blkInfos.push_back(blkInfo);
+            nTxSum += blkInfo.nTx;
+        }
+
+        // Cross-check: headers/blkinfo/txNums must all agree.
+        if (p->blkInfos.size() != nHeaders) {
+            if (errorOut) *errorOut = QStringLiteral("finalizeFastSync: blkinfo count %1 != headers count %2")
+                                          .arg(p->blkInfos.size()).arg(nHeaders);
+            return false;
+        }
+        if (nTxSum != nTxNums) {
+            if (errorOut) *errorOut = QStringLiteral("finalizeFastSync: sum(blkinfo.nTx) %1 != txNumsDRA count %2")
+                                          .arg(nTxSum).arg(nTxNums);
+            return false;
+        }
+
+        Log() << "Fast-sync finalize: " << nHeaders << " blocks, " << nTxNums
+              << " transactions, caches reloaded";
+        return true;
+    } catch (const std::exception &e) {
+        if (errorOut) *errorOut = QStringLiteral("finalizeFastSync exception: %1").arg(QString::fromUtf8(e.what()));
+        return false;
+    }
 }
 
 Storage::PhaseBCompactionStats Storage::phaseBCompactionStats() const
