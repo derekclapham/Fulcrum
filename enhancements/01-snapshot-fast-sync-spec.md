@@ -93,8 +93,9 @@ A third path is planned (see §Open items below): Fulcrum creates the FIFO itsel
   │ - getblock v=3 per block        │
   │ - Write headers, blkinfo,       │
   │   txhash2txnum, txnum2txhash    │
-  │ - Emit (hashX, txnum) tuples    │
-  │   to shist bucket files         │
+  │ - Merge-op shist[hashX] =       │
+  │   serialize(txNums) directly    │
+  │   (no bucket-file intermediary) │
   └─────────────────────────────────┘
               │
               ▼
@@ -108,12 +109,7 @@ A third path is planned (see §Open items below): Fulcrum creates the FIFO itsel
   └─────────────────────────────────┘
               │
               ▼
-  ┌─────────────────────────────────┐
-  │ FAST-C.4: Parallel shist build  │  ← NOT implemented.
-  │ - N workers, each 1 bucket file │
-  │ - Sort within bucket by txnum   │
-  │ - Write shist via Merge op      │
-  └─────────────────────────────────┘
+  (FAST-C.4 eliminated — shist is written directly by FAST-C.3 workers)
               │
               ▼
   ┌─────────────────────────────────┐
@@ -179,16 +175,26 @@ Main scan (N parallel workers, non-overlapping height ranges):
     b = bitcoind.getblock(hash_at(height), verbosity=3)
     WRITE headers[height]      = b.header
     WRITE blkinfo[height]      = {txNum0(height), b.nTx}
+
+    // Per-block aggregation: hashX → sorted list of txNums touching it.
+    // This mirrors addBlock()'s hashXAggregated structure.
     for (txidx, tx) in enumerate(b.tx):
       txNum = txNum0(height) + txidx
       WRITE txhash2txnum[tx.txid] = txNum
       WRITE txnum2txhash[txNum]   = tx.txid
       for vout in tx.vout:
         hashX = HashXFromByteView(vout.scriptPubKey)
-        EMIT (hashX, txNum) CREATE → bucket[hashX[0]]
+        hashXAggregated[hashX].insert(txNum)
       for vin in tx.vin (non-coinbase):
         hashX = HashXFromByteView(vin.prevout.scriptPubKey)
-        EMIT (hashX, txNum) SPEND → bucket[hashX[0]]
+        hashXAggregated[hashX].insert(txNum)
+
+    // Emit shist merge ops directly — no bucket-file intermediary.
+    // Merge op is commutative (ConcatOperator), so parallel workers can merge
+    // into the same shist[hashX] key from different blocks without coordination.
+    for (hashX, txNums) in hashXAggregated:
+      batch.Merge(shist, hashX, serialize(sorted(txNums)))
+
     (optional) cross-check: for each tx, assert phase_b_txh[tx.txid] == height
 ```
 
@@ -213,8 +219,8 @@ Wall-time estimate (mainnet H≈900k): dominated by bitcoind's JSON serializatio
 | `ProgressiveFast` boot mode + config | ✅ implemented | `src/Options.{h,cpp}`, `src/App.cpp` |
 | `Controller::runPhaseCFastPipeline` scaffold | ✅ implemented (returns false → traditional Phase C) | `src/Controller.{h,cpp}` |
 | Automatic `dumptxoutset` RPC + FIFO creation | ❌ not implemented | — |
-| FAST-C.3 history-index builder | 🚧 in progress (Option δ: getblock v=3, parallel workers, .paseg nTx pre-pass) | — |
-| FAST-C.4 parallel shist drain | ❌ not implemented | — |
+| FAST-C.3 history-index builder | 🚧 in progress (Option δ: getblock v=3, parallel workers, .paseg nTx pre-pass, direct shist merge) | `src/PhaseASegmentReader.{h,cpp}` (pre-pass, landed); BlockScanner + orchestrator pending |
+| ~~FAST-C.4 parallel shist drain~~ | ❌ **cut** — shist is written directly by FAST-C.3's workers via `batch.Merge`, matching how traditional `addBlock()` already writes shist at `Storage.cpp:3973`. The bucket-file intermediary would have cost ~540 GB of transient disk on mainnet (13.5B tuples × 40 B each) without buying any correctness or parallelism we don't already get at the block-range level. | — |
 | FAST-C.5 thin tip catch-up | ❌ not implemented (but mostly reuses existing `addBlock`) | — |
 | FAST-C.6 validation | ❌ not implemented | — |
 | End-to-end integration test | ❌ not run | — |
@@ -223,7 +229,7 @@ Wall-time estimate (mainnet H≈900k): dominated by bitcoind's JSON serializatio
 
 - `progressive_boot_mode=progressive-fast` — activates the fast-sync pipeline. If the pipeline returns false (because snapshot is missing, invalid, or not-yet-implemented stages fall back), traditional Phase C runs transparently.
 - `fastsync_snapshot_path` — absolute path to read from. May be a regular file or a named pipe. Empty = no fast-sync attempted.
-- `fastsync_shist_workers` — parallelism for FAST-C.4 (once implemented). Default 4, range [0, 64]; 0 = auto.
+- `fastsync_shist_workers` — **repurposed** as parallelism for FAST-C.3's main scan (was FAST-C.4's drain before the bucket-file cut). Default 4, range [0, 64]; 0 = auto.
 
 ## Correctness validation (FAST-C.6, when implemented)
 
