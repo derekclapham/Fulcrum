@@ -538,9 +538,15 @@ QVariant ServerBase::stats() const
         for (const auto &methodName : methodNames) {
             requiredByMethod.insert(methodName, progressiveReadinessToString(requiredReadinessForMethod(methodName)));
         }
+        const auto [tipHeight, tipHash] = storage->latestTip();
+        (void)tipHash;
+        const auto current = currentProgressiveReadiness();
         m["progressiveReadiness"] = QVariantMap{
             { "mode", options->progressiveBootModeString() },
-            { "current", progressiveReadinessToString(currentProgressiveReadiness()) },
+            { "current", progressiveReadinessToString(current) },
+            { "phase", progressiveReadinessToString(current) },
+            { "phase_tip_height", tipHeight >= 0 ? QVariant(tipHeight) : QVariant() },
+            { "fully_indexed_height", current == ProgressiveReadiness::PhaseCReady && tipHeight >= 0 ? QVariant(tipHeight) : QVariant() },
             { "required_by_method", std::move(requiredByMethod) },
         };
     }

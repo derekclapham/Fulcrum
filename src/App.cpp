@@ -1875,6 +1875,28 @@ void App::parseArgs()
         Util::AsyncOnObject(this, [val] { DebugM("config: phase_b_compaction_throttle = ", val); });
     }
 
+    // conf: phase_c_checkpoint_window_blocks
+    if (conf.hasValue("phase_c_checkpoint_window_blocks")) {
+        bool ok{};
+        const int val = conf.intValue("phase_c_checkpoint_window_blocks", int(Options::defaultPhaseCCheckpointWindowBlocks), &ok);
+        if (!ok || val < 0 || !Options::isPhaseCCheckpointWindowBlocksInRange(unsigned(val)))
+            throw BadArgs(QString("phase_c_checkpoint_window_blocks: bad value. Specify an integer in [%1, %2]")
+                          .arg(Options::phaseCCheckpointWindowBlocksMin).arg(Options::phaseCCheckpointWindowBlocksMax));
+        options->phaseCCheckpointWindowBlocks = unsigned(val);
+        Util::AsyncOnObject(this, [val] { DebugM("config: phase_c_checkpoint_window_blocks = ", val); });
+    }
+
+    // conf: phase_c_reorg_delta_window_blocks
+    if (conf.hasValue("phase_c_reorg_delta_window_blocks")) {
+        bool ok{};
+        const int val = conf.intValue("phase_c_reorg_delta_window_blocks", int(Options::defaultPhaseCReorgDeltaWindowBlocks), &ok);
+        if (!ok || val < 0 || !Options::isPhaseCReorgDeltaWindowBlocksInRange(unsigned(val)))
+            throw BadArgs(QString("phase_c_reorg_delta_window_blocks: bad value. Specify an integer in [%1, %2]")
+                          .arg(Options::phaseCReorgDeltaWindowBlocksMin).arg(Options::phaseCReorgDeltaWindowBlocksMax));
+        options->phaseCReorgDeltaWindowBlocks = unsigned(val);
+        Util::AsyncOnObject(this, [val] { DebugM("config: phase_c_reorg_delta_window_blocks = ", val); });
+    }
+
     // CLI: --db-upgrade
     if (parser.isSet("db-upgrade")) {
         options->db.doUpgrade = true;

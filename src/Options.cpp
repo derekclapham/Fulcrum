@@ -240,6 +240,10 @@ QVariantMap Options::toMap() const
     m["phase_b_ingest_batch_records"] = phaseBIngestBatchRecords;
     // phase_b_compaction_throttle
     m["phase_b_compaction_throttle"] = phaseBCompactionThrottle;
+    // phase_c_checkpoint_window_blocks
+    m["phase_c_checkpoint_window_blocks"] = phaseCCheckpointWindowBlocks;
+    // phase_c_reorg_delta_window_blocks
+    m["phase_c_reorg_delta_window_blocks"] = phaseCReorgDeltaWindowBlocks;
 
     return m;
 }

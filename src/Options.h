@@ -466,6 +466,26 @@ public:
         return n >= phaseBCompactionThrottleMin && n <= phaseBCompactionThrottleMax;
     }
     unsigned phaseBCompactionThrottle = defaultPhaseBCompactionThrottle;
+
+    // config: phase_c_checkpoint_window_blocks
+    // Number of strict replay blocks between durable Phase C checkpoint commits while PHASE_C is running.
+    static constexpr unsigned defaultPhaseCCheckpointWindowBlocks = 2000,
+                              phaseCCheckpointWindowBlocksMin = 1,
+                              phaseCCheckpointWindowBlocksMax = 1000000;
+    static constexpr bool isPhaseCCheckpointWindowBlocksInRange(unsigned n) {
+        return n >= phaseCCheckpointWindowBlocksMin && n <= phaseCCheckpointWindowBlocksMax;
+    }
+    unsigned phaseCCheckpointWindowBlocks = defaultPhaseCCheckpointWindowBlocks;
+
+    // config: phase_c_reorg_delta_window_blocks
+    // Maximum reorg depth tracked for bounded Phase C rewind metadata.
+    static constexpr unsigned defaultPhaseCReorgDeltaWindowBlocks = 288,
+                              phaseCReorgDeltaWindowBlocksMin = 1,
+                              phaseCReorgDeltaWindowBlocksMax = 200000;
+    static constexpr bool isPhaseCReorgDeltaWindowBlocksInRange(unsigned n) {
+        return n >= phaseCReorgDeltaWindowBlocksMin && n <= phaseCReorgDeltaWindowBlocksMax;
+    }
+    unsigned phaseCReorgDeltaWindowBlocks = defaultPhaseCReorgDeltaWindowBlocks;
 };
 
 /// A class encapsulating a simple read-only config file format.  The format is similar to the bitcoin.conf format

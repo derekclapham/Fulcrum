@@ -297,6 +297,11 @@ private:
                                bool forceWrite = false);
     void persistPhaseCManifest(const QString &state, std::optional<unsigned> checkpointHeight,
                                bool phaseCReady, bool forceWrite = false);
+    QVariantMap phaseCManifestSnapshot() const;
+    void updatePhaseCProgressForStrictReplay(unsigned height, bool forceCommit = false, QStringView reason = {});
+    void notePhaseCReorgEvent(unsigned priorTip, unsigned newTip);
+    void collectPhaseCInvariantSamples(const PreProcessedBlockPtr &ppb);
+    bool validatePhaseCReadiness(unsigned checkpointHeight, QString *failureReasonOut = nullptr);
     std::optional<unsigned> recoverPhaseBCheckpointFromSegments(quint64 *framesProcessedOut = nullptr,
                                                                 quint64 *txHashesSeenOut = nullptr);
     QString phaseBRunDirPath() const;
@@ -398,6 +403,18 @@ private:
         qint64 lastDrainBlockedLogMsec = 0;
     } phaseAFastCapture;
     std::atomic_size_t phaseAFastCaptureQueuedBytesAtomic = 0u;
+
+    struct PhaseCProgressState {
+        bool active = false;
+        unsigned inputHeight = 0u;
+        unsigned checkpointHeight = 0u;
+        quint64 commitSeq = 0u;
+        quint64 reorgEpoch = 0u;
+        unsigned blocksSinceCheckpoint = 0u;
+        quint64 invariantChecks = 0u;
+        quint64 invariantFailures = 0u;
+        std::vector<HashX> invariantSampleHashXs;
+    } phaseCProgress;
 
     /// Stores ZMQ notification state for "hashblock" and "hashtx" ZMQ topics from remote bitcoind.
     struct ZmqPvt {

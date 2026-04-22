@@ -719,6 +719,11 @@ std::optional<unsigned> Controller::phaseCManifestCheckpointHeight() const
     return unsigned(std::min<qulonglong>(cp, std::numeric_limits<unsigned>::max()));
 }
 
+QVariantMap Controller::phaseCManifestSnapshot() const
+{
+    return readJsonVariantMapFromPath(phaseCManifestPath());
+}
+
 void Controller::persistPhaseBManifest(const QString &state, const std::optional<unsigned> checkpointHeight,
                                        const bool phaseBReady, const std::optional<quint64> framesProcessed,
                                        const std::optional<quint64> txHashesSeen,
@@ -797,16 +802,7 @@ void Controller::persistPhaseBManifest(const QString &state, const std::optional
 void Controller::persistPhaseCManifest(const QString &state, const std::optional<unsigned> checkpointHeight,
                                        const bool phaseCReady, const bool forceWrite)
 {
-    QVariantMap existing;
-    {
-        QFile file(phaseCManifestPath());
-        if (file.exists() && file.open(QIODevice::ReadOnly)) {
-            QJsonParseError err;
-            const auto doc = QJsonDocument::fromJson(file.readAll(), &err);
-            if (err.error == QJsonParseError::NoError && doc.isObject())
-                existing = doc.toVariant().toMap();
-        }
-    }
+    QVariantMap existing = phaseCManifestSnapshot();
 
     QVariantMap toWrite = existing;
     toWrite["schema_version"] = kPhaseManifestSchemaVersion;
@@ -815,6 +811,18 @@ void Controller::persistPhaseCManifest(const QString &state, const std::optional
     toWrite["phase_c_ready"] = phaseCReady;
     if (checkpointHeight.has_value())
         toWrite["phase_c_checkpoint_height"] = qulonglong(*checkpointHeight);
+    if (phaseCProgress.active || toWrite.contains("c_input_height"))
+        toWrite["c_input_height"] = qulonglong(phaseCProgress.inputHeight);
+    if (phaseCProgress.active || toWrite.contains("c_checkpoint_height"))
+        toWrite["c_checkpoint_height"] = qulonglong(phaseCProgress.checkpointHeight);
+    if (phaseCProgress.active || toWrite.contains("c_commit_seq"))
+        toWrite["c_commit_seq"] = qulonglong(phaseCProgress.commitSeq);
+    if (phaseCProgress.active || toWrite.contains("c_reorg_epoch"))
+        toWrite["c_reorg_epoch"] = qulonglong(phaseCProgress.reorgEpoch);
+    if (phaseCProgress.active || toWrite.contains("c_invariant_checks"))
+        toWrite["c_invariant_checks"] = qulonglong(phaseCProgress.invariantChecks);
+    if (phaseCProgress.active || toWrite.contains("c_invariant_failures"))
+        toWrite["c_invariant_failures"] = qulonglong(phaseCProgress.invariantFailures);
     if (storage) {
         const auto tip = storage->latestTip().first;
         if (tip >= 0)
@@ -834,6 +842,170 @@ void Controller::persistPhaseCManifest(const QString &state, const std::optional
     if (sf.write(json) != json.size() || !sf.commit()) {
         Warning() << "Unable to persist Phase C manifest: " << sf.fileName() << ": " << sf.errorString();
     }
+}
+
+void Controller::updatePhaseCProgressForStrictReplay(const unsigned height, const bool forceCommit, const QStringView reason)
+{
+    if (!storage || options->progressiveBootMode != Options::ProgressiveBootMode::Progressive)
+        return;
+    if (!storage->isPhaseBReady() || storage->isPhaseCReady())
+        return;
+
+    if (!phaseCProgress.active) {
+        const auto manifest = phaseCManifestSnapshot();
+        bool okInput = false, okCp = false, okSeq = false, okEpoch = false, okChecks = false, okFailures = false;
+        const auto input = manifest.value("c_input_height").toULongLong(&okInput);
+        const auto cp = manifest.value("c_checkpoint_height").toULongLong(&okCp);
+        const auto seq = manifest.value("c_commit_seq").toULongLong(&okSeq);
+        const auto epoch = manifest.value("c_reorg_epoch").toULongLong(&okEpoch);
+        const auto checks = manifest.value("c_invariant_checks").toULongLong(&okChecks);
+        const auto failures = manifest.value("c_invariant_failures").toULongLong(&okFailures);
+        phaseCProgress.active = true;
+        phaseCProgress.inputHeight = okInput ? unsigned(std::min<qulonglong>(input, std::numeric_limits<unsigned>::max())) : height;
+        phaseCProgress.checkpointHeight = okCp ? unsigned(std::min<qulonglong>(cp, std::numeric_limits<unsigned>::max())) : height;
+        phaseCProgress.commitSeq = okSeq ? seq : 0u;
+        phaseCProgress.reorgEpoch = okEpoch ? epoch : 0u;
+        phaseCProgress.invariantChecks = okChecks ? checks : 0u;
+        phaseCProgress.invariantFailures = okFailures ? failures : 0u;
+        phaseCProgress.blocksSinceCheckpoint = phaseCProgress.checkpointHeight < height
+                                                   ? unsigned(height - phaseCProgress.checkpointHeight) : 0u;
+    }
+
+    if (height > phaseCProgress.checkpointHeight)
+        phaseCProgress.blocksSinceCheckpoint = height - phaseCProgress.checkpointHeight;
+
+    const unsigned window = std::max(1u, options->phaseCCheckpointWindowBlocks);
+    const bool shouldCommit = forceCommit || phaseCProgress.blocksSinceCheckpoint >= window;
+    if (!shouldCommit)
+        return;
+
+    if (height > phaseCProgress.checkpointHeight)
+        ++phaseCProgress.commitSeq;
+    phaseCProgress.checkpointHeight = std::max(phaseCProgress.checkpointHeight, height);
+    phaseCProgress.blocksSinceCheckpoint = 0u;
+    persistPhaseCManifest(kPhaseManifestStateCRunning, phaseCProgress.checkpointHeight, false, true);
+    if (!reason.isEmpty()) {
+        Log() << "Phase C checkpoint commit: checkpoint=" << phaseCProgress.checkpointHeight
+              << ", commit_seq=" << qulonglong(phaseCProgress.commitSeq)
+              << ", reorg_epoch=" << qulonglong(phaseCProgress.reorgEpoch)
+              << ", reason=" << reason.toString();
+    }
+}
+
+void Controller::notePhaseCReorgEvent(const unsigned priorTip, const unsigned newTip)
+{
+    if (!storage || options->progressiveBootMode != Options::ProgressiveBootMode::Progressive)
+        return;
+    if (!storage->isPhaseBReady())
+        return;
+    if (newTip >= priorTip)
+        return;
+
+    const unsigned depth = priorTip - newTip;
+    if (!phaseCProgress.active)
+        updatePhaseCProgressForStrictReplay(priorTip, false, {});
+
+    if (storage->isPhaseCReady()) {
+        storage->setPhaseCReady(false);
+        Log() << "Phase C reorg guard: cleared PHASE_C_READY after reorg depth=" << depth;
+    }
+
+    ++phaseCProgress.reorgEpoch;
+    const unsigned window = std::max(1u, options->phaseCReorgDeltaWindowBlocks);
+    if (depth > window) {
+        phaseCProgress.checkpointHeight = newTip;
+        phaseCProgress.blocksSinceCheckpoint = 0u;
+        ++phaseCProgress.commitSeq;
+        Log() << "Phase C bounded rewind: depth=" << depth
+              << " exceeded phase_c_reorg_delta_window_blocks=" << window
+              << ", rewinding checkpoint to " << newTip;
+    } else if (phaseCProgress.checkpointHeight > newTip) {
+        phaseCProgress.checkpointHeight = newTip;
+        phaseCProgress.blocksSinceCheckpoint = 0u;
+    }
+    persistPhaseCManifest(kPhaseManifestStateCRunning, phaseCProgress.checkpointHeight, false, true);
+}
+
+void Controller::collectPhaseCInvariantSamples(const PreProcessedBlockPtr &ppb)
+{
+    if (!ppb || !phaseCProgress.active)
+        return;
+    constexpr size_t kMaxSamples = 64u;
+    if (phaseCProgress.invariantSampleHashXs.size() >= kMaxSamples)
+        return;
+
+    for (const auto &[hashX, ag] : ppb->hashXAggregated) {
+        if (ag.txNumsInvolvingHashX.size() > 32u)
+            continue;
+        if (std::find(phaseCProgress.invariantSampleHashXs.begin(),
+                      phaseCProgress.invariantSampleHashXs.end(), hashX) != phaseCProgress.invariantSampleHashXs.end()) {
+            continue;
+        }
+        phaseCProgress.invariantSampleHashXs.push_back(hashX);
+        if (phaseCProgress.invariantSampleHashXs.size() >= kMaxSamples)
+            break;
+    }
+}
+
+bool Controller::validatePhaseCReadiness(const unsigned checkpointHeight, QString *failureReasonOut)
+{
+    auto fail = [failureReasonOut](const QString &msg) {
+        if (failureReasonOut)
+            *failureReasonOut = msg;
+        return false;
+    };
+    if (!storage)
+        return fail(QStringLiteral("storage unavailable"));
+    if (options->progressiveBootMode != Options::ProgressiveBootMode::Progressive)
+        return fail(QStringLiteral("progressive mode is required"));
+    if (!storage->isPhaseBReady())
+        return fail(QStringLiteral("PHASE_B_READY is not set"));
+
+    const auto tip = storage->latestTip().first;
+    if (tip < 0)
+        return fail(QStringLiteral("storage tip is unavailable"));
+    if (unsigned(tip) != checkpointHeight)
+        return fail(QStringLiteral("checkpoint does not match storage tip"));
+
+    const auto phaseACp = phaseAManifestCheckpointHeight();
+    if (!phaseACp.has_value() || *phaseACp < checkpointHeight)
+        return fail(QStringLiteral("phase_a checkpoint is behind target checkpoint"));
+
+    const auto phaseBCp = phaseBManifestCheckpointHeight();
+    if (!phaseBCp.has_value() || *phaseBCp < checkpointHeight)
+        return fail(QStringLiteral("phase_b checkpoint is behind target checkpoint"));
+
+    const auto txnum = qlonglong(storage->getTxNum());
+    if (txnum > 0) {
+        const auto hash = storage->hashForTxNum(TxNum(txnum - 1), false, nullptr, true);
+        if (!hash.has_value())
+            return fail(QStringLiteral("txnum->txhash parity probe failed at latest txnum"));
+    }
+    if (checkpointHeight > 0 && storage->utxoSetSize() == 0u)
+        return fail(QStringLiteral("utxo set is unexpectedly empty at non-genesis checkpoint"));
+
+    // Invariant checks over sampled HashX values captured during strict replay:
+    // balance should equal the fold(sum) of listunspent amounts.
+    constexpr size_t kInvariantSampleBudget = 16u;
+    size_t invariantChecksThisPass = 0u;
+    for (const auto &hashX : phaseCProgress.invariantSampleHashXs) {
+        if (invariantChecksThisPass >= kInvariantSampleBudget)
+            break;
+        const auto unspent = storage->listUnspent(hashX, Storage::TokenFilterOption::IncludeTokens);
+        if (unspent.empty())
+            continue;
+        bitcoin::Amount folded = bitcoin::Amount::zero();
+        for (const auto &utxo : unspent)
+            folded += utxo.value;
+        const auto [confirmed, unconfirmed] = storage->getBalance(hashX, Storage::TokenFilterOption::IncludeTokens);
+        ++phaseCProgress.invariantChecks;
+        ++invariantChecksThisPass;
+        if (folded != confirmed + unconfirmed) {
+            ++phaseCProgress.invariantFailures;
+            return fail(QStringLiteral("invariant failure: balance != fold(listunspent) for sampled hashX"));
+        }
+    }
+    return true;
 }
 
 QString Controller::phaseBRunDirPath() const
@@ -1756,6 +1928,7 @@ bool Controller::runPhaseBProgressivePipeline(const QString &trigger, const bool
     const bool phaseBReadyNow = ingestOk && phaseBCp.has_value();
     if (phaseBReadyNow && storage->isPhaseCReady()) {
         storage->setPhaseCReady(false);
+        phaseCProgress = {};
         persistPhaseCManifest(kPhaseManifestStateCBootstrap, phaseBCp, false, true);
         Log() << "Phase C reset: cleared PHASE_C_READY because Phase B rebuilt indexing inputs.";
     }
@@ -1797,9 +1970,31 @@ bool Controller::runPhaseCProgressivePipeline(const QString &trigger)
     else
         checkpoint = phaseBManifestCheckpointHeight();
 
+    const auto manifest = phaseCManifestSnapshot();
+    bool okInput = false, okCp = false, okSeq = false, okEpoch = false, okChecks = false, okFailures = false;
+    const auto input = manifest.value("c_input_height").toULongLong(&okInput);
+    const auto cp = manifest.value("c_checkpoint_height").toULongLong(&okCp);
+    const auto seq = manifest.value("c_commit_seq").toULongLong(&okSeq);
+    const auto epoch = manifest.value("c_reorg_epoch").toULongLong(&okEpoch);
+    const auto checks = manifest.value("c_invariant_checks").toULongLong(&okChecks);
+    const auto failures = manifest.value("c_invariant_failures").toULongLong(&okFailures);
+    phaseCProgress.active = true;
+    phaseCProgress.inputHeight = okInput ? unsigned(std::min<qulonglong>(input, std::numeric_limits<unsigned>::max()))
+                                         : checkpoint.value_or(0u);
+    phaseCProgress.checkpointHeight = okCp ? unsigned(std::min<qulonglong>(cp, std::numeric_limits<unsigned>::max()))
+                                           : checkpoint.value_or(0u);
+    phaseCProgress.commitSeq = okSeq ? seq : 0u;
+    phaseCProgress.reorgEpoch = okEpoch ? epoch : 0u;
+    phaseCProgress.invariantChecks = okChecks ? checks : 0u;
+    phaseCProgress.invariantFailures = okFailures ? failures : 0u;
+    phaseCProgress.invariantSampleHashXs.clear();
+    phaseCProgress.blocksSinceCheckpoint = 0u;
+
     Log() << "Phase C start trigger: " << trigger;
     Log() << "Phase C strict replay: Phase B is ready, enabling deterministic strict catch-up for spend-state parity.";
-    persistPhaseCManifest(kPhaseManifestStateCRunning, checkpoint, false, true);
+    persistPhaseCManifest(kPhaseManifestStateCRunning,
+                          checkpoint.has_value() ? checkpoint : std::make_optional(phaseCProgress.checkpointHeight),
+                          false, true);
     return true;
 }
 
@@ -1809,7 +2004,17 @@ bool Controller::maybeTransitionToPhaseCReady(const unsigned checkpointHeight, c
         return false;
     if (!storage->isPhaseBReady() || storage->isPhaseCReady())
         return false;
+    updatePhaseCProgressForStrictReplay(checkpointHeight, true, QStringLiteral("phase-c-ready"));
+    QString failureReason;
+    if (!validatePhaseCReadiness(checkpointHeight, &failureReason)) {
+        persistPhaseCManifest(kPhaseManifestStateCRunning, checkpointHeight, false, true);
+        Warning() << "Phase C readiness transition blocked: " << failureReason;
+        return false;
+    }
     storage->setPhaseCReady(true);
+    if (!phaseCProgress.active)
+        phaseCProgress.active = true;
+    phaseCProgress.checkpointHeight = checkpointHeight;
     persistPhaseCManifest(kPhaseManifestStateCReady, checkpointHeight, true, true);
     Log() << "Phase C transition: " << kPhaseManifestStateCReady
           << " (checkpoint=" << checkpointHeight
@@ -2815,12 +3020,30 @@ void Controller::startup()
         }
         if (!phaseBReady && phaseCReady) {
             storage->setPhaseCReady(false);
+            phaseCProgress = {};
             persistPhaseCManifest(kPhaseManifestStateCBootstrap, std::nullopt, false, true);
             phaseCReady = false;
         }
         if (phaseBReady && !phaseCReady)
             runPhaseCProgressivePipeline(QStringLiteral("startup"));
         else if (phaseCReady) {
+            const auto m = phaseCManifestSnapshot();
+            bool okInput = false, okCp = false, okSeq = false, okEpoch = false, okChecks = false, okFailures = false;
+            const auto input = m.value("c_input_height").toULongLong(&okInput);
+            const auto cp = m.value("c_checkpoint_height").toULongLong(&okCp);
+            const auto seq = m.value("c_commit_seq").toULongLong(&okSeq);
+            const auto epoch = m.value("c_reorg_epoch").toULongLong(&okEpoch);
+            const auto checks = m.value("c_invariant_checks").toULongLong(&okChecks);
+            const auto failures = m.value("c_invariant_failures").toULongLong(&okFailures);
+            phaseCProgress.active = true;
+            phaseCProgress.inputHeight = okInput ? unsigned(std::min<qulonglong>(input, std::numeric_limits<unsigned>::max())) : 0u;
+            phaseCProgress.checkpointHeight = okCp ? unsigned(std::min<qulonglong>(cp, std::numeric_limits<unsigned>::max())) : 0u;
+            phaseCProgress.commitSeq = okSeq ? seq : 0u;
+            phaseCProgress.reorgEpoch = okEpoch ? epoch : 0u;
+            phaseCProgress.invariantChecks = okChecks ? checks : 0u;
+            phaseCProgress.invariantFailures = okFailures ? failures : 0u;
+            phaseCProgress.invariantSampleHashXs.clear();
+            phaseCProgress.blocksSinceCheckpoint = 0u;
             const auto tip = storage->latestTip().first;
             persistPhaseCManifest(kPhaseManifestStateCReady,
                                   tip >= 0 ? std::make_optional<unsigned>(unsigned(tip)) : phaseCManifestCheckpointHeight(),
@@ -4776,6 +4999,11 @@ bool Controller::process_VerifyAndAddBlock(PreProcessedBlockPtr ppb)
             const bool saveUndoInfo = !sm->suppressSaveUndo && int(ppb->height) > (sm->ht - int(storage->configuredUndoDepth()));
 
             storage->addBlock(ppb, saveUndoInfo, nLeft, masterNotifySubsFlag, options->zmqAllowHashTx);
+            if (options->progressiveBootMode == Options::ProgressiveBootMode::Progressive
+                && storage->isPhaseBReady() && !storage->isPhaseCReady()) {
+                collectPhaseCInvariantSamples(ppb);
+                updatePhaseCProgressForStrictReplay(unsigned(ppb->height), false, QStringLiteral("strict-replay-window"));
+            }
             if (!appendPhaseASegmentRecord(ppb)) {
                 Warning() << "Phase A segment capture append failed at height " << ppb->height
                           << "; continuing with normal indexing path";
@@ -4802,7 +5030,11 @@ void Controller::process_DoUndoAndRetry()
 {
     assert(sm);
     try {
+        const auto priorTip = storage->latestTip().first;
         storage->undoLatestBlock(masterNotifySubsFlag);
+        const auto newTip = storage->latestTip().first;
+        if (priorTip >= 0 && newTip >= 0 && newTip < priorTip)
+            notePhaseCReorgEvent(unsigned(priorTip), unsigned(newTip));
         // . <-- If we get here, rollback was successful.
         // We flag the state to retry, which retries the full download right away
         // (Note: this may eventually lead us to roll back again and again until we reorg to the sufficient depth).
@@ -4903,14 +5135,33 @@ auto Controller::stats() const -> Stats
     const auto txnum = qlonglong(storage->getTxNum());
     m["TxNum"] = txnum;
     m["TxNum -> TxHash (latest)"] = txnum ? storage->hashForTxNum(TxNum(txnum-1), false, nullptr, true).value_or("").toHex() : QVariant();
+    const auto phaseBCp = phaseBManifestCheckpointHeight();
+    const auto phaseCCp = phaseCManifestCheckpointHeight();
+    const QString phaseName = storage->isPhaseCReady() ? kPhaseManifestStateCReady
+                              : (storage->isPhaseBReady() ? kPhaseManifestStateCRunning
+                                                          : (storage->isPhaseAReady() ? kPhaseManifestStateBRunning
+                                                                                      : kPhaseManifestStateBootstrap));
+    QVariant phaseTipHeight;
+    if (storage->isPhaseCReady())
+        phaseTipHeight = phaseCCp.has_value() ? QVariant(*phaseCCp) : QVariant(tipInfo.first >= 0 ? tipInfo.first : -1);
+    else if (storage->isPhaseBReady())
+        phaseTipHeight = phaseCCp.has_value() ? QVariant(*phaseCCp)
+                       : (phaseBCp.has_value() ? QVariant(*phaseBCp) : QVariant(tipInfo.first >= 0 ? tipInfo.first : -1));
+    else if (storage->isPhaseAReady())
+        phaseTipHeight = phaseBCp.has_value() ? QVariant(*phaseBCp)
+                       : (phaseAManifestCheckpointHeight().has_value() ? QVariant(*phaseAManifestCheckpointHeight())
+                                                                        : QVariant(tipInfo.first >= 0 ? tipInfo.first : -1));
     m["Progressive Boot"] = QVariantMap{
         { "mode", options->progressiveBootModeString() },
+        { "phase", phaseName },
+        { "phase_tip_height", phaseTipHeight },
+        { "fully_indexed_height", storage->isPhaseCReady() && tipInfo.first >= 0 ? QVariant(tipInfo.first) : QVariant() },
         { "PHASE_A_READY", storage->isPhaseAReady() },
         { "PHASE_B_READY", storage->isPhaseBReady() },
         { "PHASE_C_READY", storage->isPhaseCReady() },
         { "phase_manifest", phaseAManifestSnapshot() },
-        { "phase_b_checkpoint_height", phaseBManifestCheckpointHeight().has_value() ? QVariant(*phaseBManifestCheckpointHeight()) : QVariant() },
-        { "phase_c_checkpoint_height", phaseCManifestCheckpointHeight().has_value() ? QVariant(*phaseCManifestCheckpointHeight()) : QVariant() },
+        { "phase_b_checkpoint_height", phaseBCp.has_value() ? QVariant(*phaseBCp) : QVariant() },
+        { "phase_c_checkpoint_height", phaseCCp.has_value() ? QVariant(*phaseCCp) : QVariant() },
     };
     if (sm) {
         QVariantMap m2;
