@@ -3780,51 +3780,121 @@ void Storage::addBlock(PreProcessedBlockPtr ppb, bool saveUndo, unsigned nReserv
                         }
                     }
 
-                    // add spends (process inputs)
-                    unsigned inum = 0;
-                    for (auto & in : ppb->inputs) {
-                        const TXO txo{.txHash = in.prevoutHash, .outN = in.prevoutN};
-                        if (!inum) {
-                            // coinbase.. skip
-                        } else if (in.parentTxOutIdx.has_value()) {
-                            // was an input that was spent in this block so it's ok to skip.. we never added it to utxo set
-                            if constexpr (debugPrt)
-                                Debug() << "Skipping input " << txo.toString() << ", spent in this block (output # " << *in.parentTxOutIdx << ")";
-                        } else if (std::optional<TXOInfo> opt = utxoGetFromDB(txo)) {
-                            const TXOInfo & info = *opt;
-                            if (info.confirmedHeight.has_value() && *info.confirmedHeight != ppb->height) {
-                                // was a prevout from a previos block.. so the ppb didn't have it in the 'involving hashx' set..
-                                // mark the spend as having involved this hashX for this ppb now.
-                                auto & ag = ppb->hashXAggregated[info.hashX];
-                                ag.ins.emplace_back(inum);
-                                newHashXInputsResolved.insert(info.hashX);
-                                // mark its txidx
-                                if (auto & vec = ag.txNumsInvolvingHashX; vec.empty() || vec.back() != in.txIdx)
-                                    vec.emplace_back(in.txIdx);
+                    // add spends (process inputs) -- two-pass with MultiGet for the UTXO lookups.
+                    // Pass 1: collect TXO keys for inputs that need a DB lookup (skip coinbase and same-block spends).
+                    //         Issue a single MultiGet across all of them. Under the hood, RocksDB amortizes
+                    //         per-call overhead and can parallelize block-cache misses across internal threads,
+                    //         which is meaningful here because each block can have thousands of input reads.
+                    // Pass 2: iterate inputs in original order applying all side effects (hashXAggregated
+                    //         mutations, newHashXInputsResolved, undo, utxoBatch.remove) in the exact order
+                    //         the original single-pass loop did.
+                    {
+                        const size_t nInputs = ppb->inputs.size();
+                        // txoKeyBytes keeps the serialized key bytes alive; keySlices are views into them.
+                        // Reserving both vectors upfront prevents reallocation from invalidating slice pointers.
+                        std::vector<QByteArray> txoKeyBytes;
+                        std::vector<rocksdb::Slice> keySlices;
+                        std::vector<unsigned> lookupInums; // input index per lookup entry, for diagnostics
+                        txoKeyBytes.reserve(nInputs);
+                        keySlices.reserve(nInputs);
+                        lookupInums.reserve(nInputs);
 
-                            }
-                            if constexpr (debugPrt) {
-                                const auto dbgTxIdHex = ppb->txHashForInputIdx(inum).toHex();
-                                Debug() << "Spent " << txo.toString() << " amount: " << info.amount.ToString()
-                                        << " in txid: "  << dbgTxIdHex << " height: " << ppb->height
-                                        << " input number: " << ppb->numForInputIdx(inum).value_or(0xffff)
-                                        << " HashX: " << info.hashX.toHex();
-                            }
-                            if (undo) { // save undo info, if we are in saveUndo mode
-                                undo->delUndos.emplace_back(txo, info);
-                            }
-                            // Enqueue deletion from db
-                            utxoBatch.remove(txo, info.hashX, CompactTXO(info.txNum, txo.outN)); // enqueue deletion
-                        } else {
-                            QString s;
-                            {
-                                const auto dbgTxIdHex = ppb->txHashForInputIdx(inum).toHex();
-                                QTextStream ts(&s);
-                                ts << "Failed to spend: " << in.prevoutHash.toHex() << ":" << in.prevoutN << " (spending txid: " << dbgTxIdHex << ")";
-                            }
-                            throw InternalError(s);
+                        for (unsigned i = 0; i < nInputs; ++i) {
+                            if (!i) continue; // coinbase
+                            const auto & in = ppb->inputs[i];
+                            if (in.parentTxOutIdx.has_value()) continue; // same-block spend; UTXO never in DB
+                            const TXO txo{.txHash = in.prevoutHash, .outN = in.prevoutN};
+                            txoKeyBytes.emplace_back(txo.toBytes(false));
+                            const auto & kb = txoKeyBytes.back();
+                            keySlices.emplace_back(kb.constData(), size_t(kb.size()));
+                            lookupInums.push_back(i);
                         }
-                        ++inum;
+
+                        // Batch lookup against utxoset. PinnableSlice avoids an extra copy of the value bytes.
+                        std::vector<rocksdb::PinnableSlice> dbResults(keySlices.size());
+                        std::vector<rocksdb::Status> statuses(keySlices.size());
+                        if (!keySlices.empty()) {
+                            p->db->MultiGet(p->db.defReadOpts, p->db.utxoset,
+                                            keySlices.size(), keySlices.data(),
+                                            dbResults.data(), statuses.data());
+                        }
+
+                        // Deserialize all results into a lookup-indexed vector. nullopt means NotFound;
+                        // real DB errors throw immediately. Matches the semantics of the per-call path
+                        // (utxoGetFromDB + GenericDBGet) so Pass 2 can treat nullopt as the fatal case.
+                        std::vector<std::optional<TXOInfo>> lookupResults(keySlices.size());
+                        for (size_t li = 0; li < statuses.size(); ++li) {
+                            const auto & st = statuses[li];
+                            if (st.IsNotFound()) continue; // stays nullopt → fatal in Pass 2
+                            if (!st.ok()) {
+                                throw DatabaseError(QString("Failed to read a utxo from the utxo db during input MultiGet (input %1): %2")
+                                                    .arg(lookupInums[li]).arg(StatusString(st)));
+                            }
+                            const auto & val = dbResults[li];
+                            // fromRawData creates a shallow view; TXOInfo::fromBytes parses field-by-field
+                            // and keeps its own copies, so the view does not need to outlive this statement.
+                            QByteArray view = QByteArray::fromRawData(val.data(), int(val.size()));
+                            TXOInfo info = TXOInfo::fromBytes(view);
+                            if (!info.isValid()) {
+                                throw DatabaseSerializationError(QString("Invalid TXOInfo bytes read for input %1 from utxo db")
+                                                                 .arg(lookupInums[li]));
+                            }
+                            lookupResults[li] = std::move(info);
+                        }
+
+                        // Pass 2: apply side effects in original input order.
+                        size_t lookupIdx = 0;
+                        unsigned inum = 0;
+                        for (auto & in : ppb->inputs) {
+                            const TXO txo{.txHash = in.prevoutHash, .outN = in.prevoutN};
+                            if (!inum) {
+                                // coinbase.. skip
+                            } else if (in.parentTxOutIdx.has_value()) {
+                                // was an input that was spent in this block so it's ok to skip.. we never added it to utxo set
+                                if constexpr (debugPrt)
+                                    Debug() << "Skipping input " << txo.toString() << ", spent in this block (output # " << *in.parentTxOutIdx << ")";
+                            } else {
+                                // Corresponds to one of the MultiGet lookups; indices must line up with Pass 1.
+                                if (lookupIdx >= lookupResults.size() || lookupInums[lookupIdx] != inum) [[unlikely]]
+                                    throw InternalError(QString("MultiGet/input index mismatch at input %1 during addBlock")
+                                                        .arg(inum));
+                                auto & optResult = lookupResults[lookupIdx++];
+                                if (optResult) {
+                                    const TXOInfo & info = *optResult;
+                                    if (info.confirmedHeight.has_value() && *info.confirmedHeight != ppb->height) {
+                                        // was a prevout from a previos block.. so the ppb didn't have it in the 'involving hashx' set..
+                                        // mark the spend as having involved this hashX for this ppb now.
+                                        auto & ag = ppb->hashXAggregated[info.hashX];
+                                        ag.ins.emplace_back(inum);
+                                        newHashXInputsResolved.insert(info.hashX);
+                                        // mark its txidx
+                                        if (auto & vec = ag.txNumsInvolvingHashX; vec.empty() || vec.back() != in.txIdx)
+                                            vec.emplace_back(in.txIdx);
+                                    }
+                                    if constexpr (debugPrt) {
+                                        const auto dbgTxIdHex = ppb->txHashForInputIdx(inum).toHex();
+                                        Debug() << "Spent " << txo.toString() << " amount: " << info.amount.ToString()
+                                                << " in txid: "  << dbgTxIdHex << " height: " << ppb->height
+                                                << " input number: " << ppb->numForInputIdx(inum).value_or(0xffff)
+                                                << " HashX: " << info.hashX.toHex();
+                                    }
+                                    if (undo) { // save undo info, if we are in saveUndo mode
+                                        undo->delUndos.emplace_back(txo, info);
+                                    }
+                                    // Enqueue deletion from db
+                                    utxoBatch.remove(txo, info.hashX, CompactTXO(info.txNum, txo.outN)); // enqueue deletion
+                                } else {
+                                    QString s;
+                                    {
+                                        const auto dbgTxIdHex = ppb->txHashForInputIdx(inum).toHex();
+                                        QTextStream ts(&s);
+                                        ts << "Failed to spend: " << in.prevoutHash.toHex() << ":" << in.prevoutN << " (spending txid: " << dbgTxIdHex << ")";
+                                    }
+                                    throw InternalError(s);
+                                }
+                            }
+                            ++inum;
+                        }
                     }
                 }
 
