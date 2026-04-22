@@ -369,6 +369,7 @@ SOURCES += \
     Options.cpp \
     PackedNumView.cpp \
     PeerMgr.cpp \
+    PhaseASegmentReader.cpp \
     RollingBloomFilter.cpp \
     Rpa.cpp \
     RPC.cpp \
@@ -421,6 +422,7 @@ HEADERS += \
     Options.h \
     PackedNumView.h \
     PeerMgr.h \
+    PhaseASegmentReader.h \
     RollingBloomFilter.h \
     Rpa.h \
     RPC.h \
@@ -461,6 +463,7 @@ contains(DEFINES, ENABLE_TESTS) {
         tests/ByteView_tests.cpp \
         tests/Controller_phasea_recovery_tests.cpp \
         tests/CoreUtxoSetReader_tests.cpp \
+        tests/PhaseASegmentReader_tests.cpp \
         tests/Util_tests.cpp \
         tests/VarInt_tests.cpp
 }
