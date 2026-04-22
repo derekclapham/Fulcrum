@@ -344,6 +344,7 @@ INCLUDEPATH += src/
 SOURCES += \
     AbstractConnection.cpp \
     App.cpp \
+    BlockScanner.cpp \
     BTC.cpp \
     BTC_Address.cpp \
     BitcoinD.cpp \
@@ -396,6 +397,7 @@ SOURCES += \
 HEADERS += \
     AbstractConnection.h \
     App.h \
+    BlockScanner.h \
     BTC.h \
     BTC_Address.h \
     BitcoinD.h \
@@ -460,6 +462,7 @@ contains(DEFINES, ENABLE_TESTS) {
     HEADERS += \
         tests/Tests.h
     SOURCES += \
+        tests/BlockScanner_tests.cpp \
         tests/ByteView_tests.cpp \
         tests/Controller_phasea_recovery_tests.cpp \
         tests/CoreUtxoSetReader_tests.cpp \
