@@ -1152,6 +1152,17 @@ struct Storage::Pvt
     struct RocksDBHandlesEtc {
         const rocksdb::ReadOptions defReadOpts; ///< avoid creating this each time
         const rocksdb::WriteOptions defWriteOpts; ///< avoid creating this each time
+        /// Write options used during Phase C deterministic replay (progressive mode only).
+        /// disableWAL=true trades crash-recovery via WAL for ~20-40% higher write throughput.
+        /// Safe because Phase C has its own checkpoint-based recovery mechanism — on crash we
+        /// restart from the last persisted checkpoint height and re-replay any blocks lost to the
+        /// memtable flush not yet having occurred. The WAL provides no additional recovery value
+        /// over the checkpoint in this window.
+        const rocksdb::WriteOptions replayWriteOpts{[]{
+            rocksdb::WriteOptions w;
+            w.disableWAL = true;
+            return w;
+        }()};
 
         rocksdb::Options opts;
         rocksdb::ColumnFamilyOptions shistOpts, txhash2txnumOpts,txnum2txhashOpts, headersOpts, utxosetOpts;
@@ -3615,6 +3626,10 @@ void Storage::addBlock(PreProcessedBlockPtr ppb, bool saveUndo, unsigned nReserv
         notify = std::make_unique<NotifyData>(); // note we don't reserve here -- we will reserve at the end when we run through the hashXAggregated set one final time...
     }
 
+    // Progressive Phase C replay detection: hoisted here so it's visible both at the batch commit
+    // site and at the post-commit SyncWAL check. Set at commit time (just before db->Write).
+    bool inPhaseCReplay = false;
+
     {
         // take all locks now.. since this is a Big Deal. TODO: add more locks here?
         std::scoped_lock guard(p->blocksLock, p->headerVerifierLock, p->blkInfoLock, p->mempoolLock);
@@ -3945,7 +3960,12 @@ void Storage::addBlock(PreProcessedBlockPtr ppb, bool saveUndo, unsigned nReserv
 
             setDirty(batch, false);
 
-            if (auto st = p->db->Write(p->db.defWriteOpts, &batch) ; !st.ok())
+            // Phase C progressive replay window: use disableWAL write opts for throughput.
+            // Recovery during this window is handled by the Phase C checkpoint manifest, not the WAL.
+            inPhaseCReplay = isPhaseBReady() && !isPhaseCReady();
+            const auto & blockWriteOpts = inPhaseCReplay ? p->db.replayWriteOpts : p->db.defWriteOpts;
+
+            if (auto st = p->db->Write(blockWriteOpts, &batch) ; !st.ok())
                 throw DatabaseError(QString("Batch write fail for block height %1: %2").arg(ppb->height).arg(StatusString(st)));
 
             undoVerifierOnScopeEnd.disable(); // indicate to the "Defer" object declared at the top of this function that it shouldn't undo anything anymore as we are happy now with the db state now.
@@ -3953,7 +3973,8 @@ void Storage::addBlock(PreProcessedBlockPtr ppb, bool saveUndo, unsigned nReserv
 
         // If we are in "notify" mode then it's after initial synch, so be cautious and do SyncWAL for each block for
         // safety despite the potential tiny performance hit here.
-        if (notify)
+        // During Phase C replay, WAL is disabled, so SyncWAL() would be a no-op that returns NotSupported — skip it.
+        if (notify && !inPhaseCReplay)
             p->db->SyncWAL();
 
     } /// release locks
