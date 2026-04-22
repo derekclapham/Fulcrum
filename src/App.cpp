@@ -1723,6 +1723,18 @@ void App::parseArgs()
         options->fastsyncShistWorkers = n;
     }
 
+    // conf: fastsync_smoke_end_height (EXPERIMENTAL — to be removed once FAST-C.2/5/6 land)
+    if (conf.hasValue("fastsync_smoke_end_height")) {
+        bool ok = false;
+        const quint32 n = conf.value("fastsync_smoke_end_height").toUInt(&ok);
+        if (!ok) {
+            throw BadArgs(QString("fastsync_smoke_end_height: bad value \"%1\" (expected a non-negative integer)")
+                          .arg(conf.value("fastsync_smoke_end_height")));
+        }
+        options->fastsyncSmokeEndHeight = n;
+        Util::AsyncOnObject(this, [n] { DebugM("config: fastsync_smoke_end_height = ", n); });
+    }
+
     // conf: phase_a_shards
     if (conf.hasValue("phase_a_shards")) {
         bool ok{};

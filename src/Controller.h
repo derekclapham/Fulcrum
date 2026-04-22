@@ -45,6 +45,7 @@
 #include <vector>
 
 class CtlTask;
+class FastHistoryIndexBuilder;
 class SSLCertMonitor;
 class ZmqSubNotifier;
 
@@ -231,6 +232,9 @@ private:
     std::shared_ptr<Storage> storage; ///< shared with srvmgr, but we control its lifecycle
     std::shared_ptr<BitcoinDMgr> bitcoindmgr; ///< shared with srvmgr, but we control its lifecycle
     std::unique_ptr<SrvMgr> srvmgr; ///< NB: this may be nullptr if we haven't yet synched up and started listening.  Additionally, this should be destructed before storage or bitcoindmgr.
+    /// Live only while the snapshot fast-sync FAST-C.3 orchestrator is running. Populated by
+    /// runPhaseCFastPipeline, cleared by onFastC3Finished. Null at all other times.
+    std::unique_ptr<FastHistoryIndexBuilder> fastC3Builder;
 
     struct StateMachine;
     std::unique_ptr<StateMachine> sm;
@@ -320,15 +324,23 @@ private:
     /// the history-index and shist builders to produce the same final database state that
     /// traditional Phase C replay would produce.
     ///
-    /// CURRENT STATE (scaffold): validates snapshot header/readability and then always returns
-    /// false so the caller falls back to `runPhaseCProgressivePipeline`. The history-index builder
-    /// (FAST-C.3) that produces the txhash→txNum map required by `bulkLoadUtxosFromSnapshot` has
-    /// not yet been implemented; until it lands, actually executing the bulk load would strand
-    /// the DB with no txNum resolution.
+    /// CURRENT STATE (partial): validates snapshot header/readability. If the experimental
+    /// `fastsync_smoke_end_height` config option is non-zero, launches the FAST-C.3 history-index
+    /// builder (FastHistoryIndexBuilder) asynchronously for heights [0, smoke_end_height] to let
+    /// operators verify the orchestrator works end-to-end against a real bitcoind. Otherwise
+    /// falls back immediately to traditional Phase C. FAST-C.2/5/6 are not yet wired, so even the
+    /// smoke-test path ultimately falls back to traditional replay once FAST-C.3 completes (the
+    /// indexed blocks are preserved on disk; the fallback path picks up from there).
     ///
-    /// Returns true only once the full pipeline is complete (not until FAST-C.3+ land). Always
-    /// returns false today. Fallback is automatic on false; caller invokes the traditional path.
+    /// Returns true if an async fast-sync task was launched (caller must NOT fall back immediately
+    /// — the async completion handler will trigger fallback as appropriate). Returns false if
+    /// fast-sync cannot start at all (bad config, missing snapshot, bad .paseg, etc.), in which
+    /// case the caller falls back synchronously.
     bool runPhaseCFastPipeline(const QString &trigger);
+
+    /// Completion handler wired to `FastHistoryIndexBuilder::finished`. Logs the outcome, tears
+    /// down the builder, and triggers a fallback to traditional Phase C if appropriate.
+    void onFastC3Finished(bool ok, const QString &message, const QString &trigger);
     bool maybeTransitionToPhaseCReady(unsigned checkpointHeight, QStringView trigger);
     bool shouldUseProgressivePhaseAFastPath() const;
     bool isProgressivePhaseACaughtUpTo(int daemonTipHeight) const;

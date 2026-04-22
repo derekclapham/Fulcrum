@@ -375,12 +375,22 @@ public:
     QString fastsyncSnapshotPath;
 
     // config: fastsync_shist_workers
-    // Number of parallel workers for the FAST-C.4 shist bucket drain. 0 = auto.
+    // Number of parallel workers for the FAST-C.3 main scan. 0 = auto.
     static constexpr unsigned defaultFastsyncShistWorkers = 4, fastsyncShistWorkersMin = 0, fastsyncShistWorkersMax = 64;
     static constexpr bool isFastsyncShistWorkersInRange(unsigned n) {
         return n >= fastsyncShistWorkersMin && n <= fastsyncShistWorkersMax;
     }
     unsigned fastsyncShistWorkers = defaultFastsyncShistWorkers;
+
+    // config: fastsync_smoke_end_height
+    // EXPERIMENTAL / debug: when > 0, ProgressiveFast boot mode will run FAST-C.3 (history-index
+    // build) for heights [0, fastsync_smoke_end_height] against bitcoind's `getblock v=3` RPC, then
+    // stop and fall back to traditional Phase C replay for everything else. Lets operators smoke-
+    // test the FAST-C.3 orchestrator against a real bitcoind without needing FAST-C.2/5/6 to be
+    // implemented. Default 0 = feature disabled.
+    //
+    // This option will be removed once FAST-C.2/5/6 land and the full pipeline is operator-ready.
+    quint32 fastsyncSmokeEndHeight = 0;
 
     // config: phase_a_shards
     // Number of shard files for Phase A capture.

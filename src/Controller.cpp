@@ -24,6 +24,7 @@
 #include "Controller/SynchMempoolTask.h"
 #include "CoTask.h"
 #include "CoreUtxoSetReader.h"
+#include "FastHistoryIndexBuilder.h"
 #include "Mempool.h"
 #include "SubsMgr.h"
 #include "ThreadPool.h"
@@ -2116,16 +2117,79 @@ bool Controller::runPhaseCFastPipeline(const QString &trigger)
           << ", utxos=" << hdr.coinsCount
           << ", baseBlockHash=" << hdr.baseBlockHash.toHex() << ")";
 
-    // FAST-C.2 (bulk load) cannot currently complete without a txhash→txNum resolver backed by a
-    // populated txhash2txnum index. FAST-C.3 (history-index build) is the piece that populates
-    // that index; it has not yet been implemented in this branch. Rather than silently stalling
-    // at the resolve step, we surface a clear message and fall back. This leaves the decision of
-    // when to enable fast-sync in operators' hands (via the config flag) and keeps the code path
-    // exercised today to verify the orchestration wiring works end-to-end.
-    Log() << "Phase C fast-sync: history-index builder (FAST-C.3) not yet implemented; "
-          << "falling back to traditional Phase C replay. Snapshot validation confirmed OK.";
     snapshotFile.close();
-    return false;
+
+    // FAST-C.3 smoke test path: when `fastsync_smoke_end_height` is set, launch the history-index
+    // builder for [0, smoke_end_height]. This is EXPERIMENTAL — FAST-C.2/5/6 are not wired yet,
+    // so even a successful completion falls back to traditional Phase C for the tip catch-up.
+    // Its purpose is to exercise the real-bitcoind code path for FAST-C.3 so we can measure and
+    // debug before committing to full-pipeline integration.
+    const quint32 smokeEndHeight = options->fastsyncSmokeEndHeight;
+    if (smokeEndHeight == 0u) {
+        Log() << "Phase C fast-sync: `fastsync_smoke_end_height` is 0 (disabled); "
+              << "falling back to traditional Phase C replay. Snapshot validation confirmed OK.";
+        return false;
+    }
+
+    if (fastC3Builder) {
+        Warning() << "Phase C fast-sync: a FastHistoryIndexBuilder is already active; "
+                  << "this should not happen. Falling back.";
+        return false;
+    }
+
+    if (!bitcoindmgr) {
+        Warning() << "Phase C fast-sync: no BitcoinDMgr available. Falling back.";
+        return false;
+    }
+
+    const QString segmentDir = phaseASegmentDirPath();
+    Log() << "Phase C fast-sync smoke test: launching FAST-C.3 builder for [0, "
+          << smokeEndHeight << "] against bitcoind (segmentDir=" << segmentDir << ")";
+
+    fastC3Builder = std::make_unique<FastHistoryIndexBuilder>(
+        bitcoindmgr.get(), storage.get(), segmentDir, 0u, smokeEndHeight, this);
+
+    connect(fastC3Builder.get(), &FastHistoryIndexBuilder::progress, this,
+            [](uint32_t currentHeight, uint32_t totalBlocks) {
+        Log() << "FAST-C.3 progress: block " << currentHeight << " / " << totalBlocks;
+    });
+    connect(fastC3Builder.get(), &FastHistoryIndexBuilder::finished, this,
+            [this, trigger](bool ok, const QString &msg) {
+        onFastC3Finished(ok, msg, trigger);
+    });
+
+    QString startErr;
+    if (!fastC3Builder->start(&startErr)) {
+        Warning() << "Phase C fast-sync: FAST-C.3 start failed: " << startErr;
+        fastC3Builder.reset();
+        return false;
+    }
+
+    // Async path taken — caller must NOT fall back synchronously. onFastC3Finished will trigger
+    // fallback if the builder ultimately fails or completes the smoke-test range.
+    return true;
+}
+
+void Controller::onFastC3Finished(bool ok, const QString &message, const QString &trigger)
+{
+    // Builder is done. Clear the member so the scaffold can be restarted in a future fast-sync
+    // attempt (e.g. operator reconfigures and restarts Fulcrum).
+    fastC3Builder.reset();
+
+    if (ok) {
+        Log() << "FAST-C.3 smoke test completed successfully. "
+              << "FAST-C.2/5/6 integration is pending — the indexed blocks are preserved on disk, "
+              << "and we now fall back to traditional Phase C replay for the tip catch-up.";
+    } else {
+        Warning() << "FAST-C.3 builder reported failure: " << message
+                  << ". Falling back to traditional Phase C replay.";
+    }
+
+    // Regardless of ok/!ok: hand off to traditional Phase C. Until FAST-C.2/5/6 land, that's
+    // where we complete the sync from. On success it picks up wherever FAST-C.3 left off;
+    // on failure it starts fresh (possibly duplicating some work, which traditional Phase C's
+    // idempotent writes tolerate).
+    runPhaseCProgressivePipeline(trigger);
 }
 
 bool Controller::maybeTransitionToPhaseCReady(const unsigned checkpointHeight, const QStringView trigger)
