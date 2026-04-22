@@ -90,6 +90,22 @@ const QString kPhaseManifestStateBReady = QStringLiteral("PHASE_B_READY");
 const QString kPhaseManifestStateCBootstrap = QStringLiteral("C_BOOTSTRAP");
 const QString kPhaseManifestStateCRunning = QStringLiteral("C_RUNNING");
 const QString kPhaseManifestStateCReady = QStringLiteral("PHASE_C_READY");
+
+QString formatBlockDateSuffix(const Storage *storage, const unsigned height)
+{
+    if (!storage)
+        return {};
+    const auto hdr = storage->headerForHeight(height);
+    if (!hdr.has_value() || hdr->size() < BTC::GetBlockHeaderSize())
+        return {};
+    constexpr int kHeaderTimeOffset = 68;
+    const auto *bytes = reinterpret_cast<const uint8_t *>(hdr->constData());
+    const auto blockTimeUnix = bitcoin::ReadLE32(bytes + kHeaderTimeOffset);
+    const auto blockTs = QDateTime::fromSecsSinceEpoch(qint64(blockTimeUnix), QTimeZone::UTC);
+    if (!blockTs.isValid())
+        return {};
+    return QStringLiteral(" [Blk: %1]").arg(blockTs.toString(QStringLiteral("yyyy-MM-dd HH:mm:ss")));
+}
 constexpr unsigned kPhaseManifestCheckpointInterval = 1000;
 constexpr quint32 kPhaseAFrameMagic = 0x50414631u; // "PAF1"
 constexpr quint32 kPhaseAFrameVersion = 1u;
@@ -885,10 +901,12 @@ void Controller::updatePhaseCProgressForStrictReplay(const unsigned height, cons
     phaseCProgress.blocksSinceCheckpoint = 0u;
     persistPhaseCManifest(kPhaseManifestStateCRunning, phaseCProgress.checkpointHeight, false, true);
     if (!reason.isEmpty()) {
+        const auto blockDateDisplay = formatBlockDateSuffix(storage.get(), phaseCProgress.checkpointHeight);
         Log() << "Phase C checkpoint commit: checkpoint=" << phaseCProgress.checkpointHeight
               << ", commit_seq=" << qulonglong(phaseCProgress.commitSeq)
               << ", reorg_epoch=" << qulonglong(phaseCProgress.reorgEpoch)
-              << ", reason=" << reason.toString();
+              << ", reason=" << reason.toString()
+              << blockDateDisplay;
     }
 }
 
@@ -1308,13 +1326,15 @@ bool Controller::runPhaseBRunGeneration(std::optional<unsigned> *checkpointOut,
                                     .arg(*targetCheckpoint);
                 }
                 if (h != lastRunGenHeightLogged || pctBucket != lastRunGenPctBucket) {
+                    const auto blockDateDisplay = formatBlockDateSuffix(storage.get(), h);
                     Log() << "Phase B run generation progress: max_height_seen=" << h
                           << pctDetail
                           << ", frames_seen=" << qulonglong(runGenFramesSeen)
                           << ", tx_hashes_seen=" << qulonglong(runGenTxHashesSeen)
                           << ", buffered_records=" << qulonglong(bufferedRecords)
                           << ", completed_source_files=" << qulonglong(completedSourceFiles.size())
-                          << "/" << qulonglong(files.size());
+                          << "/" << qulonglong(files.size())
+                          << blockDateDisplay;
                     lastRunGenHeightLogged = h;
                     lastRunGenPctBucket = pctBucket;
                 }
@@ -1352,7 +1372,8 @@ bool Controller::runPhaseBRunGeneration(std::optional<unsigned> *checkpointOut,
 
     Log() << "Phase B run generation complete: run_files=" << qulonglong(totalRunFiles)
           << ", run_records=" << qulonglong(totalRunRecords)
-          << ", checkpoint=" << (maxHeightSeen.has_value() ? QString::number(*maxHeightSeen) : QStringLiteral("<none>"));
+          << ", checkpoint=" << (maxHeightSeen.has_value() ? QString::number(*maxHeightSeen) : QStringLiteral("<none>"))
+          << (maxHeightSeen.has_value() ? formatBlockDateSuffix(storage.get(), *maxHeightSeen) : QString{});
     return true;
 }
 
@@ -1580,7 +1601,8 @@ bool Controller::runPhaseBShardMerge(std::optional<unsigned> *checkpointOut,
     Log() << "Phase B shard merge complete: merged_files=" << qulonglong(totalMergedFiles)
           << ", merged_records=" << qulonglong(totalMergedRecords)
           << ", checkpoint=" << (effectiveCheckpoint.has_value() ? QString::number(*effectiveCheckpoint)
-                                                                 : QStringLiteral("<none>"));
+                                                                 : QStringLiteral("<none>"))
+          << (effectiveCheckpoint.has_value() ? formatBlockDateSuffix(storage.get(), *effectiveCheckpoint) : QString{});
     return true;
 }
 
@@ -1830,7 +1852,8 @@ bool Controller::runPhaseBBulkIngest(std::optional<unsigned> *checkpointOut,
           << ", ingested_records=" << qulonglong(totalIngestedRecords)
           << ", throttle_events=" << qulonglong(throttleEvents)
           << ", checkpoint=" << (effectiveCheckpoint.has_value() ? QString::number(*effectiveCheckpoint)
-                                                                 : QStringLiteral("<none>"));
+                                                                 : QStringLiteral("<none>"))
+          << (effectiveCheckpoint.has_value() ? formatBlockDateSuffix(storage.get(), *effectiveCheckpoint) : QString{});
     return true;
 }
 
@@ -1902,7 +1925,8 @@ bool Controller::runPhaseBProgressivePipeline(const QString &trigger, const bool
     if (runGenOk) {
         Log() << "Phase B startup run generation status: run_files=" << qulonglong(runFiles)
               << ", run_records=" << qulonglong(runRecords)
-              << ", checkpoint=" << (phaseBCp.has_value() ? QString::number(*phaseBCp) : QStringLiteral("<none>"));
+              << ", checkpoint=" << (phaseBCp.has_value() ? QString::number(*phaseBCp) : QStringLiteral("<none>"))
+              << (phaseBCp.has_value() ? formatBlockDateSuffix(storage.get(), *phaseBCp) : QString{});
     }
     quint64 mergedRecords = 0, mergedFiles = 0;
     bool mergeOk = false;
@@ -1911,7 +1935,8 @@ bool Controller::runPhaseBProgressivePipeline(const QString &trigger, const bool
         if (mergeOk) {
             Log() << "Phase B startup shard-merge status: merged_files=" << qulonglong(mergedFiles)
                   << ", merged_records=" << qulonglong(mergedRecords)
-                  << ", checkpoint=" << (phaseBCp.has_value() ? QString::number(*phaseBCp) : QStringLiteral("<none>"));
+                  << ", checkpoint=" << (phaseBCp.has_value() ? QString::number(*phaseBCp) : QStringLiteral("<none>"))
+                  << (phaseBCp.has_value() ? formatBlockDateSuffix(storage.get(), *phaseBCp) : QString{});
         }
     } else {
         Log() << "Phase B startup shard-merge skipped (phase_b_merge_enable=0)";
@@ -1921,7 +1946,8 @@ bool Controller::runPhaseBProgressivePipeline(const QString &trigger, const bool
     if (ingestOk) {
         Log() << "Phase B startup bulk-ingest status: ingested_files=" << qulonglong(ingestedFiles)
               << ", ingested_records=" << qulonglong(ingestedRecords)
-              << ", checkpoint=" << (phaseBCp.has_value() ? QString::number(*phaseBCp) : QStringLiteral("<none>"));
+              << ", checkpoint=" << (phaseBCp.has_value() ? QString::number(*phaseBCp) : QStringLiteral("<none>"))
+              << (phaseBCp.has_value() ? formatBlockDateSuffix(storage.get(), *phaseBCp) : QString{});
     }
 
     const bool phaseBPartial = runGenOk || mergeOk || ingestOk;
@@ -2018,7 +2044,8 @@ bool Controller::maybeTransitionToPhaseCReady(const unsigned checkpointHeight, c
     persistPhaseCManifest(kPhaseManifestStateCReady, checkpointHeight, true, true);
     Log() << "Phase C transition: " << kPhaseManifestStateCReady
           << " (checkpoint=" << checkpointHeight
-          << ", trigger=" << trigger.toString() << ")";
+          << ", trigger=" << trigger.toString() << ")"
+          << formatBlockDateSuffix(storage.get(), checkpointHeight);
     return true;
 }
 
