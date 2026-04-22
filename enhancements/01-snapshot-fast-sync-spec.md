@@ -1,6 +1,6 @@
 # Snapshot Fast-Sync Spec
 
-**Status:** foundational pivot landed; FAST-C.3 (history index) unblocked pending a design decision on pre-snapshot history coverage.
+**Status:** foundational pivot landed; FAST-C.3 design decision made (Option δ — `getblock verbosity=3`); FAST-C.3 implementation beginning.
 
 ## Goal
 
@@ -86,10 +86,13 @@ A third path is planned (see §Open items below): Fulcrum creates the FIFO itsel
               │
               ▼
   ┌─────────────────────────────────┐
-  │ FAST-C.3: History index build   │  ← NOT implemented. Requires design decision
-  │ - Scan blocks [0, H]            │    (see §The shist problem below).
-  │ - Build txhash2txnum / txnum2txhash│
-  │ - Build headers, blkinfo        │
+  │ FAST-C.3: History index build   │  ← implementation in progress (Option δ)
+  │ pre-pass: read nTx/block from   │
+  │   .paseg → build (height→txNum0)│
+  │ main scan (parallel workers):   │
+  │ - getblock v=3 per block        │
+  │ - Write headers, blkinfo,       │
+  │   txhash2txnum, txnum2txhash    │
   │ - Emit (hashX, txnum) tuples    │
   │   to shist bucket files         │
   └─────────────────────────────────┘
@@ -162,30 +165,44 @@ Bitcoin Core v25+ exposes `getblock <hash> 3`, which returns each block's transa
 
 **Requirements:** bitcoind v25.0+, and blocks not pruned (undo info must be present). Pruning is incompatible with Fulcrum generally — every Fulcrum deployment already meets this.
 
-**Process (parallel across non-overlapping height ranges):**
+**Process:** single pre-pass builds the `(height → txNum0)` map, then parallel workers do the main scan. Every FAST-C.3 output comes from bitcoind's `getblock v=3` response — no `.paseg` txHashes list is read during the main scan, no UTXO tracker, no cross-block state.
+
 ```
-For block_height in [0, H]:
-  b = getblock(hash_at(block_height), verbosity=3)
-  For tx in b.tx (in block order):
-    assign txNum = next monotonic
-    write txhash2txnum, txnum2txhash
-    For vout in tx.vout:
-      hashX = hashFromScriptPubKey(vout.scriptPubKey)
-      emit (hashX, txNum) CREATE to bucket file
-    For vin in tx.vin (non-coinbase):
-      hashX = hashFromScriptPubKey(vin.prevout.scriptPubKey)  // from bitcoind, no tracker
-      emit (hashX, txNum) SPEND to bucket file
-  write headers[block_height] = b.header
-  write blkinfo[block_height] = {txNum0, nTx}
+Pre-pass (fast, single-threaded):
+  For each .paseg file in phase_a_segments/:
+    read each block frame's nTx field (u32)
+  Build (height → txNum0) prefix-sum map
+  // ~4 MB of file reads on mainnet; seconds of work
+
+Main scan (N parallel workers, non-overlapping height ranges):
+  For block_height in worker's range:
+    b = bitcoind.getblock(hash_at(height), verbosity=3)
+    WRITE headers[height]      = b.header
+    WRITE blkinfo[height]      = {txNum0(height), b.nTx}
+    for (txidx, tx) in enumerate(b.tx):
+      txNum = txNum0(height) + txidx
+      WRITE txhash2txnum[tx.txid] = txNum
+      WRITE txnum2txhash[txNum]   = tx.txid
+      for vout in tx.vout:
+        hashX = HashXFromByteView(vout.scriptPubKey)
+        EMIT (hashX, txNum) CREATE → bucket[hashX[0]]
+      for vin in tx.vin (non-coinbase):
+        hashX = HashXFromByteView(vin.prevout.scriptPubKey)
+        EMIT (hashX, txNum) SPEND → bucket[hashX[0]]
+    (optional) cross-check: for each tx, assert phase_b_txh[tx.txid] == height
 ```
 
-Wall-time estimate (mainnet H≈900k): dominated by bitcoind's JSON serialization overhead for verbosity=3. With ~4 parallel workers, expected 1–2 hours vs. α's 3–5 hours vs. traditional Phase C's 20–30 hours.
+Wall-time estimate (mainnet H≈900k): dominated by bitcoind's JSON serialization overhead for verbosity=3. With ~4 parallel workers, expected 45–90 min for FAST-C.3 itself; total fast-sync pipeline ~1.5–2.5 hours vs. traditional Phase C's 20–30 hours.
 
 **Advantages over α:** zero memory tracker; embarrassingly parallel across block ranges; no cross-block state to preserve.
 
 **Advantages over γ:** server reaches `PHASE_C_READY` only when history is actually complete — no RPC-contract complexity during any backfill window; deterministic completion.
 
 **Fallback:** if bitcoind rejects `getblock <hash> 3` (pre-v25 or pruned), FAST-C.3 surfaces a clear error and falls back to traditional Phase C. No silent degradation to Option β.
+
+**`phase_b_txh:*` lifecycle:** Phase B's temp txhash → height index in the `meta` CF (`src/Storage.cpp:4478`) is retained through FAST-C.3 as an optional correctness oracle. At the end of FAST-C.6, once PHASE_C_READY has been set, a single atomic `DeleteRange(phase_b_txh:)` in the same WriteBatch reclaims the ~50 GB (on mainnet) of now-redundant rows. Any crash before PHASE_C_READY leaves the oracle intact, so retry or fallback to traditional Phase C both work without Phase B needing to re-run.
+
+**Note:** reading the nTx field from `.paseg` for the pre-pass is a workaround for a gap in what Phase B writes to RocksDB today. See `enhancements/02-phase-b-nTx-index-spec.md` for the planned follow-up that puts `(height → nTx)` directly in `meta` CF and lets FAST-C.3 drop the `.paseg` read entirely.
 
 ## Component inventory: what's built, what isn't
 
@@ -196,7 +213,7 @@ Wall-time estimate (mainnet H≈900k): dominated by bitcoind's JSON serializatio
 | `ProgressiveFast` boot mode + config | ✅ implemented | `src/Options.{h,cpp}`, `src/App.cpp` |
 | `Controller::runPhaseCFastPipeline` scaffold | ✅ implemented (returns false → traditional Phase C) | `src/Controller.{h,cpp}` |
 | Automatic `dumptxoutset` RPC + FIFO creation | ❌ not implemented | — |
-| FAST-C.3 history-index builder | ❌ not implemented (blocked on shist decision) | — |
+| FAST-C.3 history-index builder | 🚧 in progress (Option δ: getblock v=3, parallel workers, .paseg nTx pre-pass) | — |
 | FAST-C.4 parallel shist drain | ❌ not implemented | — |
 | FAST-C.5 thin tip catch-up | ❌ not implemented (but mostly reuses existing `addBlock`) | — |
 | FAST-C.6 validation | ❌ not implemented | — |
@@ -222,7 +239,7 @@ Must pass before flipping `PHASE_C_READY`:
 - **Snapshot-height validation against bitcoind.** Cross-check that the block at `header.baseBlockHash` hasn't been reorged between snapshot capture and Fulcrum ingestion.
 - **Resumable fast-sync.** If FAST-C.2 or FAST-C.3 is interrupted, the partial writes leave the DB in an inconsistent state. Today the caller must drop the DB and restart. A manifest-driven checkpoint system (as sketched in spec 00) should cover this.
 - **Network magic enforcement.** Reader parses network magic but doesn't enforce a match against Fulcrum's configured network. Trivial to add once we know where the network name lives in options.
-- **Memory pressure during FAST-C.3 (Option α or γ).** Configurable cap; graceful degradation via disk-backed tracker.
+- **Memory pressure during FAST-C.3 (Option α or γ).** Not applicable under the chosen Option δ — bitcoind does prevout resolution, no tracker required.
 
 ## Relationship to existing spec `00-progressive-pipeline-spec.md`
 
