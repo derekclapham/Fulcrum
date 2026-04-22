@@ -314,6 +314,21 @@ private:
                              quint64 *ingestedRecordsOut = nullptr, quint64 *ingestedFilesOut = nullptr);
     bool runPhaseBProgressivePipeline(const QString &trigger, bool prepareResources);
     bool runPhaseCProgressivePipeline(const QString &trigger);
+    /// Snapshot-based fast-sync orchestrator (see enhancements/01-snapshot-fast-sync-spec.md).
+    ///
+    /// Target end state: bulk-load the UTXO set from a caller-configured FSSS snapshot, then run
+    /// the history-index and shist builders to produce the same final database state that
+    /// traditional Phase C replay would produce.
+    ///
+    /// CURRENT STATE (scaffold): validates snapshot header/readability and then always returns
+    /// false so the caller falls back to `runPhaseCProgressivePipeline`. The history-index builder
+    /// (FAST-C.3) that produces the txhash→txNum map required by `bulkLoadUtxosFromSnapshot` has
+    /// not yet been implemented; until it lands, actually executing the bulk load would strand
+    /// the DB with no txNum resolution.
+    ///
+    /// Returns true only once the full pipeline is complete (not until FAST-C.3+ land). Always
+    /// returns false today. Fallback is automatic on false; caller invokes the traditional path.
+    bool runPhaseCFastPipeline(const QString &trigger);
     bool maybeTransitionToPhaseCReady(unsigned checkpointHeight, QStringView trigger);
     bool shouldUseProgressivePhaseAFastPath() const;
     bool isProgressivePhaseACaughtUpTo(int daemonTipHeight) const;

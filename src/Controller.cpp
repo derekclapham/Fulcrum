@@ -23,6 +23,7 @@
 #include "Controller/SynchDSPsTask.h"
 #include "Controller/SynchMempoolTask.h"
 #include "CoTask.h"
+#include "FulcrumSnapshot.h"
 #include "Mempool.h"
 #include "SubsMgr.h"
 #include "ThreadPool.h"
@@ -1976,14 +1977,31 @@ bool Controller::runPhaseBProgressivePipeline(const QString &trigger, const bool
                           runRecords, runFiles, mergedRecords, mergedFiles,
                           ingestedRecords, ingestedFiles,
                           segFileCount, segTotalBytes, segMaxMtimeUtc, true);
-    if (phaseBReadyNow)
-        runPhaseCProgressivePipeline(QStringLiteral("phase-b-ready"));
+    if (phaseBReadyNow) {
+        // Dispatch to the appropriate Phase C path based on boot mode. ProgressiveFast attempts
+        // snapshot-based bulk load first; if prerequisites aren't met, runPhaseCFastPipeline
+        // returns false and we transparently fall through to the traditional replay.
+        if (options->progressiveBootMode == Options::ProgressiveBootMode::ProgressiveFast) {
+            if (!runPhaseCFastPipeline(QStringLiteral("phase-b-ready"))) {
+                Log() << "Phase C fast-sync unavailable; falling back to traditional replay pipeline.";
+                runPhaseCProgressivePipeline(QStringLiteral("phase-b-ready"));
+            }
+        } else {
+            runPhaseCProgressivePipeline(QStringLiteral("phase-b-ready"));
+        }
+    }
     return true;
 }
 
 bool Controller::runPhaseCProgressivePipeline(const QString &trigger)
 {
-    if (!storage || options->progressiveBootMode != Options::ProgressiveBootMode::Progressive)
+    if (!storage)
+        return false;
+    // Accept either Progressive (canonical) or ProgressiveFast (fast-sync that fell back to
+    // traditional replay). Both modes converge on this sequential-replay orchestrator when
+    // fast-sync cannot proceed.
+    if (options->progressiveBootMode != Options::ProgressiveBootMode::Progressive
+        && options->progressiveBootMode != Options::ProgressiveBootMode::ProgressiveFast)
         return false;
     if (!storage->isPhaseBReady() || storage->isPhaseCReady())
         return false;
@@ -2024,9 +2042,78 @@ bool Controller::runPhaseCProgressivePipeline(const QString &trigger)
     return true;
 }
 
+bool Controller::runPhaseCFastPipeline(const QString &trigger)
+{
+    // Snapshot-based fast-sync entrypoint. See enhancements/01-snapshot-fast-sync-spec.md for the
+    // full design. This function is intentionally a slim orchestrator; the heavy lifting lives in
+    // Storage::bulkLoadUtxosFromSnapshot (UTXO bulk load) and helpers to be introduced for the
+    // history-index build (FAST-C.3) and parallel shist build (FAST-C.4).
+    //
+    // Return value:
+    //   true  — fast-sync pipeline successfully started or completed.
+    //   false — fast-sync cannot proceed; caller should fall back to runPhaseCProgressivePipeline.
+    //
+    // Fast-sync is a best-effort acceleration. Any failure here must leave the DB in a state from
+    // which the traditional replay can take over without user intervention.
+
+    if (!storage)
+        return false;
+    if (options->progressiveBootMode != Options::ProgressiveBootMode::ProgressiveFast) {
+        // Mode mismatch — caller should not have dispatched here.
+        return false;
+    }
+    if (!storage->isPhaseBReady() || storage->isPhaseCReady())
+        return false;
+
+    Log() << "Phase C fast-sync start trigger: " << trigger;
+
+    // Prerequisite: snapshot file must be configured and readable. Without one, fast-sync has
+    // nothing to ingest and we must fall back.
+    if (options->fastsyncSnapshotPath.isEmpty()) {
+        Log() << "Phase C fast-sync: no fastsync_snapshot_path configured; unable to proceed.";
+        return false;
+    }
+    QFile snapshotFile(options->fastsyncSnapshotPath);
+    if (!snapshotFile.exists()) {
+        Warning() << "Phase C fast-sync: snapshot file does not exist: " << options->fastsyncSnapshotPath;
+        return false;
+    }
+    if (!snapshotFile.open(QIODevice::ReadOnly)) {
+        Warning() << "Phase C fast-sync: cannot open snapshot file: " << snapshotFile.errorString();
+        return false;
+    }
+
+    FulcrumSnapshot::Reader reader(&snapshotFile);
+    FulcrumSnapshot::Header hdr;
+    QString err;
+    if (!reader.readHeader(&hdr, &err)) {
+        Warning() << "Phase C fast-sync: snapshot header invalid: " << err;
+        return false;
+    }
+
+    Log() << "Phase C fast-sync: snapshot header OK"
+          << " (height=" << hdr.blockHeight
+          << ", utxos=" << hdr.utxoCount
+          << ", blockHash=" << hdr.blockHash.toHex() << ")";
+
+    // FAST-C.2 (bulk load) cannot currently complete without a txhash→txNum resolver backed by a
+    // populated txhash2txnum index. FAST-C.3 (history-index build) is the piece that populates
+    // that index; it has not yet been implemented in this branch. Rather than silently stalling
+    // at the resolve step, we surface a clear message and fall back. This leaves the decision of
+    // when to enable fast-sync in operators' hands (via the config flag) and keeps the code path
+    // exercised today to verify the orchestration wiring works end-to-end.
+    Log() << "Phase C fast-sync: history-index builder (FAST-C.3) not yet implemented; "
+          << "falling back to traditional Phase C replay. Snapshot validation confirmed OK.";
+    snapshotFile.close();
+    return false;
+}
+
 bool Controller::maybeTransitionToPhaseCReady(const unsigned checkpointHeight, const QStringView trigger)
 {
-    if (!storage || options->progressiveBootMode != Options::ProgressiveBootMode::Progressive)
+    if (!storage)
+        return false;
+    if (options->progressiveBootMode != Options::ProgressiveBootMode::Progressive
+        && options->progressiveBootMode != Options::ProgressiveBootMode::ProgressiveFast)
         return false;
     if (!storage->isPhaseBReady() || storage->isPhaseCReady())
         return false;
@@ -3032,7 +3119,8 @@ void Controller::startup()
 
     bool phaseBReady = storage->isPhaseBReady();
     bool phaseCReady = storage->isPhaseCReady();
-    if (options->progressiveBootMode == Options::ProgressiveBootMode::Progressive) {
+    if (options->progressiveBootMode == Options::ProgressiveBootMode::Progressive
+        || options->progressiveBootMode == Options::ProgressiveBootMode::ProgressiveFast) {
         if (phaseAReady && !phaseBReady) {
             runPhaseBProgressivePipeline(QStringLiteral("startup"), false);
             phaseBReady = storage->isPhaseBReady();
@@ -3051,8 +3139,18 @@ void Controller::startup()
             persistPhaseCManifest(kPhaseManifestStateCBootstrap, std::nullopt, false, true);
             phaseCReady = false;
         }
-        if (phaseBReady && !phaseCReady)
-            runPhaseCProgressivePipeline(QStringLiteral("startup"));
+        if (phaseBReady && !phaseCReady) {
+            // In ProgressiveFast mode at startup, try fast-sync first. If it can't start
+            // (e.g. snapshot missing or invalid), fall through to the traditional replay.
+            if (options->progressiveBootMode == Options::ProgressiveBootMode::ProgressiveFast) {
+                if (!runPhaseCFastPipeline(QStringLiteral("startup"))) {
+                    Log() << "Phase C fast-sync unavailable at startup; falling back to traditional replay.";
+                    runPhaseCProgressivePipeline(QStringLiteral("startup"));
+                }
+            } else {
+                runPhaseCProgressivePipeline(QStringLiteral("startup"));
+            }
+        }
         else if (phaseCReady) {
             const auto m = phaseCManifestSnapshot();
             bool okInput = false, okCp = false, okSeq = false, okEpoch = false, okChecks = false, okFailures = false;

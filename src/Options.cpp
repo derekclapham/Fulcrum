@@ -254,6 +254,7 @@ QString Options::progressiveBootModeString() const
     case ProgressiveBootMode::Progressive: return "progressive";
     case ProgressiveBootMode::Strict: return "strict";
     case ProgressiveBootMode::Dual: return "dual";
+    case ProgressiveBootMode::ProgressiveFast: return "progressive-fast";
     }
     return "strict"; // not reached; suppress compiler warnings
 }

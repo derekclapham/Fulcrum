@@ -21,6 +21,7 @@
 #include "ByteView.h"
 #include "CostCache.h"
 #include "CoTask.h"
+#include "FulcrumSnapshot.h"
 #include "Mempool.h"
 #include "Merkle.h"
 #include "Rpa.h"
@@ -4515,6 +4516,213 @@ bool Storage::ingestPhaseBTxHashHeightBatch(const std::vector<PhaseBTxHashHeight
             *errorOut = e.what();
         return false;
     }
+}
+
+bool Storage::bulkLoadUtxosFromSnapshot(::FulcrumSnapshot::Reader &reader,
+                                        const TxNumResolver &resolveTxNum,
+                                        const LoadProgressCb &progressCb,
+                                        QString *errorOut)
+{
+    // Called on Controller's thread during FAST-C.2 of the snapshot-fast-sync pipeline.
+    // This is the workhorse that takes a snapshot stream of (txhash, outN, amount, scriptPubKey,
+    // height, isCoinbase) tuples and materializes the equivalent utxoset + shunspent state that
+    // Phase C's sequential replay would have produced — but in a single linear pass, without
+    // replaying any block.
+    //
+    // The reader's header must have been parsed by the caller. We read entries, footer, and
+    // advance the utxoCt atomic as we go. Write throughput uses the same disable-WAL options as
+    // Phase C replay (`replayWriteOpts`) because recovery during the fast-sync window is driven
+    // by the caller's Phase C manifest, not by RocksDB's WAL.
+    //
+    // Failure modes (all return false and populate *errorOut):
+    //   - Any snapshot parse error (bad entry, truncation, CRC mismatch).
+    //   - resolveTxNum returning nullopt for any entry — means the caller did not fully populate
+    //     txhash2txnum before invoking this method. Fatal because the utxoset value's txNum field
+    //     must be correct for wallet-correctness checks downstream.
+    //   - RocksDB Write() failure. The batch up to that point is already committed; partial state
+    //     is left in the DB and the caller is responsible for cleanup (typically by invalidating
+    //     the fast-sync manifest and falling back to traditional Phase C).
+    //
+    // On success: storage->utxoSetSize() == snapshot.utxoCount, utxoCt is persisted via
+    // saveUtxoCt, and the reader's trailing CRC has been verified.
+
+    if (!p->db.utxoset || !p->db.shunspent || !p->db.meta) {
+        if (errorOut) *errorOut = QStringLiteral("DB not open or required column families missing");
+        return false;
+    }
+    if (!resolveTxNum) {
+        if (errorOut) *errorOut = QStringLiteral("bulkLoadUtxosFromSnapshot requires a resolveTxNum callback");
+        return false;
+    }
+
+    // Choose an entry-batch size that amortizes per-batch commit overhead without holding too
+    // much memory. Each entry contributes a utxoset k/v + a shunspent k/v in the WriteBatch.
+    // 50k entries ≈ a few MB of batch memory — comfortable on any deployment.
+    constexpr size_t kEntriesPerBatch = 50'000;
+
+    // Reset the in-memory utxoCt to 0 because we are re-establishing the UTXO set from scratch.
+    // (The snapshot is a complete UTXO set at a specific height.) The accumulator is advanced
+    // inside UTXOBatch::add as entries are batched.
+    p->utxoCt.store(0, std::memory_order_relaxed);
+
+    const Tic t0;
+    quint64 batchEntries = 0;
+    quint64 totalEntries = 0;
+    quint64 lastProgressAt = 0;
+    const quint64 expected = reader.expectedEntries();
+
+    // Helper: commit the current write batch and reset it. The batch is moved-in so we don't
+    // thrash allocations on tight loops.
+    auto commitBatch = [&](rocksdb::WriteBatch &batch, size_t entriesInBatch) -> bool {
+        if (entriesInBatch == 0) return true;
+        if (auto st = p->db->Write(p->db.replayWriteOpts, &batch); !st.ok()) {
+            if (errorOut) *errorOut = QStringLiteral("bulkLoadUtxosFromSnapshot: RocksDB Write failed: %1")
+                                         .arg(StatusString(st));
+            return false;
+        }
+        batch.Clear();
+        return true;
+    };
+
+    rocksdb::WriteBatch batch;
+    // UTXOBatch lifetime must not outlive `batch`; we rebuild it at each flush.
+    std::unique_ptr<UTXOBatch> ub = std::make_unique<UTXOBatch>(batch, *p->db.utxoset,
+                                                                *p->db.shunspent, p->utxoCt);
+
+    ::FulcrumSnapshot::Entry entry;
+    QString readerErr;
+
+    while (true) {
+        readerErr.clear();
+        if (!reader.nextEntry(&entry, &readerErr)) {
+            if (!readerErr.isEmpty()) {
+                if (errorOut) *errorOut = QStringLiteral("snapshot read error at entry %1: %2")
+                                             .arg(totalEntries).arg(readerErr);
+                return false;
+            }
+            // Clean EOF of entry stream.
+            break;
+        }
+
+        // Reject malformed entries before building any derived state. `amount < 0` would construct
+        // an invalid TXOInfo — isValid() requires non-negative amounts, and TXOInfo::toBytes returns
+        // an empty byte buffer for invalid instances, which would silently corrupt utxoset.
+        if (entry.amount < 0) {
+            if (errorOut) *errorOut = QStringLiteral("snapshot entry %1 has negative amount %2 (invalid)")
+                                         .arg(totalEntries).arg(qlonglong(entry.amount));
+            return false;
+        }
+        // outN is declared u32 in the FSSS format for forward compatibility, but Fulcrum's TXO
+        // serialization packs outN into at most 3 bytes (CompactTXO::maxSize() == 35 bytes total).
+        // An outN past the 24-bit horizon would truncate silently on write. Guard here.
+        if (entry.outN > 0xffffffu) {
+            if (errorOut) *errorOut = QStringLiteral("snapshot entry %1 has outN=%2 which exceeds 24-bit limit")
+                                         .arg(totalEntries).arg(entry.outN);
+            return false;
+        }
+
+        // Derive hashX from the raw scriptPubKey. The snapshot is authoritative for the UTXO
+        // payload bytes — any difference here from what Fulcrum would compute from a full block
+        // replay would manifest as mis-indexed scripthash queries, so this call must be the exact
+        // same helper used by the block-processing code path.
+        const QByteArray hashX = BTC::HashXFromByteView(ByteView(entry.scriptPubKey));
+
+        // Resolve txNum from the caller-provided map. This is the cross-cut between snapshot data
+        // and Fulcrum's monotonic transaction numbering — the snapshot doesn't carry Fulcrum's
+        // txNum (it's a Fulcrum internal), so we look it up against txhash2txnum that was built
+        // during FAST-C.3.
+        QString resolveErr;
+        const std::optional<TxNum> maybeTxNum = resolveTxNum(entry.txHash, &resolveErr);
+        if (!maybeTxNum.has_value()) {
+            if (errorOut) {
+                *errorOut = QStringLiteral("unresolved txNum for txhash %1 at snapshot entry %2: %3")
+                                .arg(QString(entry.txHash.toHex()))
+                                .arg(totalEntries)
+                                .arg(resolveErr.isEmpty() ? QStringLiteral("(resolver returned nullopt)")
+                                                           : resolveErr);
+            }
+            return false;
+        }
+
+        // Assemble the canonical TXOInfo. tokenDataPtr stays null for BTC; when we extend this
+        // loader to support BCH token-aware snapshots, the snapshot format's `flags` byte will
+        // gain a bit signaling a token-data payload, and the Entry struct will carry the parsed
+        // token data to slot in here.
+        TXOInfo info;
+        info.amount = entry.amount * bitcoin::Amount::satoshi();
+        info.hashX = hashX;
+        info.confirmedHeight = entry.height;
+        info.txNum = *maybeTxNum;
+        // info.tokenDataPtr = nullptr (default)
+
+        TXO txo{.txHash = entry.txHash, .outN = static_cast<IONum>(entry.outN)};
+        const CompactTXO ctxo(info.txNum, txo.outN);
+
+        // UTXOBatch::add enqueues both the utxoset and shunspent writes, and advances utxoCt.
+        ub->add(std::move(txo), std::move(info), ctxo);
+
+        ++batchEntries;
+        ++totalEntries;
+
+        if (batchEntries >= kEntriesPerBatch) {
+            // Tear down the UTXOBatch view before mutating the underlying batch, then rebuild it.
+            ub.reset();
+            if (!commitBatch(batch, batchEntries)) return false;
+            ub = std::make_unique<UTXOBatch>(batch, *p->db.utxoset, *p->db.shunspent, p->utxoCt);
+            batchEntries = 0;
+
+            // Progress throttled to ~1 report per 1% of expected entries (but at least every
+            // batch). Saves the caller from having to rate-limit the callback themselves.
+            if (progressCb && expected > 0) {
+                const quint64 bucket = std::max<quint64>(expected / 100u, 1u);
+                if (totalEntries - lastProgressAt >= bucket) {
+                    progressCb(totalEntries, expected);
+                    lastProgressAt = totalEntries;
+                }
+            } else if (progressCb) {
+                progressCb(totalEntries, 0u);
+            }
+        }
+    }
+
+    // Flush any tail entries from the final batch.
+    ub.reset();
+    if (!commitBatch(batch, batchEntries)) return false;
+
+    // Cross-check against the header's declared count. If the reader surfaced EOF cleanly but we
+    // counted fewer entries than the header promised, something is wrong with the snapshot or the
+    // reader — either way we refuse to proceed.
+    if (totalEntries != expected) {
+        if (errorOut) *errorOut = QStringLiteral("snapshot entry count mismatch: header declared %1, read %2")
+                                     .arg(expected).arg(totalEntries);
+        return false;
+    }
+
+    // Verify trailing CRC-32 footer. The reader accumulated this as entries streamed by.
+    readerErr.clear();
+    if (!reader.verifyFooter(&readerErr)) {
+        if (errorOut) *errorOut = QStringLiteral("snapshot footer verification failed: %1").arg(readerErr);
+        return false;
+    }
+
+    // Persist the utxo count to the meta CF so it survives restart. This uses the same
+    // GenericBatchPut helper as addBlock's end-of-block saveUtxoCt. We use replayWriteOpts
+    // (WAL disabled) because we are still inside the Phase C replay window per the caller.
+    rocksdb::WriteBatch metaBatch;
+    saveUtxoCt(metaBatch);
+    if (auto st = p->db->Write(p->db.replayWriteOpts, &metaBatch); !st.ok()) {
+        if (errorOut) *errorOut = QStringLiteral("bulkLoadUtxosFromSnapshot: failed to persist utxo count: %1")
+                                     .arg(StatusString(st));
+        return false;
+    }
+
+    Log() << "Snapshot bulk-load complete: " << totalEntries << " utxos written in " << t0.msecStr() << " msec";
+
+    // Emit a final progress tick only if the in-loop throttle didn't already emit at this exact
+    // (totalEntries, expected) pair. Avoids a duplicate log line at 100%.
+    if (progressCb && lastProgressAt < totalEntries) progressCb(totalEntries, expected);
+
+    return true;
 }
 
 Storage::PhaseBCompactionStats Storage::phaseBCompactionStats() const

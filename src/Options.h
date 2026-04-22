@@ -344,14 +344,38 @@ public:
 
     // config: progressive_boot_mode
     // NOTE: initial scaffolding for progressive pipeline orchestration.
+    //
+    // Mode semantics:
+    //   - Progressive: phased pipeline (A → B → C). Phase C is sequential replay.
+    //   - Strict: legacy behaviour, full sequential indexing from genesis.
+    //   - Dual: intended for side-by-side validation during testing.
+    //   - ProgressiveFast: phased pipeline that replaces Phase C sequential replay with a
+    //     snapshot-driven bulk load (see enhancements/01-snapshot-fast-sync-spec.md). Requires a
+    //     usable FSSS-format snapshot file (see `fastsync_snapshot_path`). Falls back to Progressive
+    //     if the snapshot is missing or invalid.
     enum class ProgressiveBootMode : uint8_t {
         Progressive = 0,
         Strict,
         Dual,
+        ProgressiveFast,
     };
     static constexpr ProgressiveBootMode defaultProgressiveBootMode = ProgressiveBootMode::Strict;
     ProgressiveBootMode progressiveBootMode = defaultProgressiveBootMode;
     QString progressiveBootModeString() const;
+
+    // config: fastsync_snapshot_path
+    // Optional: absolute path to a pre-produced FSSS-format UTXO snapshot file that the
+    // ProgressiveFast boot mode should ingest. If empty, ProgressiveFast falls back to
+    // traditional Phase C. The file is consumed by Storage::bulkLoadUtxosFromSnapshot.
+    QString fastsyncSnapshotPath;
+
+    // config: fastsync_shist_workers
+    // Number of parallel workers for the FAST-C.4 shist bucket drain. 0 = auto.
+    static constexpr unsigned defaultFastsyncShistWorkers = 4, fastsyncShistWorkersMin = 0, fastsyncShistWorkersMax = 64;
+    static constexpr bool isFastsyncShistWorkersInRange(unsigned n) {
+        return n >= fastsyncShistWorkersMin && n <= fastsyncShistWorkersMax;
+    }
+    unsigned fastsyncShistWorkers = defaultFastsyncShistWorkers;
 
     // config: phase_a_shards
     // Number of shard files for Phase A capture.

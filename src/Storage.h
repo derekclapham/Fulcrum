@@ -57,6 +57,7 @@ class WriteBatch;
 
 namespace BTC { class HeaderVerifier; } // fwd decl used below. #include "BTC.h" to see this type
 namespace Rpa { class Prefix; } // fwd decl, use "Rpa.h" to see this type
+namespace FulcrumSnapshot { class Reader; } // fwd decl, use "FulcrumSnapshot.h" to see this type
 
 /// Generic database error
 struct DatabaseError : public Exception { using Exception::Exception; ~DatabaseError() override; };
@@ -450,6 +451,50 @@ public:
     };
     /// Read-only compaction-pressure snapshot for adaptive Phase B ingest throttling.
     PhaseBCompactionStats phaseBCompactionStats() const;
+
+    // ----- Snapshot-based fast-load API (see enhancements/01-snapshot-fast-sync-spec.md) -----
+
+    /// Callback that resolves a transaction hash to its assigned TxNum (the monotonic
+    /// index Fulcrum uses as the global transaction identifier). Used by bulkLoadUtxosFromSnapshot
+    /// because snapshot entries carry txHash but not txNum — the txNum is assigned by Fulcrum
+    /// when it indexes the block containing the transaction.
+    ///
+    /// Return `std::nullopt` to signal "txHash not known" — the bulk loader treats this as a
+    /// fatal error and aborts. An error txt can be provided via the `missingErr` out-parameter
+    /// for reporting.
+    using TxNumResolver = std::function<std::optional<TxNum>(const QByteArray &txHash, QString *missingErr)>;
+
+    /// Optional progress hook. Called periodically during bulk load with the number of entries
+    /// written so far and the total declared by the snapshot header.
+    using LoadProgressCb = std::function<void(quint64 entriesLoaded, quint64 entriesTotal)>;
+
+    /// Bulk-load a UTXO set from a FulcrumSnapshot::Reader into the utxoset + shunspent column
+    /// families, and persist the resulting utxoCount to the meta CF.
+    ///
+    /// Preconditions:
+    ///   - The reader must have already had `readHeader()` called successfully.
+    ///   - `resolveTxNum` must return valid TxNums for every txHash present in the snapshot.
+    ///     Typically the txhash2txnum CF has been populated (directly or via a helper in-memory
+    ///     map) as part of FAST-C.3 before this method is called. See the spec for orchestration.
+    ///
+    /// Guarantees:
+    ///   - Writes are performed with `disableWAL=true` for throughput; crash recovery during this
+    ///     window is driven by the caller's manifest (same pattern as Phase C replay).
+    ///   - Entries are written in batches (batch size is internal, bounded).
+    ///   - On any error the function returns false, populates `*errorOut`, and leaves partial state
+    ///     in the DB. The caller is responsible for cleanup (typically: invalidate markers and
+    ///     fall back to traditional Phase C).
+    ///   - On success, `storage->utxoSetSize()` matches the snapshot's entry count and the utxo
+    ///     count is persisted to the meta CF via `saveUtxoCt`. The reader's footer is verified
+    ///     before returning true — a trailing CRC mismatch is treated as fatal.
+    ///
+    /// Thread safety: caller must ensure no concurrent writers touch utxoset / shunspent / utxoCt
+    /// while this runs. Typically called from the Controller's fast-sync orchestrator between
+    /// PHASE_B_READY and PHASE_C_READY, with strict replay blocked.
+    bool bulkLoadUtxosFromSnapshot(::FulcrumSnapshot::Reader &reader,
+                                   const TxNumResolver &resolveTxNum,
+                                   const LoadProgressCb &progressCb,
+                                   QString *errorOut);
 
 signals:
     /// Emitted as one of the last things in startup(), after the DB has been fully opened and is ready to go.
