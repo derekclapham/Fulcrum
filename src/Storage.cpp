@@ -21,7 +21,7 @@
 #include "ByteView.h"
 #include "CostCache.h"
 #include "CoTask.h"
-#include "FulcrumSnapshot.h"
+#include "CoreUtxoSetReader.h"
 #include "Mempool.h"
 #include "Merkle.h"
 #include "Rpa.h"
@@ -4518,24 +4518,24 @@ bool Storage::ingestPhaseBTxHashHeightBatch(const std::vector<PhaseBTxHashHeight
     }
 }
 
-bool Storage::bulkLoadUtxosFromSnapshot(::FulcrumSnapshot::Reader &reader,
+bool Storage::bulkLoadUtxosFromSnapshot(::CoreUtxoSetReader::Reader &reader,
                                         const TxNumResolver &resolveTxNum,
                                         const LoadProgressCb &progressCb,
                                         QString *errorOut)
 {
     // Called on Controller's thread during FAST-C.2 of the snapshot-fast-sync pipeline.
     // This is the workhorse that takes a snapshot stream of (txhash, outN, amount, scriptPubKey,
-    // height, isCoinbase) tuples and materializes the equivalent utxoset + shunspent state that
-    // Phase C's sequential replay would have produced — but in a single linear pass, without
-    // replaying any block.
+    // height, isCoinbase) tuples — as produced by Bitcoin Core's `dumptxoutset` RPC in its native
+    // wire format — and materializes the equivalent utxoset + shunspent state that Phase C's
+    // sequential replay would have produced, in a single linear pass, without replaying any block.
     //
-    // The reader's header must have been parsed by the caller. We read entries, footer, and
-    // advance the utxoCt atomic as we go. Write throughput uses the same disable-WAL options as
-    // Phase C replay (`replayWriteOpts`) because recovery during the fast-sync window is driven
-    // by the caller's Phase C manifest, not by RocksDB's WAL.
+    // The reader's header must have been parsed by the caller. We read entries and advance the
+    // utxoCt atomic as we go. Write throughput uses the same disable-WAL options as Phase C replay
+    // (`replayWriteOpts`) because recovery during the fast-sync window is driven by the caller's
+    // Phase C manifest, not by RocksDB's WAL.
     //
     // Failure modes (all return false and populate *errorOut):
-    //   - Any snapshot parse error (bad entry, truncation, CRC mismatch).
+    //   - Any snapshot parse error (bad entry, truncation, invalid EC point in a P2PK script).
     //   - resolveTxNum returning nullopt for any entry — means the caller did not fully populate
     //     txhash2txnum before invoking this method. Fatal because the utxoset value's txNum field
     //     must be correct for wallet-correctness checks downstream.
@@ -4543,8 +4543,9 @@ bool Storage::bulkLoadUtxosFromSnapshot(::FulcrumSnapshot::Reader &reader,
     //     is left in the DB and the caller is responsible for cleanup (typically by invalidating
     //     the fast-sync manifest and falling back to traditional Phase C).
     //
-    // On success: storage->utxoSetSize() == snapshot.utxoCount, utxoCt is persisted via
-    // saveUtxoCt, and the reader's trailing CRC has been verified.
+    // On success: storage->utxoSetSize() == snapshot.coinsCount and utxoCt is persisted via
+    // saveUtxoCt. Core's format has no trailing integrity checksum, so callers wanting defense
+    // against bit-rot should checksum the input stream independently.
 
     if (!p->db.utxoset || !p->db.shunspent || !p->db.meta) {
         if (errorOut) *errorOut = QStringLiteral("DB not open or required column families missing");
@@ -4569,7 +4570,7 @@ bool Storage::bulkLoadUtxosFromSnapshot(::FulcrumSnapshot::Reader &reader,
     quint64 batchEntries = 0;
     quint64 totalEntries = 0;
     quint64 lastProgressAt = 0;
-    const quint64 expected = reader.expectedEntries();
+    const quint64 expected = reader.coinsCount();
 
     // Helper: commit the current write batch and reset it. The batch is moved-in so we don't
     // thrash allocations on tight loops.
@@ -4589,17 +4590,18 @@ bool Storage::bulkLoadUtxosFromSnapshot(::FulcrumSnapshot::Reader &reader,
     std::unique_ptr<UTXOBatch> ub = std::make_unique<UTXOBatch>(batch, *p->db.utxoset,
                                                                 *p->db.shunspent, p->utxoCt);
 
-    ::FulcrumSnapshot::Entry entry;
+    ::CoreUtxoSetReader::Entry entry;
     QString readerErr;
 
     while (true) {
         readerErr.clear();
-        if (!reader.nextEntry(&entry, &readerErr)) {
-            if (!readerErr.isEmpty()) {
-                if (errorOut) *errorOut = QStringLiteral("snapshot read error at entry %1: %2")
-                                             .arg(totalEntries).arg(readerErr);
-                return false;
-            }
+        const int rc = reader.nextEntry(&entry, &readerErr);
+        if (rc < 0) {
+            if (errorOut) *errorOut = QStringLiteral("snapshot read error at entry %1: %2")
+                                         .arg(totalEntries).arg(readerErr);
+            return false;
+        }
+        if (rc == 0) {
             // Clean EOF of entry stream.
             break;
         }
@@ -4651,7 +4653,7 @@ bool Storage::bulkLoadUtxosFromSnapshot(::FulcrumSnapshot::Reader &reader,
         TXOInfo info;
         info.amount = entry.amount * bitcoin::Amount::satoshi();
         info.hashX = hashX;
-        info.confirmedHeight = entry.height;
+        info.confirmedHeight = entry.blockHeight;
         info.txNum = *maybeTxNum;
         // info.tokenDataPtr = nullptr (default)
 
@@ -4691,17 +4693,11 @@ bool Storage::bulkLoadUtxosFromSnapshot(::FulcrumSnapshot::Reader &reader,
 
     // Cross-check against the header's declared count. If the reader surfaced EOF cleanly but we
     // counted fewer entries than the header promised, something is wrong with the snapshot or the
-    // reader — either way we refuse to proceed.
+    // reader — either way we refuse to proceed. Core's dumptxoutset format carries NO trailing
+    // checksum, so this count check is the strongest integrity signal the wire format gives us.
     if (totalEntries != expected) {
         if (errorOut) *errorOut = QStringLiteral("snapshot entry count mismatch: header declared %1, read %2")
                                      .arg(expected).arg(totalEntries);
-        return false;
-    }
-
-    // Verify trailing CRC-32 footer. The reader accumulated this as entries streamed by.
-    readerErr.clear();
-    if (!reader.verifyFooter(&readerErr)) {
-        if (errorOut) *errorOut = QStringLiteral("snapshot footer verification failed: %1").arg(readerErr);
         return false;
     }
 

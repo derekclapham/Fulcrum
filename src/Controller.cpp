@@ -23,7 +23,7 @@
 #include "Controller/SynchDSPsTask.h"
 #include "Controller/SynchMempoolTask.h"
 #include "CoTask.h"
-#include "FulcrumSnapshot.h"
+#include "CoreUtxoSetReader.h"
 #include "Mempool.h"
 #include "SubsMgr.h"
 #include "ThreadPool.h"
@@ -2067,34 +2067,54 @@ bool Controller::runPhaseCFastPipeline(const QString &trigger)
 
     Log() << "Phase C fast-sync start trigger: " << trigger;
 
-    // Prerequisite: snapshot file must be configured and readable. Without one, fast-sync has
-    // nothing to ingest and we must fall back.
+    // Prerequisite: snapshot path must be configured and readable. The path may point at either:
+    //   (a) A regular file produced ahead-of-time by `bitcoin-cli dumptxoutset /path latest`, or
+    //   (b) A named pipe (FIFO) created by the operator with `mkfifo`, with bitcoind started
+    //       against it concurrently. The reader blocks on FIFO reads cooperatively with the writer.
+    //
+    // Automatic FIFO creation + dumptxoutset RPC trigger is planned as a follow-up — see
+    // enhancements/01-snapshot-fast-sync-spec.md §FAST-C.1. For now, operators pre-arrange the
+    // source and point Fulcrum at it.
     if (options->fastsyncSnapshotPath.isEmpty()) {
         Log() << "Phase C fast-sync: no fastsync_snapshot_path configured; unable to proceed.";
         return false;
     }
     QFile snapshotFile(options->fastsyncSnapshotPath);
     if (!snapshotFile.exists()) {
-        Warning() << "Phase C fast-sync: snapshot file does not exist: " << options->fastsyncSnapshotPath;
+        Warning() << "Phase C fast-sync: snapshot path does not exist: " << options->fastsyncSnapshotPath;
         return false;
     }
     if (!snapshotFile.open(QIODevice::ReadOnly)) {
-        Warning() << "Phase C fast-sync: cannot open snapshot file: " << snapshotFile.errorString();
+        Warning() << "Phase C fast-sync: cannot open snapshot path: " << snapshotFile.errorString();
         return false;
     }
 
-    FulcrumSnapshot::Reader reader(&snapshotFile);
-    FulcrumSnapshot::Header hdr;
+    CoreUtxoSetReader::Reader reader(&snapshotFile);
+    CoreUtxoSetReader::Header hdr;
     QString err;
     if (!reader.readHeader(&hdr, &err)) {
         Warning() << "Phase C fast-sync: snapshot header invalid: " << err;
         return false;
     }
 
+    // Identify the network this snapshot claims to be for, purely for operator visibility. The
+    // reader validates magic + version but does not enforce a network match — that check belongs
+    // to a higher layer once we know what network Fulcrum itself is running against.
+    auto networkName = [&hdr]() -> QString {
+        namespace NM = CoreUtxoSetReader::NetworkMagic;
+        if (hdr.networkMagic == NM::Mainnet)  return QStringLiteral("mainnet");
+        if (hdr.networkMagic == NM::Testnet3) return QStringLiteral("testnet3");
+        if (hdr.networkMagic == NM::Testnet4) return QStringLiteral("testnet4");
+        if (hdr.networkMagic == NM::Signet)   return QStringLiteral("signet");
+        if (hdr.networkMagic == NM::Regtest)  return QStringLiteral("regtest");
+        return QStringLiteral("unknown");
+    }();
+
     Log() << "Phase C fast-sync: snapshot header OK"
-          << " (height=" << hdr.blockHeight
-          << ", utxos=" << hdr.utxoCount
-          << ", blockHash=" << hdr.blockHash.toHex() << ")";
+          << " (network=" << networkName
+          << ", version=" << hdr.version
+          << ", utxos=" << hdr.coinsCount
+          << ", baseBlockHash=" << hdr.baseBlockHash.toHex() << ")";
 
     // FAST-C.2 (bulk load) cannot currently complete without a txhash→txNum resolver backed by a
     // populated txhash2txnum index. FAST-C.3 (history-index build) is the piece that populates

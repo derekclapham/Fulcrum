@@ -1,32 +1,73 @@
 # Snapshot Fast-Sync Spec
 
+**Status:** foundational pivot landed; FAST-C.3 (history index) unblocked pending a design decision on pre-snapshot history coverage.
+
 ## Goal
 
-Replace the sequential Phase C UTXO replay with a snapshot-based fast-load using Bitcoin Core's `dumptxoutset`, reducing Phase C wall time from ~20-30 hours to 1-3 hours on BTC mainnet while producing a functionally identical Electrum server database.
+Replace the sequential Phase C UTXO replay with a snapshot-based fast-load, reducing Phase C wall time from ~20–30 hours to single-digit hours on BTC mainnet while producing a functionally identical Electrum server database.
 
 ## Context (from existing pipeline spec)
 
-- Phase A: captures blocks to `phase_a_segments/*.paseg` files. **Lightweight format**: only `(height, hash, header, coarse block counters, tx hash list)`. Script data NOT captured.
-- Phase B: builds `txhash → height` index in meta CF from Phase A artifacts. Does NOT build scripthash history despite spec claims.
+- Phase A: captures blocks to `phase_a_segments/*.paseg` files. **Lightweight format**: only `(height, hash, header, coarse block counters, tx hash list)`. Script data NOT captured. This is the single most important constraint on what FAST-C.3 can do.
+- Phase B: builds `txhash → height` index in meta CF from Phase A artifacts. Does NOT build scripthash history.
 - Phase C: sequential block replay via `addBlock()`. Builds everything: utxoset, shunspent, shist, txhash2txnum, txnum2txhash, blkinfo, undo.
 
 ## Key insight
 
 Current Phase C is O(chain_size) sequential work. Bitcoin Core already maintains the UTXO set and can export it deterministically via `dumptxoutset` (v24+). By loading that snapshot and reconstructing only the history-derived indexes, we replace the sequential bottleneck with an embarrassingly parallel one.
 
-## Non-goals
-
-- Not replacing Phase A or Phase B. Both remain required.
-- Not changing correctness invariants. All four Phase C invariants (no simultaneous unspent+spent, reorg rollback exactness, balance=fold(listunspent), utxo.get_info unambiguous) must hold.
-- Not changing the Electrum protocol surface. Wallet queries return identical responses.
-- Not supporting bitcoind < v24. `dumptxoutset` is v24+ only. Fallback to traditional Phase C when unsupported.
-- Not optimizing Phase A or Phase B capture time.
-
 ## Architecture
 
 A new progressive boot mode `progressive_boot_mode=progressive-fast` enabling snapshot-based fast sync. Legacy `progressive` mode continues to work as today (traditional Phase C).
 
-### Phase C-Fast (replaces traditional Phase C)
+### Wire format: Bitcoin Core native `dumptxoutset` (v2)
+
+Fulcrum consumes Bitcoin Core's own `dumptxoutset` binary format directly — there is no intermediate format and no standalone converter tool. This keeps the operator workflow to one action (point Fulcrum at a path) and eliminates a class of version-drift bugs that would come from maintaining our own file format on top.
+
+Format authoritative source: `bitcoin/src/node/utxo_snapshot.h` (`SnapshotMetadata`) and `bitcoin/src/rpc/blockchain.cpp` (`WriteUTXOSnapshot`). Layout summary:
+
+```
+Header (51 bytes, fixed):
+   5B  magic "utxo\xff"
+   2B  version LE u16 (must be 2)
+   4B  network magic (pchMessageStart — f9 be b4 d9 for mainnet)
+  32B  base block hash (internal byte order)
+   8B  coins count LE u64
+
+Body (repeats until all coins consumed; sorted by txid ascending):
+  32B  txid
+  CompactSize  coins_in_group
+  for each coin in group:
+    CompactSize  outN
+    VARINT       code = (height << 1) | coinbase_flag
+    VARINT       compressed amount  (DecompressAmount)
+    VARINT       nSize   (script compression discriminator)
+    <variable>   script bytes:
+      nSize < 6    → special script, read GetSpecialScriptSize(nSize) bytes; DecompressScript expands
+      nSize >= 6   → raw script, length = (nSize - 6)
+```
+
+The format carries **no trailing integrity checksum**. Operators who want defense-in-depth against corruption should hash the source file separately. Fulcrum cross-checks `coinsCount` against entries actually read as its strongest available sanity signal.
+
+Our reader implementation: `src/CoreUtxoSetReader.{h,cpp}`. Amount and script decompression logic is transcribed from Bitcoin Core's `src/compressor.cpp` so the Fulcrum reader does not depend on Core as a library. P2PK uncompressed-pubkey outputs (discriminator 0x04/0x05) require EC point decompression; we use Fulcrum's existing `bitcoin::CPubKey::Decompress()` which is backed by libsecp256k1.
+
+### Source transport
+
+Two supported paths today:
+
+1. **Regular file.** Operator runs `bitcoin-cli dumptxoutset /path/utxo.dat latest` ahead of time, points Fulcrum at the resulting file. Straightforward but writes ~10GB to disk (mainnet).
+
+2. **Named pipe (FIFO).** Operator creates a FIFO in a volume shared between the bitcoind and Fulcrum containers:
+   ```bash
+   mkfifo /shared/utxo.pipe
+   bitcoin-cli dumptxoutset /shared/utxo.pipe latest &   # on bitcoind host
+   # meanwhile Fulcrum opens the same path for read
+   ```
+   Data flows bitcoind → kernel pipe buffer → Fulcrum, never touching disk. Fulcrum's `CoreUtxoSetReader` treats this identically to a regular file.
+
+A third path is planned (see §Open items below): Fulcrum creates the FIFO itself and drives the `dumptxoutset` RPC automatically. This removes the operator's two-terminal dance but adds orchestration complexity (RPC coordination, crash recovery around an in-flight FIFO).
+
+### Phase C-Fast pipeline (replaces traditional Phase C)
 
 ```
   ┌──────────────────────────┐
@@ -37,17 +78,27 @@ A new progressive boot mode `progressive_boot_mode=progressive-fast` enabling sn
               │
               ▼
   ┌─────────────────────────────────┐
-  │ FAST-C.1: Snapshot acquisition  │
-  │ - bitcoind.dumptxoutset@H       │
-  │ - Download snapshot stream      │
-  │ - Validate header/CRC/height    │
+  │ FAST-C.1: Snapshot acquisition  │  ← Reader implemented; auto-RPC trigger pending
+  │ - Open fastsync_snapshot_path   │
+  │ - Validate header (magic/ver)   │
+  │ - Identify base block + network │
   └─────────────────────────────────┘
               │
               ▼
   ┌─────────────────────────────────┐
-  │ FAST-C.2: UTXO bulk load        │
-  │ - Parse entries                 │
-  │ - Resolve txNum via Phase B idx │
+  │ FAST-C.3: History index build   │  ← NOT implemented. Requires design decision
+  │ - Scan blocks [0, H]            │    (see §The shist problem below).
+  │ - Build txhash2txnum / txnum2txhash│
+  │ - Build headers, blkinfo        │
+  │ - Emit (hashX, txnum) tuples    │
+  │   to shist bucket files         │
+  └─────────────────────────────────┘
+              │
+              ▼
+  ┌─────────────────────────────────┐
+  │ FAST-C.2: UTXO bulk load        │  ← bulkLoadUtxosFromSnapshot implemented;
+  │ - Stream entries from reader    │    wired into Controller scaffold (no-op until
+  │ - Resolve txNum via txhash2txnum│    FAST-C.3 provides the resolver).
   │ - Build TXOInfo                 │
   │ - Write utxoset + shunspent     │
   │ - Persist utxoCount             │
@@ -55,37 +106,23 @@ A new progressive boot mode `progressive_boot_mode=progressive-fast` enabling sn
               │
               ▼
   ┌─────────────────────────────────┐
-  │ FAST-C.3: History index build   │
-  │ - Single-threaded scan:         │
-  │   segments → (hashX, txnum) tuples│
-  │ - In-memory UTXO tracker        │
-  │   for input scripthash resolve  │
-  │ - Partition by hashX prefix     │
-  │ - Emit bucket files             │
-  │ - Write txhash2txnum,           │
-  │   txnum2txhash, blkinfo, headers│
-  └─────────────────────────────────┘
-              │
-              ▼
-  ┌─────────────────────────────────┐
-  │ FAST-C.4: Parallel shist build  │
-  │ - N workers, each consumes 1    │
-  │   bucket file                   │
+  │ FAST-C.4: Parallel shist build  │  ← NOT implemented.
+  │ - N workers, each 1 bucket file │
   │ - Sort within bucket by txnum   │
   │ - Write shist via Merge op      │
   └─────────────────────────────────┘
               │
               ▼
   ┌─────────────────────────────────┐
-  │ FAST-C.5: Thin tip catch-up     │
+  │ FAST-C.5: Thin tip catch-up     │  ← NOT implemented.
   │ - Traditional addBlock() for    │
-  │   blocks [H, current_tip]       │
+  │   blocks (H, current_tip]       │
   │ - Produces undo info for these  │
   └─────────────────────────────────┘
               │
               ▼
   ┌─────────────────────────────────┐
-  │ FAST-C.6: Validation            │
+  │ FAST-C.6: Validation            │  ← NOT implemented.
   │ - utxoCount matches snapshot    │
   │ - Sampled hashX parity checks   │
   │ - All Phase C invariants pass   │
@@ -93,250 +130,90 @@ A new progressive boot mode `progressive_boot_mode=progressive-fast` enabling sn
   └─────────────────────────────────┘
 ```
 
-## Component design
+Note the pipeline order: **FAST-C.3 runs before FAST-C.2**, because FAST-C.2 needs `txhash2txnum` populated to resolve each snapshot entry's `txNum`.
 
-### 1. Snapshot acquisition (`BitcoinD_SnapshotClient`)
+## The shist problem (open design decision)
 
-New class in `src/BitcoinD_SnapshotClient.{h,cpp}`. Extends existing `BitcoinDMgr` usage.
+**Core constraint:** Phase A captures only block headers + txhashes + coarse counters. It does NOT capture scripts. So at the time FAST-C.3 wants to build `shist`, it does not know which hashX each spent input belongs to — that would require knowing the prev-output's scriptPubKey.
 
-**API:**
-```cpp
-class BitcoinD_SnapshotClient : public QObject {
-public:
-    struct SnapshotMetadata {
-        QByteArray blockHash;       // 32 bytes
-        quint32 blockHeight;
-        quint64 utxoCount;
-        quint64 fileSizeBytes;
-    };
+Three candidate solutions, each with significant tradeoffs:
 
-    /// Call `dumptxoutset` on bitcoind, streaming the result to a temp file.
-    /// Returns a future that resolves when the snapshot is fully downloaded.
-    /// Progress reported via signal.
-    QFuture<SnapshotResult> requestSnapshot(const QString & outputPath);
+### Option α — Re-fetch full blocks from bitcoind during FAST-C.3
 
-signals:
-    void progress(quint64 bytesReceived, quint64 totalBytes);
-};
-```
+Walk `[0, H]` asking bitcoind for each block via `getblock <hash> 0` (raw), parse, and maintain an in-memory UTXO tracker so that each spend can be resolved to its hashX.
 
-**Implementation notes:**
-- `dumptxoutset` writes a local file on bitcoind's side. We either mount the volume for direct read OR stream via RPC `getblockchaininfo`+`scantxoutset` (slower but universal).
-- MVP: ask user to provide path to locally-produced dumptxoutset file. Later, automate via RPC.
+- **Pros:** gives us full pre-snapshot history. Matches current electrum-server semantics exactly.
+- **Cons:**
+  - ~600GB of block data (mainnet) transferred from bitcoind, even over loopback.
+  - In-memory UTXO tracker at ~140M entries × (hashX=20B + txnum=8B + outN=4B + map overhead) ≈ 6–10GB peak. Needs disk-backed spilling or aggressive pruning.
+  - Wall-clock: likely dominated by bitcoind serving blocks. Single-threaded bitcoind block RPC might cap this at a few hundred MB/s → several hours.
+  - This is ~50–70% of the wall-time improvement we're chasing. Questionable ROI.
 
-### 2. Snapshot file parser (`TxOutSetParser`)
+### Option β — Accept empty pre-H history; build shist only from H onward
 
-New class in `src/TxOutSetParser.{h,cpp}`.
+FAST-C.3 builds `txhash2txnum`, `txnum2txhash`, `headers`, `blkinfo` from Phase A data alone (which already has enough). `shist` is only populated by FAST-C.5 (tip catch-up) and traditional `addBlock` going forward.
 
-**Bitcoin Core `dumptxoutset` format (v24+):**
-- Header: 8-byte magic `"utxo...\0"` + 4-byte version + 32-byte block hash + 4-byte block height + 8-byte UTXO count
-- Repeated entries, each: txid(32) + compact-encoded outN + scriptPubKey(compact-size prefix + bytes) + amount(varint) + height+coinbase_flag(varint)
-- Trailing CRC32
+- **Pros:** dramatically simpler; fastest possible Phase C. No re-fetch, no in-memory tracker.
+- **Cons:**
+  - **Breaks wallet recovery for any address with pre-H activity.** Electrum clients call `blockchain.scripthash.get_history` and expect ALL history since genesis. An empty pre-H result silently produces an "empty wallet" view of formerly-active addresses.
+  - This is a **correctness regression** from an Electrum protocol standpoint, not just a performance/feature compromise. It makes Fulcrum unsuitable for wallet-recovery use cases, which are one of the primary reasons people run an Electrum server.
 
-**API:**
-```cpp
-class TxOutSetParser {
-public:
-    explicit TxOutSetParser(QIODevice * input);
+### Option γ — Lazy shist build: server-up with empty pre-H, rebuild in background
 
-    bool readHeader(SnapshotMetadata * out, QString * err);
+Server reaches `PHASE_C_READY` with pre-H shist empty (per Option β). A background job begins Option α (re-fetch + tracker) and populates shist asynchronously. A marker in meta CF records how far the background build has progressed; `get_history` RPCs can either block, serve partial, or return a diagnostic error for unfinished scripthashes.
 
-    struct Entry {
-        QByteArray txHash;       // 32 bytes
-        quint32 outN;
-        qint64 amount;           // satoshis
-        QByteArray scriptPubKey;
-        quint32 height;
-        bool isCoinbase;
-    };
+- **Pros:** user-visible fast-sync completion (server reaches tip-in-sync quickly); history backfills over the following hours without blocking tip processing.
+- **Cons:**
+  - RPC semantics become nondeterministic during the backfill window. We have to choose an operator-visible contract (wait? error? partial?) and document it.
+  - More moving parts: background worker lifecycle, interaction with reorg handling, re-entrancy if server restarts mid-backfill.
+  - Still pays Option α's full cost, just asynchronously.
 
-    /// Returns false at EOF or on error.
-    bool nextEntry(Entry * out, QString * err);
+### Recommendation (pending user decision)
 
-    bool verifyChecksum(QString * err);
+Option γ gives the best user experience — fast apparent sync, eventual correctness, explicit operator contract for the in-between state. Option α is the honest path for a "production-ready on day one" goal. Option β is untenable for general-purpose deployment.
 
-    quint64 entriesRead() const;
-};
-```
+**The user decision needed:** α or γ, and (if γ) what the `get_history` contract should be during backfill.
 
-### 3. Snapshot bulk loader (`SnapshotUtxoLoader`)
+## Component inventory: what's built, what isn't
 
-New class in `src/SnapshotUtxoLoader.{h,cpp}`.
+| Component | Status | File(s) |
+|---|---|---|
+| `CoreUtxoSetReader` (format parser) | ✅ implemented + tests | `src/CoreUtxoSetReader.{h,cpp}`, `src/tests/CoreUtxoSetReader_tests.cpp` |
+| `Storage::bulkLoadUtxosFromSnapshot` | ✅ implemented | `src/Storage.cpp` (~180 LOC) |
+| `ProgressiveFast` boot mode + config | ✅ implemented | `src/Options.{h,cpp}`, `src/App.cpp` |
+| `Controller::runPhaseCFastPipeline` scaffold | ✅ implemented (returns false → traditional Phase C) | `src/Controller.{h,cpp}` |
+| Automatic `dumptxoutset` RPC + FIFO creation | ❌ not implemented | — |
+| FAST-C.3 history-index builder | ❌ not implemented (blocked on shist decision) | — |
+| FAST-C.4 parallel shist drain | ❌ not implemented | — |
+| FAST-C.5 thin tip catch-up | ❌ not implemented (but mostly reuses existing `addBlock`) | — |
+| FAST-C.6 validation | ❌ not implemented | — |
+| End-to-end integration test | ❌ not run | — |
 
-**Inputs:**
-- `TxOutSetParser` providing entries
-- Reference to `Storage` (access to column families and write batch helpers)
-- Access to Phase B's `txhash → height` index for **optional** height cross-check, and to txhash2txnum builder
+## Configuration surface
 
-**Process:**
-1. For each snapshot entry:
-   - Compute `hashX = SHA256(scriptPubKey)` (Fulcrum's existing helper)
-   - Compute `txNum` — **this requires txhash2txnum to already exist**, which it does not before Phase C runs. Solution: the txhash2txnum is built in FAST-C.3, so the bulk load must be interleaved: accumulate snapshot entries in memory (or spill to disk), then after FAST-C.3, write utxoset entries with the now-known txNums. Alternative: snapshot entries provide (txhash, height), we can compute txnum if we have a (block_height → first_txnum) map which is cheap to compute from Phase A's tx-count metadata.
-   - **Chosen approach**: compute `(height → first_txnum)` bookkeeping map from Phase A metadata (tx counts per block). Then for each snapshot entry, look up `txNum = firstTxnumAt(height) + tx_index_in_block`. **Problem**: snapshot entries don't include the tx index within block. They include only (txhash, outN, scriptPubKey, amount, height, coinbase_flag).
-   - **Revised approach**: the txNum lookup needs a full `txhash → txNum` index. FAST-C.3 (which scans all blocks and assigns txNums in order) must run **before** the snapshot bulk-load can complete utxoset writes. OR we accept that utxoset entries are written with a placeholder txNum and patched after FAST-C.3. Placeholder approach is hacky; better to reorder: run FAST-C.3 first (without utxoset writes, just txhash2txnum and other indexes), then FAST-C.2 can do utxoset with lookups against the newly-built txhash2txnum.
+- `progressive_boot_mode=progressive-fast` — activates the fast-sync pipeline. If the pipeline returns false (because snapshot is missing, invalid, or not-yet-implemented stages fall back), traditional Phase C runs transparently.
+- `fastsync_snapshot_path` — absolute path to read from. May be a regular file or a named pipe. Empty = no fast-sync attempted.
+- `fastsync_shist_workers` — parallelism for FAST-C.4 (once implemented). Default 4, range [0, 64]; 0 = auto.
 
-**FINAL pipeline order:**
-```
-FAST-C.1: Snapshot acquisition (download to local file)
-FAST-C.3: History index build (builds txhash2txnum, txnum2txhash, blkinfo, headers, emits shist buckets)
-FAST-C.2: UTXO bulk load (uses txhash2txnum to resolve txnums for snapshot entries)
-FAST-C.4: Parallel shist build (consumes bucket files from FAST-C.3)
-FAST-C.5: Thin tip catch-up (traditional addBlock for [snapshotHeight..tip])
-FAST-C.6: Validation
-```
-
-### 4. History index builder (`FastHistoryScanner`)
-
-New class in `src/FastHistoryScanner.{h,cpp}`.
-
-**Inputs:**
-- `phase_a_segments/` directory of segment files
-- Target height range `[0, snapshotHeight]`
-- Output directory for shist bucket files
-
-**Problem:** Phase A segments don't contain enough data. We need the full block payloads, which must come from somewhere.
-
-**Solution options (evaluated):**
-- **A. Re-download blocks from bitcoind.** Works but slow; defeats the purpose.
-- **B. Stream blocks from bitcoind once, during this phase, and process them.** Acceptable: single linear pass, can be parallel within block.
-- **C. Extend Phase A to capture more data per block.** Clean but requires changes to Phase A and re-capture.
-- **D. Read raw block files from bitcoind's `blocks/` directory.** Fast (direct disk reads) but requires deployment assumption (co-located bitcoind + Fulcrum with readable path).
-
-**Chosen: Option B.** Download blocks on-demand from bitcoind during this phase, process them in order. Reuses existing `BitcoinDMgr` infrastructure. Parallelism comes from prefetching upcoming blocks while processing the current one.
-
-**Memory requirement:** in-memory UTXO tracker `std::unordered_map<TXO, hashX>` sized up to peak UTXO count (~50M entries for BTC). At ~70 bytes per entry including map overhead: ~3.5GB peak. Release entries as UTXOs get spent.
-
-**Output:**
-- Writes `txhash2txnum` and `txnum2txhash` entries (via merge ops) as it goes
-- Writes `blkinfo` and `headers`
-- Emits to bucket files: `phase_c_fast/shist_buckets/bucket-NN.sbb` where NN is scripthash first-byte prefix
-- Each bucket file contains: `(hashX, height, txnum)` tuples, sorted by appending order
-
-### 5. Parallel shist builder (`FastShistBuilder`)
-
-New class in `src/FastShistBuilder.{h,cpp}`.
-
-Takes the 256 bucket files from FAST-C.3 and processes them with N workers.
-
-For each bucket:
-1. Read all tuples
-2. Group by hashX, sort within hashX by txnum
-3. For each hashX, call `batch.Merge(shist_cf, hashX, serialize(txnums))` via the existing ConcatOperator
-4. Commit batches of reasonable size
-
-### 6. Tip catch-up
-
-Existing `addBlock` path, with `inPhaseCReplay = true` for WAL-disabled writes. Processes blocks `[snapshotHeight+1, currentTip]`. Usually ≤100 blocks, seconds of work.
-
-### 7. Validation
-
-- Compare `utxoCount` metric against snapshot header's claimed UTXO count
-- Sampled scripthash history parity: pick N random scripthashes, compute via alternative path (scan), compare
-- Invariant checks that already exist in `validatePhaseCReadiness`
-
-## Storage additions
-
-No new column families. All data goes into existing CFs with existing formats.
-
-New directory: `datadir/phase_c_fast/` containing:
-- `snapshot.utxo.dat` — downloaded snapshot file (cleaned up after successful load)
-- `shist_buckets/bucket-NN.sbb` — intermediate tuple buckets (cleaned up after successful build)
-- `phase_c_fast_manifest.json` — progress tracking across restart
-
-## Controller integration
-
-Add `ProgressiveBootMode::ProgressiveFast` enum value. When active:
-- Progressive Phase A and Phase B run as today
-- On `PHASE_B_READY`, trigger `runPhaseCFastPipeline()` instead of `runPhaseCProgressivePipeline()`
-- `runPhaseCFastPipeline()` orchestrates FAST-C.1 through FAST-C.6
-- On any failure: fall back to traditional Phase C
-
-## Fallback behavior
-
-If snapshot acquisition fails, snapshot validation fails, or bitcoind version check fails:
-- Log clear reason
-- Automatically fall back to traditional `runPhaseCProgressivePipeline`
-- User sees "falling back to full Phase C replay" message
-
-## Configuration
-
-New Options:
-- `fastsync_enabled` (bool, default `false` initially) — master switch
-- `fastsync_snapshot_path` (string, default empty) — optional pre-downloaded snapshot file path; if provided, skips FAST-C.1 acquisition
-- `fastsync_shist_workers` (int, default 4) — parallelism for FAST-C.4
-- `fastsync_tracker_memory_cap_mib` (int, default 4096) — memory budget for in-memory UTXO tracker during FAST-C.3
-
-## Correctness validation
+## Correctness validation (FAST-C.6, when implemented)
 
 Must pass before flipping `PHASE_C_READY`:
-- `storage->utxoSetSize() == snapshot.utxoCount`
-- `storage->latestTip()` corresponds to `snapshotHeight` + tip catch-up delta
-- Sampled parity: 100 random scripthashes' history matches what traditional replay would produce (requires auxiliary reference; MVP uses Phase B's txhash→height cross-check)
+- `storage->utxoSetSize() == snapshot.coinsCount`
+- `storage->latestTip()` corresponds to snapshot base block + tip catch-up delta
+- Sampled parity: N random scripthashes' `listunspent` totals match sum of `amount` from utxoset rows with matching hashX
 - Existing `validatePhaseCReadiness()` invariants
 
-## Testing strategy
+## Open items (beyond shist decision)
 
-### Unit tests
-- `TxOutSetParser` with known-good fixture files (small synthetic snapshots)
-- `SnapshotUtxoLoader` with synthetic entries, verify DB state
-- `FastHistoryScanner` with synthetic blocks, verify bucket output
-- `FastShistBuilder` with synthetic buckets, verify shist output
-
-### Integration tests
-- Full fast-sync against a testnet dataset (smaller)
-- Diff against traditional Phase C output for same dataset
-
-### Smoke test
-- Build image, start against real bitcoind, observe:
-  - Fast-sync phases log progress
-  - Validation passes
-  - Basic RPCs return expected results
-
-## Implementation scope (this session)
-
-Phased delivery:
-
-**Milestone 1 (must-have):**
-- Full spec ✓
-- Branch ✓
-- `TxOutSetParser` + unit tests
-- `SnapshotUtxoLoader` scaffolding
-- Documentation updates
-
-**Milestone 2 (should-have):**
-- `FastHistoryScanner` sketch
-- Controller integration scaffolding with fallback
-- Build cleanly
-
-**Milestone 3 (stretch):**
-- `FastShistBuilder`
-- End-to-end wiring
-- Smoke test against actual bitcoind
-
-**Milestone 4 (post-session):**
-- Full integration test harness
-- Automated snapshot download (not manual file path)
-- Review agent pass
-- Diff validation harness
-
-## Risks
-
-- **Bitcoin Core `dumptxoutset` file format may drift between versions.** Mitigation: version check + unit tests with multi-version fixtures.
-- **In-memory UTXO tracker memory pressure.** Mitigation: configurable cap; graceful failure with clear message if exceeded.
-- **Concurrent bitcoind reorg during snapshot acquisition.** Mitigation: snapshot is taken at a specific height; validate after fact that block at that height hasn't been reorged.
-- **Scripthash derivation differences between Fulcrum's internal format and snapshot-provided scriptPubKey.** Mitigation: reuse Fulcrum's existing scripthash helper; test against fixtures.
-- **Checkpoint monotonicity across restart during fast-sync.** Mitigation: per-phase manifest persistence; each phase is idempotent.
+- **Auto RPC trigger.** Fulcrum drives the `dumptxoutset` RPC itself (worker thread, blocking FIFO read, event-loop-pumped callback correlation). Eliminates the operator's two-terminal workflow. Non-trivial because submitRequest is async + FIFO reads block cooperatively.
+- **Snapshot-height validation against bitcoind.** Cross-check that the block at `header.baseBlockHash` hasn't been reorged between snapshot capture and Fulcrum ingestion.
+- **Resumable fast-sync.** If FAST-C.2 or FAST-C.3 is interrupted, the partial writes leave the DB in an inconsistent state. Today the caller must drop the DB and restart. A manifest-driven checkpoint system (as sketched in spec 00) should cover this.
+- **Network magic enforcement.** Reader parses network magic but doesn't enforce a match against Fulcrum's configured network. Trivial to add once we know where the network name lives in options.
+- **Memory pressure during FAST-C.3 (Option α or γ).** Configurable cap; graceful degradation via disk-backed tracker.
 
 ## Relationship to existing spec `00-progressive-pipeline-spec.md`
 
 - Phase A and Phase B: unchanged, preserved
 - Phase C: a new mode (`progressive-fast`) adds FAST-C.1 through FAST-C.6 as alternative to existing sequential replay
 - Phase D: unchanged (pending work in original spec)
-- No removals from existing spec; this is additive
-
-## Open questions for implementation
-
-- Does the existing `BitcoinDMgr` expose a streaming RPC interface for large responses, or do we need to add one? (`dumptxoutset` can produce multi-GB responses.)
-- Does Fulcrum's TXOInfo serialization expose a constructor from `(amount, hashX, height, txNum, tokenDataPtr=null)` suitable for bulk construction?
-- What's the cheapest path to get Phase A metadata (tx count per block) for the `(height → first_txnum)` bookkeeping needed during FAST-C.2?
-- Should the new pipeline write through `WriteBatch` with disabled WAL (like existing Phase C replay)? Yes, reuse `p->db.replayWriteOpts`.
+- No removals from existing spec; this is purely additive

@@ -354,9 +354,9 @@ SOURCES += \
     Controller.cpp \
     Controller/SynchDSPsTask.cpp \
     Controller/SynchMempoolTask.cpp \
+    CoreUtxoSetReader.cpp \
     CoTask.cpp \
     DSProof.cpp \
-    FulcrumSnapshot.cpp \
     Json/Json.cpp \
     Json/Json_Parser.cpp \
     Json/tests.cpp \
@@ -409,9 +409,9 @@ HEADERS += \
     Controller/SynchDSPsTask.h \
     Controller/SynchMempoolTask.h \
     CostCache.h \
+    CoreUtxoSetReader.h \
     CoTask.h \
     DSProof.h \
-    FulcrumSnapshot.h \
     Json/Json.h \
     Logger.h \
     Mempool.h \
@@ -460,7 +460,7 @@ contains(DEFINES, ENABLE_TESTS) {
     SOURCES += \
         tests/ByteView_tests.cpp \
         tests/Controller_phasea_recovery_tests.cpp \
-        tests/FulcrumSnapshot_tests.cpp \
+        tests/CoreUtxoSetReader_tests.cpp \
         tests/Util_tests.cpp \
         tests/VarInt_tests.cpp
 }

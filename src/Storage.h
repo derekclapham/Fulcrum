@@ -57,7 +57,7 @@ class WriteBatch;
 
 namespace BTC { class HeaderVerifier; } // fwd decl used below. #include "BTC.h" to see this type
 namespace Rpa { class Prefix; } // fwd decl, use "Rpa.h" to see this type
-namespace FulcrumSnapshot { class Reader; } // fwd decl, use "FulcrumSnapshot.h" to see this type
+namespace CoreUtxoSetReader { class Reader; } // fwd decl, use "CoreUtxoSetReader.h" to see this type
 
 /// Generic database error
 struct DatabaseError : public Exception { using Exception::Exception; ~DatabaseError() override; };
@@ -468,8 +468,9 @@ public:
     /// written so far and the total declared by the snapshot header.
     using LoadProgressCb = std::function<void(quint64 entriesLoaded, quint64 entriesTotal)>;
 
-    /// Bulk-load a UTXO set from a FulcrumSnapshot::Reader into the utxoset + shunspent column
-    /// families, and persist the resulting utxoCount to the meta CF.
+    /// Bulk-load a UTXO set from a CoreUtxoSetReader::Reader (Bitcoin Core's native dumptxoutset
+    /// format) into the utxoset + shunspent column families, and persist the resulting utxoCount
+    /// to the meta CF.
     ///
     /// Preconditions:
     ///   - The reader must have already had `readHeader()` called successfully.
@@ -485,13 +486,14 @@ public:
     ///     in the DB. The caller is responsible for cleanup (typically: invalidate markers and
     ///     fall back to traditional Phase C).
     ///   - On success, `storage->utxoSetSize()` matches the snapshot's entry count and the utxo
-    ///     count is persisted to the meta CF via `saveUtxoCt`. The reader's footer is verified
-    ///     before returning true — a trailing CRC mismatch is treated as fatal.
+    ///     count is persisted to the meta CF via `saveUtxoCt`. Note: Core's dumptxoutset format
+    ///     carries NO trailing integrity checksum — callers that want defense-in-depth against
+    ///     bit-rot should hash the source file independently before invoking this method.
     ///
     /// Thread safety: caller must ensure no concurrent writers touch utxoset / shunspent / utxoCt
     /// while this runs. Typically called from the Controller's fast-sync orchestrator between
     /// PHASE_B_READY and PHASE_C_READY, with strict replay blocked.
-    bool bulkLoadUtxosFromSnapshot(::FulcrumSnapshot::Reader &reader,
+    bool bulkLoadUtxosFromSnapshot(::CoreUtxoSetReader::Reader &reader,
                                    const TxNumResolver &resolveTxNum,
                                    const LoadProgressCb &progressCb,
                                    QString *errorOut);

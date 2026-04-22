@@ -350,8 +350,9 @@ public:
     //   - Strict: legacy behaviour, full sequential indexing from genesis.
     //   - Dual: intended for side-by-side validation during testing.
     //   - ProgressiveFast: phased pipeline that replaces Phase C sequential replay with a
-    //     snapshot-driven bulk load (see enhancements/01-snapshot-fast-sync-spec.md). Requires a
-    //     usable FSSS-format snapshot file (see `fastsync_snapshot_path`). Falls back to Progressive
+    //     snapshot-driven bulk load (see enhancements/01-snapshot-fast-sync-spec.md). Ingests
+    //     Bitcoin Core's native `dumptxoutset` format directly from the path named by
+    //     `fastsync_snapshot_path` (may be a regular file or a FIFO). Falls back to Progressive
     //     if the snapshot is missing or invalid.
     enum class ProgressiveBootMode : uint8_t {
         Progressive = 0,
@@ -364,9 +365,13 @@ public:
     QString progressiveBootModeString() const;
 
     // config: fastsync_snapshot_path
-    // Optional: absolute path to a pre-produced FSSS-format UTXO snapshot file that the
-    // ProgressiveFast boot mode should ingest. If empty, ProgressiveFast falls back to
-    // traditional Phase C. The file is consumed by Storage::bulkLoadUtxosFromSnapshot.
+    // Optional: absolute path from which ProgressiveFast boot mode should read a UTXO snapshot
+    // in Bitcoin Core's native `dumptxoutset` format (v2). The path may be either:
+    //   - A regular file produced by `bitcoin-cli dumptxoutset /path latest`, or
+    //   - A named pipe (FIFO) that bitcoind is writing to concurrently (shared volume with the
+    //     Fulcrum container). This streams the UTXO set through kernel pipe buffers — no disk
+    //     copy.
+    // If empty, ProgressiveFast falls back to traditional Phase C replay.
     QString fastsyncSnapshotPath;
 
     // config: fastsync_shist_workers
