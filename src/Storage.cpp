@@ -169,6 +169,25 @@ namespace {
                                 kFalse(reinterpret_cast<const char *>(&falseMem), sizeof(falseMem));
     static const QByteArray kPhaseBTxHashHeightPrefix{"phase_b_txh:"};
 
+    // --- addBlock per-phase timing instrumentation (temporary; revert after analysis) ---
+    // Accumulates nanoseconds spent in each phase of addBlock across blocks, emitting a
+    // summary log every kAddBlockTimingReportEveryBlocks blocks. Used to locate which
+    // phase of addBlock() dominates per-block wall time during Phase C replay so that
+    // further optimization can be targeted at the actual hot phase rather than guessed.
+    struct AddBlockPhaseTimings {
+        std::atomic<qint64> blocks{0};
+        std::atomic<qint64> prelude_ns{0};       // function entry → just before outputs loop
+        std::atomic<qint64> outputs_ns{0};       // outputs loop only
+        std::atomic<qint64> inputs_mget_ns{0};   // input collection + MultiGet + deserialize
+        std::atomic<qint64> inputs_apply_ns{0};  // inputs Pass 2 + sort/shrink
+        std::atomic<qint64> shist_ns{0};         // shist merge loop + blkinfo + rpa + undo write
+        std::atomic<qint64> commit_ns{0};        // db->Write() call alone
+        std::atomic<qint64> post_ns{0};          // SyncWAL (if any) + lock release + notify enqueue
+        std::atomic<qint64> total_ns{0};         // full addBlock wall time
+    };
+    AddBlockPhaseTimings g_addBlockTimings;
+    constexpr qint64 kAddBlockTimingReportEveryBlocks = 100;
+
     static constexpr QByteArray::size_type kRpaShortBlockHashLen = 4; // Changing this will cause RPA DB format incompatibility
     static_assert(kRpaShortBlockHashLen <= HashLen);
 
@@ -3630,6 +3649,14 @@ void Storage::addBlock(PreProcessedBlockPtr ppb, bool saveUndo, unsigned nReserv
     // site and at the post-commit SyncWAL check. Set at commit time (just before db->Write).
     bool inPhaseCReplay = false;
 
+    // --- Per-phase timing (temporary instrumentation to locate Phase C hot phases) ---
+    // tTotal measures the whole addBlock call; tPhase is reset at each phase boundary so
+    // that each phaseNs variable captures just that phase's duration.
+    const Tic tTotal;
+    Tic tPhase;
+    qint64 preludeNs = 0, outputsNs = 0, inputsMgetNs = 0, inputsApplyNs = 0;
+    qint64 shistNs = 0, commitNs = 0, postNs = 0;
+
     {
         // take all locks now.. since this is a Big Deal. TODO: add more locks here?
         std::scoped_lock guard(p->blocksLock, p->headerVerifierLock, p->blkInfoLock, p->mempoolLock);
@@ -3750,6 +3777,10 @@ void Storage::addBlock(PreProcessedBlockPtr ppb, bool saveUndo, unsigned nReserv
                         undo->delUndos.reserve(ppb->inputs.size());
                     }
 
+                    // [timing] close out prelude phase before entering outputs loop
+                    preludeNs = tPhase.nsec();
+                    tPhase = Tic{};
+
                     // add outputs
                     for (const auto & [hashX, ag] : std::as_const(ppb->hashXAggregated)) {
                         for (const auto oidx : ag.outs) {
@@ -3779,6 +3810,10 @@ void Storage::addBlock(PreProcessedBlockPtr ppb, bool saveUndo, unsigned nReserv
                             utxoBatch.add(std::move(txo), std::move(info), ctxo); // add to db
                         }
                     }
+
+                    // [timing] close out outputs phase before inputs two-pass
+                    outputsNs = tPhase.nsec();
+                    tPhase = Tic{};
 
                     // add spends (process inputs) -- two-pass with MultiGet for the UTXO lookups.
                     // Pass 1: collect TXO keys for inputs that need a DB lookup (skip coinbase and same-block spends).
@@ -3841,6 +3876,10 @@ void Storage::addBlock(PreProcessedBlockPtr ppb, bool saveUndo, unsigned nReserv
                             }
                             lookupResults[li] = std::move(info);
                         }
+
+                        // [timing] close out Pass 1 (MultiGet + deserialize) before Pass 2 (apply)
+                        inputsMgetNs = tPhase.nsec();
+                        tPhase = Tic{};
 
                         // Pass 2: apply side effects in original input order.
                         size_t lookupIdx = 0;
@@ -3912,6 +3951,10 @@ void Storage::addBlock(PreProcessedBlockPtr ppb, bool saveUndo, unsigned nReserv
                 if constexpr (debugPrt)
                     Debug() << "utxoset size: " << utxoSetSize() << " block: " << ppb->height;
             }
+
+            // [timing] close out inputs-apply phase (Pass 2 + sort/shrink) before shist + batch-build phase
+            inputsApplyNs = tPhase.nsec();
+            tPhase = Tic{};
 
             {
                 // now.. update the txNumsInvolvingHashX to be offset from txNum0 for this block, and save history to db table
@@ -4035,8 +4078,16 @@ void Storage::addBlock(PreProcessedBlockPtr ppb, bool saveUndo, unsigned nReserv
             inPhaseCReplay = isPhaseBReady() && !isPhaseCReady();
             const auto & blockWriteOpts = inPhaseCReplay ? p->db.replayWriteOpts : p->db.defWriteOpts;
 
+            // [timing] close out shist/batch-build phase before isolating db->Write cost
+            shistNs = tPhase.nsec();
+            tPhase = Tic{};
+
             if (auto st = p->db->Write(blockWriteOpts, &batch) ; !st.ok())
                 throw DatabaseError(QString("Batch write fail for block height %1: %2").arg(ppb->height).arg(StatusString(st)));
+
+            // [timing] db->Write() cost in isolation
+            commitNs = tPhase.nsec();
+            tPhase = Tic{};
 
             undoVerifierOnScopeEnd.disable(); // indicate to the "Defer" object declared at the top of this function that it shouldn't undo anything anymore as we are happy now with the db state now.
         }
@@ -4057,6 +4108,33 @@ void Storage::addBlock(PreProcessedBlockPtr ppb, bool saveUndo, unsigned nReserv
             dspsubsmgr->enqueueNotifications(std::move(notify->dspTxsAffected));
         if (txsubsmgr && !notify->txidsAffected.empty())
             txsubsmgr->enqueueNotifications(std::move(notify->txidsAffected));
+    }
+
+    // [timing] close out post-commit phase; accumulate and report every N blocks.
+    postNs = tPhase.nsec();
+    const qint64 totalNs = tTotal.nsec();
+    g_addBlockTimings.prelude_ns.fetch_add(preludeNs, std::memory_order_relaxed);
+    g_addBlockTimings.outputs_ns.fetch_add(outputsNs, std::memory_order_relaxed);
+    g_addBlockTimings.inputs_mget_ns.fetch_add(inputsMgetNs, std::memory_order_relaxed);
+    g_addBlockTimings.inputs_apply_ns.fetch_add(inputsApplyNs, std::memory_order_relaxed);
+    g_addBlockTimings.shist_ns.fetch_add(shistNs, std::memory_order_relaxed);
+    g_addBlockTimings.commit_ns.fetch_add(commitNs, std::memory_order_relaxed);
+    g_addBlockTimings.post_ns.fetch_add(postNs, std::memory_order_relaxed);
+    g_addBlockTimings.total_ns.fetch_add(totalNs, std::memory_order_relaxed);
+    const qint64 nBlocks = g_addBlockTimings.blocks.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (nBlocks % kAddBlockTimingReportEveryBlocks == 0) {
+        const auto avgMs = [nBlocks](qint64 ns) {
+            return QString::number(double(ns) / double(nBlocks) / 1e6, 'f', 2);
+        };
+        Log() << "addBlock phase avg over " << nBlocks << " blocks (ms):"
+              << " prelude=" << avgMs(g_addBlockTimings.prelude_ns.load(std::memory_order_relaxed))
+              << " outputs=" << avgMs(g_addBlockTimings.outputs_ns.load(std::memory_order_relaxed))
+              << " inputs_mget=" << avgMs(g_addBlockTimings.inputs_mget_ns.load(std::memory_order_relaxed))
+              << " inputs_apply=" << avgMs(g_addBlockTimings.inputs_apply_ns.load(std::memory_order_relaxed))
+              << " shist=" << avgMs(g_addBlockTimings.shist_ns.load(std::memory_order_relaxed))
+              << " commit=" << avgMs(g_addBlockTimings.commit_ns.load(std::memory_order_relaxed))
+              << " post=" << avgMs(g_addBlockTimings.post_ns.load(std::memory_order_relaxed))
+              << " total=" << avgMs(g_addBlockTimings.total_ns.load(std::memory_order_relaxed));
     }
 }
 
