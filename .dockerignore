@@ -1,0 +1,35 @@
+# Keep host-build artifacts out of the Docker build context. Without this, a developer who
+# has built Fulcrum on their host machine (e.g. macOS) will have stale .o / moc_*.cpp / Makefile
+# files in the source root that get copied into the Linux builder container, where the linker
+# then fails with "file format not recognized" on Mach-O objects handed to a GCC on Linux.
+
+# Compiled objects and moc / rcc output
+*.o
+moc_*.cpp
+qrc_*.cpp
+moc_predefs.h
+
+# Generated Makefile / qmake state (at root and inside config.tests/*, which holds
+# qtCompileTest scratch dirs whose host-generated Makefiles otherwise leak Mac / Homebrew
+# paths into the Linux builder).
+/Makefile
+config.tests/**/Makefile
+config.tests/**/test
+.qmake.stash
+.qmake.cache
+
+# Built binaries (note: FulcrumAdmin is a Python source file, NOT a build artifact,
+# so it must NOT be excluded).
+/Fulcrum
+/Fulcrum.app
+
+# Editor / VCS noise
+.git
+.gitignore
+.claude
+*.swp
+.DS_Store
+
+# Local test data and state
+/datadir
+*.log

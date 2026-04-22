@@ -33,20 +33,27 @@
 #else
 // Non-Mac OS X / non-Darwin
 
-#if HAVE_DECL_BSWAP_16 == 0
+// glibc's <byteswap.h> defines bswap_16/bswap_32/bswap_64 as function-like macros
+// that expand to __bswap_16/__bswap_32/__bswap_64. On newer glibc (Debian trixie+, etc.)
+// the qtCompileTest sometimes fails to export HAVE_DECL_BSWAP_* even though the macros
+// ARE available, and our inline definitions below then collide with the macro expansion
+// in callers that include both <byteswap.h> (via Qt/glibc) and this header. Checking for
+// the macro as well as the qtCompileTest result lets us skip the redefinition cleanly.
+
+#if HAVE_DECL_BSWAP_16 == 0 && !defined(bswap_16)
 inline uint16_t bswap_16(uint16_t x) {
     return (x >> 8) | ((x & 0x00ff) << 8);
 }
 #endif // HAVE_DECL_BSWAP16
 
-#if HAVE_DECL_BSWAP_32 == 0
+#if HAVE_DECL_BSWAP_32 == 0 && !defined(bswap_32)
 inline uint32_t bswap_32(uint32_t x) {
     return (((x & 0xff000000U) >> 24) | ((x & 0x00ff0000U) >> 8) |
             ((x & 0x0000ff00U) << 8) | ((x & 0x000000ffU) << 24));
 }
 #endif // HAVE_DECL_BSWAP32
 
-#if HAVE_DECL_BSWAP_64 == 0
+#if HAVE_DECL_BSWAP_64 == 0 && !defined(bswap_64)
 inline uint64_t bswap_64(uint64_t x) {
     return (((x & 0xff00000000000000ull) >> 56) |
             ((x & 0x00ff000000000000ull) >> 40) |
