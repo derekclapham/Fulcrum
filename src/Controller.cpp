@@ -4926,7 +4926,8 @@ void Controller::process_DownloadingBlocks()
             const QString verb = shouldUseProgressivePhaseAFastPath() ? QStringLiteral("Captured")
                                                                        : QStringLiteral("Processed");
             process_PrintProgress(verb, ppb->height, ppb->txInfos.size(), ppb->inputs.size(),
-                                  ppb->outputs.size(), ppb->hashXAggregated.size(), ppb->sizeBytes, false);
+                                  ppb->outputs.size(), ppb->hashXAggregated.size(), ppb->sizeBytes, false,
+                                  std::nullopt, quint32(ppb->header.nTime));
             ++ct;
         } else if (auto *rawPtr = std::get_if<PhaseABlockDataPtr>(&it->second)) {
             auto raw = *rawPtr;
