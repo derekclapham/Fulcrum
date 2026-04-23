@@ -273,7 +273,6 @@ private:
     void process_PrintProgress(const QString &verb, unsigned height, size_t nTx, size_t nIns, size_t nOuts, size_t nSH,
                                size_t rawBlockSizeBytes, bool showRateBytes, std::optional<double> pctOverride = std::nullopt,
                                std::optional<quint32> blockTimeUnix = std::nullopt);
-    void maybeEmitUpToDateForProgressiveServing();
     void process_DoUndoAndRetry(); ///< internal -- calls storage->undoLatestBlock() and schedules a task death and retry.
     template <typename T>
     void on_putCommon(CtlTask *, const T &, int expectedState, const QString &expectedStateName); ///< internal. Called by on_putBlock and on_PutRpaIndex.

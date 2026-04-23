@@ -3290,18 +3290,6 @@ bool Controller::isProgressivePhaseACaughtUpTo(const int daemonTipHeight) const
     return cp.has_value() && int(*cp) >= daemonTipHeight;
 }
 
-void Controller::maybeEmitUpToDateForProgressiveServing()
-{
-    if ((options->progressiveBootMode != Options::ProgressiveBootMode::Progressive
-         && options->progressiveBootMode != Options::ProgressiveBootMode::ProgressiveFast)
-        || !storage || srvmgr)
-        return;
-    if (!storage->isPhaseAReady())
-        return;
-    Log() << "[A-BlockCapture] PHASE_A_READY reached, enabling early server startup.";
-    emit upToDate();
-}
-
 void Controller::loadPhaseAManifestFromDisk()
 {
     QVariantMap manifest{
@@ -4100,10 +4088,21 @@ void Controller::startup()
     bitcoindmgr->startup(); // may throw
 
     // We defer listening for connections until we hit the "upToDate" state at least once, to prevent problems
-    // for clients.
+    // for clients. In addition, we refuse to start the server until PHASE_C_READY is set (progressive modes) —
+    // early-serving (pre-Phase-C RPC / API) has been abandoned; see commit "abandon early serving". Strict mode
+    // is exempt because it has never flipped PHASE_C_READY (readiness is implicit in block-by-block replay).
     auto connPtr = std::make_shared<QMetaObject::Connection>();
     *connPtr = connect(this, &Controller::upToDate, this, [this, connPtr] {
-        // the below code runs precisely once after the first upToDate signal
+        const bool readyToServe = storage
+            && (options->progressiveBootMode == Options::ProgressiveBootMode::Strict
+                || storage->isPhaseCReady());
+        if (!readyToServe) {
+            // Defensive: if any upstream caller fires upToDate before PHASE_C_READY, stay dormant.
+            // The primary gate lives at process() tip-match; this is belt-and-braces.
+            DebugM("upToDate received before PHASE_C_READY in progressive mode; deferring SrvMgr startup.");
+            return;
+        }
+        // the below code runs precisely once after the first upToDate signal that passes the readyToServe gate
         if (connPtr) disconnect(*connPtr);
         if (!srvmgr) {
             if (!origThread) {
@@ -5322,13 +5321,20 @@ void Controller::process(bool beSilentIfUpToDate)
                         }
                         // bitcoind is not in IBD, and we don't need to synch RPA, so -- proceed to next phase of
                         // emitting signals, synching mempool, turning on the network, etc.
-                        if (!beSilentIfUpToDate) {
+                        // Transition to PHASE_C_READY *before* emitting upToDate so the readyToServe gate is accurate.
+                        maybeTransitionToPhaseCReady(unsigned(tip), QStringLiteral("tip-already-synced"));
+                        // Abandoned early-serving: in progressive modes we only emit upToDate (and therefore start
+                        // the server) once PHASE_C_READY is set. Strict mode has never flipped PHASE_C_READY (its
+                        // readiness is implicit in block-by-block replay), so it is exempt from the phase-C gate.
+                        const bool readyToServe =
+                            options->progressiveBootMode == Options::ProgressiveBootMode::Strict
+                            || storage->isPhaseCReady();
+                        if (!beSilentIfUpToDate && readyToServe) {
                             storage->updateMerkleCache(unsigned(tip));
                             Log() << "Block height " << tip << ", up-to-date";
                             emit upToDate();
                             emit newHeader(unsigned(tip), tipHeader);
                         }
-                        maybeTransitionToPhaseCReady(unsigned(tip), QStringLiteral("tip-already-synced"));
                         sm->state = State::SynchMempool; // now, move on to synch mempool
                     } else {
                         // bitcoind is in IBD (we will keep polling to see if it made progress)
@@ -5356,7 +5362,8 @@ void Controller::process(bool beSilentIfUpToDate)
                     if (!storage->isPhaseAReady())
                         storage->setPhaseAReady(true);
                     persistPhaseAManifest(kPhaseManifestStateReady, unsigned(sm->ht), true, true);
-                    maybeEmitUpToDateForProgressiveServing();
+                    // Early-serving abandoned: we no longer emit upToDate() on PHASE_A_READY.
+                    // The server binds only after PHASE_C_READY (see the upToDate→SrvMgr slot guard).
                     ++sm->phaseATipSkipPathRepeats;
                     const auto now = Util::getTimeSecs();
                     constexpr double kTipSkipSummaryIntervalSecs = 60.0;
@@ -5453,7 +5460,7 @@ void Controller::process(bool beSilentIfUpToDate)
                 // Progressive Phase A already captured this tip (manifest checkpoint is source of truth here).
                 storage->setPhaseAReady(true);
                 persistPhaseAManifest(kPhaseManifestStateReady, unsigned(sm->ht), true, true);
-                maybeEmitUpToDateForProgressiveServing();
+                // Early-serving abandoned: see abandoned maybeEmitUpToDateForProgressiveServing note above.
                 Log() << "[A-BlockCapture] reached tip at height " << sm->ht
                       << "; no additional strict block download needed.";
             }
@@ -5513,7 +5520,7 @@ void Controller::process(bool beSilentIfUpToDate)
             if (!storage->isPhaseAReady())
                 storage->setPhaseAReady(true);
             persistPhaseAManifest(kPhaseManifestStateReady, sm->endHeight, true, true);
-            maybeEmitUpToDateForProgressiveServing();
+            // Early-serving abandoned: PHASE_A_READY no longer triggers upToDate / server startup.
             if (progressivePhaseA) {
                 // Release any residual download staging state before kicking off Phase B in-process.
                 sm->dlResults.clear();

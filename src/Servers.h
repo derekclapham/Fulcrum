@@ -156,12 +156,6 @@ class ServerBase : public AbstractTcpServer, public StatsMixin
 protected:
     using Member_t = void (ServerBase::*)(Client *, RPC::BatchId, const RPC::Message &); ///< ptr to member function
     using DispatchTable = QHash<QString, Member_t>; ///< this dispatch table mechanism which relies on ptr to member is a slight performance optimization over std::function with std::bind
-    enum class ProgressiveReadiness : uint8_t {
-        Bootstrap = 0,
-        PhaseAReady,
-        PhaseBReady,
-        PhaseCReady
-    };
 
     SrvMgr * const srvmgr; ///< basically a weak reference -- this is guaranteed to be alive for the entire lifetime of this instance, however.
     const RPC::MethodMap & methods; ///< must be valid for the lifetime of this instance
@@ -228,14 +222,6 @@ protected slots:
     void onPeerError(IdMixin::Id clientId, const QString &what);
 
 protected:
-    static QString progressiveReadinessToString(ProgressiveReadiness);
-    ProgressiveReadiness currentProgressiveReadiness() const;
-    ProgressiveReadiness requiredReadinessForMethod(QStringView method) const;
-    bool methodIsReadyForProgressiveMode(QStringView method, ProgressiveReadiness *requiredOut = nullptr) const;
-    QString buildMethodNotReadyMessage(QStringView method, ProgressiveReadiness current,
-                                       ProgressiveReadiness required) const;
-    virtual bool shouldApplyProgressiveReadinessGate() const { return false; }
-
     /// Overrides QTcpServer -- identical to default impl. from QTcpServer except it also attaches a child
     /// Client::PerIPDataHolder_Temp object named "__PerIPDataHolder_Temp" to the QTcpSocket that it creates, and
     /// auto-fails the connection if the app-wide per-IP connection limit is exceeded.
@@ -534,8 +520,6 @@ private:
     double lastSubsWarningPrintTime = 0.; ///< used internally to rate-limit "max subs exceeded" message spam to log
 
 protected:
-    bool shouldApplyProgressiveReadinessGate() const override { return true; }
-
     /// Rolling bloom filters used by blockchain.transaction.broadcast to suppress repetitive messages to the log.
     /// There is 1 of these shared amongst all intances of this class, however access to it is thread-safe.
     struct LogFilter {

@@ -404,93 +404,6 @@ ServerBase::ServerBase(SrvMgr *sm,
 }
 ServerBase::~ServerBase() { stop(); }
 
-/*static*/
-QString ServerBase::progressiveReadinessToString(const ProgressiveReadiness readiness)
-{
-    switch (readiness) {
-    case ProgressiveReadiness::Bootstrap: return "BOOTSTRAP";
-    case ProgressiveReadiness::PhaseAReady: return "PHASE_A_READY";
-    case ProgressiveReadiness::PhaseBReady: return "PHASE_B_READY";
-    case ProgressiveReadiness::PhaseCReady: return "PHASE_C_READY";
-    }
-    return "BOOTSTRAP";
-}
-
-ServerBase::ProgressiveReadiness ServerBase::currentProgressiveReadiness() const
-{
-    // Progressive readiness is now interpreted directly from durable phase markers.
-    if (storage->isPhaseCReady())
-        return ProgressiveReadiness::PhaseCReady;
-    if (storage->isPhaseBReady())
-        return ProgressiveReadiness::PhaseBReady;
-    if (storage->isPhaseAReady())
-        return ProgressiveReadiness::PhaseAReady;
-    return ProgressiveReadiness::Bootstrap;
-}
-
-bool ServerBase::methodIsReadyForProgressiveMode(QStringView method, ProgressiveReadiness *requiredOut) const
-{
-    const auto required = requiredReadinessForMethod(method);
-    if (requiredOut)
-        *requiredOut = required;
-
-    const auto current = currentProgressiveReadiness();
-    return int(current) >= int(required);
-}
-
-ServerBase::ProgressiveReadiness ServerBase::requiredReadinessForMethod(QStringView method) const
-{
-    using PR = ProgressiveReadiness;
-    if (method.startsWith(u"server."))
-        return PR::Bootstrap;
-
-    // Phase C wallet-correctness methods.
-    if (method == u"blockchain.scripthash.get_balance"
-        || method == u"blockchain.scripthash.listunspent"
-        || method == u"blockchain.address.get_balance"
-        || method == u"blockchain.address.listunspent"
-        || method == u"blockchain.utxo.get_info"
-        || method.startsWith(u"blockchain.rpa.")
-        || method.startsWith(u"blockchain.reusable.")) {
-        return PR::PhaseCReady;
-    }
-
-    // Phase B history/status/subscription methods.
-    if (method == u"blockchain.scripthash.get_history"
-        || method == u"blockchain.scripthash.get_status"
-        || method == u"blockchain.scripthash.subscribe"
-        || method == u"blockchain.scripthash.unsubscribe"
-        || method == u"blockchain.address.get_history"
-        || method == u"blockchain.address.get_status"
-        || method == u"blockchain.address.subscribe"
-        || method == u"blockchain.address.unsubscribe"
-        || method == u"blockchain.address.get_first_use"
-        || method == u"blockchain.scripthash.get_first_use"
-        || method == u"blockchain.scripthash.get_mempool"
-        || method == u"blockchain.address.get_mempool") {
-        return PR::PhaseBReady;
-    }
-
-    // Phase A methods (default for remaining query-capable RPCs).
-    return PR::PhaseAReady;
-}
-
-QString ServerBase::buildMethodNotReadyMessage(QStringView method, const ProgressiveReadiness current,
-                                               const ProgressiveReadiness required) const
-{
-    const QString requiredStr = progressiveReadinessToString(required);
-    const QVariantMap payload{
-        { "code", "METHOD_NOT_READY" },
-        { "message", QString("Method requires %1").arg(requiredStr) },
-        { "data", QVariantMap{
-            { "method", method.toString() },
-            { "current_readiness", progressiveReadinessToString(current) },
-            { "required_readiness", requiredStr },
-        }},
-    };
-    return QString::fromUtf8(QJsonDocument::fromVariant(payload).toJson(QJsonDocument::Compact));
-}
-
 // this must be called in the thread context of this thread
 QVariant ServerBase::stats() const
 {
@@ -531,25 +444,6 @@ QVariant ServerBase::stats() const
         clientList.push_back(QVariantMap({{name, map}}));
     }
     m["clients"] = clientList;
-    if (shouldApplyProgressiveReadinessGate()) {
-        QVariantMap requiredByMethod;
-        auto methodNames = methods.keys();
-        std::sort(methodNames.begin(), methodNames.end());
-        for (const auto &methodName : methodNames) {
-            requiredByMethod.insert(methodName, progressiveReadinessToString(requiredReadinessForMethod(methodName)));
-        }
-        const auto [tipHeight, tipHash] = storage->latestTip();
-        (void)tipHash;
-        const auto current = currentProgressiveReadiness();
-        m["progressiveReadiness"] = QVariantMap{
-            { "mode", options->progressiveBootModeString() },
-            { "current", progressiveReadinessToString(current) },
-            { "phase", progressiveReadinessToString(current) },
-            { "phase_tip_height", tipHeight >= 0 ? QVariant(tipHeight) : QVariant() },
-            { "fully_indexed_height", current == ProgressiveReadiness::PhaseCReady && tipHeight >= 0 ? QVariant(tipHeight) : QVariant() },
-            { "required_by_method", std::move(requiredByMethod) },
-        };
-    }
     return QVariantMap{{prettyName(), m}};
 }
 
@@ -803,17 +697,8 @@ void ServerBase::onMessage(IdMixin::Id clientId, RPC::BatchId batchId, const RPC
         if (!member)
             Error() << "Unknown method: \"" << m.method << "\". This shouldn't happen. FIXME! Json: " << m.toJsonUtf8();
         else {
-            if (shouldApplyProgressiveReadinessGate()
-                && options->progressiveBootMode == Options::ProgressiveBootMode::Progressive) {
-                ProgressiveReadiness required{};
-                const auto current = currentProgressiveReadiness();
-                if (!methodIsReadyForProgressiveMode(QStringView{m.method}, &required)) {
-                    emit c->sendError(false, RPC::ErrorCodes::Code_App_MethodNotReady,
-                                      buildMethodNotReadyMessage(QStringView{m.method}, current, required),
-                                      batchId, m.id);
-                    return;
-                }
-            }
+            // Early-serving abandoned: the server doesn't bind until PHASE_C_READY, so method-readiness
+            // gating (which used to return METHOD_NOT_READY during A/B) is no longer needed.
             // indicate a good request, accepted request
             ++c->info.nRequestsRcv;
             try {
