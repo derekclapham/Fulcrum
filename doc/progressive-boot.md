@@ -193,14 +193,27 @@ Fulcrum couldn't fire `dumptxoutset`. Common causes:
 ### "FAST_SYNC_IN_PROGRESS marker is still set after 1 auto-wipe retry attempt(s)"
 
 Two crashes in a row. The log above this line contains the root cause for
-the second crash — fix that first, then:
+the second crash — fix that first, then wipe **both** the DB subdir and the
+retry sidecar:
 
 ```bash
-rm -rf /path/to/datadir
-rm -f  /path/to/datadir/.fast_sync_retry_count
+rm -rf /path/to/datadir/fulc2_db
+rm -rf /path/to/datadir/phase_a_segments
+rm -f  /path/to/datadir/phase_a_manifest.json \
+       /path/to/datadir/phase_b_manifest.json \
+       /path/to/datadir/phase_c_manifest.json
+rm -f  /path/to/datadir/.fast_sync_retry_count   # IMPORTANT: or next crash fatal-exits immediately
 ```
 
-…and restart. Or switch to strict mode to bypass fast-sync entirely.
+> **Gotcha**: if you wipe only `fulc2_db/` (thinking "that's the DB") and
+> leave the `.fast_sync_retry_count` sidecar in place, the next
+> progressive boot will fatal-exit on the first crash because the stale
+> retry count is already at 1. Always remove the sidecar alongside any
+> manual wipe.
+
+Or switch to strict mode to bypass fast-sync entirely — strict mode
+wipes the sidecar itself on boot when it detects a stale
+`FAST_SYNC_IN_PROGRESS` marker.
 
 ### RPC port refuses connections
 
