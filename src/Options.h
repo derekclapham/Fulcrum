@@ -422,6 +422,17 @@ public:
     }
     int fastsyncDumpTimeoutSecs = defaultFastsyncDumpTimeoutSecs;
 
+    // config: fastsync_dump_dir
+    // Override directory for the auto-dump UTXO snapshot file. When empty (the default), auto-dump
+    // writes to `{datadir}/fastsync/`. Set this when Fulcrum's datadir is not writable by bitcoind
+    // (typical in cross-container docker deployments) — point it at a path that BOTH Fulcrum and
+    // bitcoind can see and write to (e.g. a shared docker volume mount).
+    //
+    // The directory must exist (or be creatable by Fulcrum's process) AND bitcoind must be able to
+    // write files within it at the SAME absolute path. Relative paths are resolved against
+    // Fulcrum's CWD at startup.
+    QString fastsyncDumpDir;
+
     // config: phase_a_shards
     // Number of shard files for Phase A capture.
     // 0 = auto (derive from effective worker thread count, capped internally).

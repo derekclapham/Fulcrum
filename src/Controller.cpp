@@ -2287,10 +2287,14 @@ bool Controller::beginAutoDumpForFastPipeline(const QString &trigger)
         return false;
     }
 
-    // Pick the destination. {datadir}/fastsync/utxo.dat — kept under Fulcrum's datadir so operator
-    // cleanup is a single rm -rf. We use a `.partial` suffix during the write and rename on
-    // success, matching the atomic-write pattern used by Phase A/B manifests.
-    const QString fastsyncDir = options->datadir + QDir::separator() + QStringLiteral("fastsync");
+    // Pick the destination. Default is {datadir}/fastsync — kept under Fulcrum's datadir so
+    // operator cleanup is a single rm -rf. If fastsync_dump_dir is set (typical in cross-container
+    // docker setups where bitcoind can't see Fulcrum's datadir), use that directory instead. We
+    // use a `.partial` suffix during the write and rename on success, matching the atomic-write
+    // pattern used by Phase A/B manifests.
+    const QString fastsyncDir = options->fastsyncDumpDir.isEmpty()
+                                    ? (options->datadir + QDir::separator() + QStringLiteral("fastsync"))
+                                    : options->fastsyncDumpDir;
     const QString partialPath = fastsyncDir + QDir::separator() + QStringLiteral("utxo.dat.partial");
     const QString finalPath   = fastsyncDir + QDir::separator() + QStringLiteral("utxo.dat");
 

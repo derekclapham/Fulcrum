@@ -1760,6 +1760,14 @@ void App::parseArgs()
         Util::AsyncOnObject(this, [n] { DebugM("config: fastsync_dump_timeout_secs = ", n); });
     }
 
+    // conf: fastsync_dump_dir
+    if (conf.hasValue("fastsync_dump_dir")) {
+        options->fastsyncDumpDir = conf.value("fastsync_dump_dir").trimmed();
+        Util::AsyncOnObject(this, [p = options->fastsyncDumpDir] {
+            DebugM("config: fastsync_dump_dir = ", p);
+        });
+    }
+
     // conf: phase_a_shards
     if (conf.hasValue("phase_a_shards")) {
         bool ok{};
