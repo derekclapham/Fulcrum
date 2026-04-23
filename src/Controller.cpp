@@ -4697,7 +4697,11 @@ struct Controller::StateMachine
         return stateStrings[idx];
     }
 
-    static constexpr unsigned progressIntervalBlocks = 1000;
+    /// Number of blocks between progress-ping log lines. Initialised from
+    /// Options::logProgressInterval on StateMachine construction (see Controller::process). A
+    /// value of 0 disables pings entirely; that case is special-cased to avoid modulo-by-zero
+    /// in process_PrintProgress. Runtime-configurable via `log_progress_interval` config key.
+    unsigned progressIntervalBlocks = Options::defaultLogProgressInterval;
     size_t nProgBlocks = 0, nProgIOs = 0, nProgTx = 0, nProgSH = 0;
     uint64_t nProgBytes = 0;
     double lastProgTs = 0., startedTs = 0.;
@@ -4821,8 +4825,9 @@ void Controller::onPhaseAFastCaptureComplete(const bool ok, const unsigned heigh
         phaseAAdaptiveExtraThrottleMsec.store(0u, std::memory_order_relaxed);
     }
 
-    process_PrintProgress(QStringLiteral("Captured"), height, nTx, nIns, nOuts, nSH, rawBlockSizeBytes, false,
-                          std::nullopt, blockTimeUnix);
+    // [A-BlockCapture]: sharded Phase A fast-capture path. See enhancements/03 for tag spec.
+    process_PrintProgress(QStringLiteral("[A-BlockCapture]"), height, nTx, nIns, nOuts, nSH,
+                          rawBlockSizeBytes, false, std::nullopt, blockTimeUnix);
 
     const auto idx = size_t(height - fc.baseHeight);
     if (!fc.seen[idx]) {
@@ -5112,6 +5117,9 @@ void Controller::process(bool beSilentIfUpToDate)
     if (!sm) {
         std::lock_guard g(smLock);
         sm = std::make_unique<StateMachine>();
+        // Pull the per-progress-ping interval from config. Default matches the historical
+        // hardcoded 1000; 0 disables pings entirely (guarded in process_PrintProgress).
+        sm->progressIntervalBlocks = options->logProgressInterval;
     }
     using State = StateMachine::State;
     if (sm->state == State::Begin) {
@@ -5671,7 +5679,8 @@ void Controller::process_PrintProgress(const QString &verb, unsigned height, siz
     sm->nProgIOs += nIns + nOuts;
     sm->nProgSH += nSH;
     sm->nProgBytes += rawBlockSizeBytes;
-    if (height && !(height % sm->progressIntervalBlocks)) [[unlikely]] {
+    // progressIntervalBlocks=0 disables pings entirely; guard the modulo op against zero.
+    if (sm->progressIntervalBlocks > 0u && height && !(height % sm->progressIntervalBlocks)) [[unlikely]] {
         static const QString bytesUnitString = QStringLiteral("B");
         static const auto formatRate = [](double rate, QString thing, bool addComma = true) {
             QString unit = QStringLiteral("sec");
@@ -5751,9 +5760,13 @@ void Controller::process_DownloadingBlocks()
             if (!process_VerifyAndAddBlock(ppb))
                 return;
 
-            const QString verb = shouldUseProgressivePhaseAFastPath() ? QStringLiteral("Captured")
-                                                                       : QStringLiteral("Processed");
-            process_PrintProgress(verb, ppb->height, ppb->txInfos.size(), ppb->inputs.size(),
+            // Tag the progress ping per phase so operators can grep by phase:
+            //   [A-BlockCapture] = progressive Phase A sharded capture is active
+            //   [C-Strict]       = traditional Phase C sequential replay
+            // See enhancements/03-phase-logging-and-naming.md.
+            const QString tag = shouldUseProgressivePhaseAFastPath() ? QStringLiteral("[A-BlockCapture]")
+                                                                     : QStringLiteral("[C-Strict]");
+            process_PrintProgress(tag, ppb->height, ppb->txInfos.size(), ppb->inputs.size(),
                                   ppb->outputs.size(), ppb->hashXAggregated.size(), ppb->sizeBytes, false,
                                   std::nullopt, quint32(ppb->header.nTime));
             ++ct;
@@ -5812,7 +5825,9 @@ void Controller::process_DownloadingBlocks()
             }
             const double pctOverride = std::min(100.0, ((romd->height - sm->startheight + 1u) * 1e2)
                                                        / std::max(1u, (sm->endHeight - sm->startheight + 1u)));
-            process_PrintProgress(QStringLiteral("RPA indexed"), romd->height, romd->nTxsIndexed, romd->nInsIndexed,
+            // [A-RpaIndex]: RPA (reverse-prefix-address) index build — a Phase-A-adjacent
+            // indexing step rather than a sub-step of Phase C, hence the A-prefix.
+            process_PrintProgress(QStringLiteral("[A-RpaIndex]"), romd->height, romd->nTxsIndexed, romd->nInsIndexed,
                                   0u, 0u, romd->rawBlockSizeBytes, true, pctOverride);
             ++ct;
         } else {

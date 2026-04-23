@@ -1768,6 +1768,20 @@ void App::parseArgs()
         });
     }
 
+    // conf: log_progress_interval
+    if (conf.hasValue("log_progress_interval")) {
+        bool ok = false;
+        const unsigned n = conf.value("log_progress_interval").toUInt(&ok);
+        if (!ok || !Options::isLogProgressIntervalInRange(n))
+            throw BadArgs(QString("log_progress_interval: bad value \"%1\" "
+                                  "(expected 0 for disabled, or %2..%3)")
+                          .arg(conf.value("log_progress_interval"))
+                          .arg(Options::logProgressIntervalMin)
+                          .arg(Options::logProgressIntervalMax));
+        options->logProgressInterval = n;
+        Util::AsyncOnObject(this, [n] { DebugM("config: log_progress_interval = ", n); });
+    }
+
     // conf: phase_a_shards
     if (conf.hasValue("phase_a_shards")) {
         bool ok{};

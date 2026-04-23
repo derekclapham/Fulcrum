@@ -433,6 +433,26 @@ public:
     // Fulcrum's CWD at startup.
     QString fastsyncDumpDir;
 
+    // config: log_progress_interval
+    // Number of blocks between progress-ping log lines during long replay / capture / index
+    // phases ([A-BlockCapture], [B-TxhashIndex], [C-Strict], [C-HistoryIndexBuild],
+    // [C-TipCatchup]). For UTXO-iterating phases ([C-UtxoBulkLoad]) the effective cadence is
+    // `log_progress_interval * 10000` UTXOs, approximating "one ping per 1000 blocks" on
+    // mainnet where blocks average ~100 UTXO deltas.
+    //
+    // Default: 1000. Set to 0 to disable all per-block-cadence progress pings (phase start /
+    // end banners still fire regardless).
+    //
+    // See enhancements/03-phase-logging-and-naming.md.
+    static constexpr unsigned defaultLogProgressInterval = 1000,
+                              logProgressIntervalMin = 100,
+                              logProgressIntervalMax = 1'000'000;
+    /// Allow 0 explicitly (disables pings) OR a value in [min, max].
+    static constexpr bool isLogProgressIntervalInRange(unsigned n) {
+        return n == 0 || (n >= logProgressIntervalMin && n <= logProgressIntervalMax);
+    }
+    unsigned logProgressInterval = defaultLogProgressInterval;
+
     // config: phase_a_shards
     // Number of shard files for Phase A capture.
     // 0 = auto (derive from effective worker thread count, capped internally).
