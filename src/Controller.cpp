@@ -2108,21 +2108,37 @@ bool Controller::runPhaseCFastPipeline(const QString &trigger)
 
     Log() << "Phase C fast-sync start trigger: " << trigger;
 
-    // Prerequisite: snapshot path must be configured and readable. The path may point at either:
-    //   (a) A regular file produced ahead-of-time by `bitcoin-cli dumptxoutset /path latest`, or
-    //   (b) A named pipe (FIFO) created by the operator with `mkfifo`, with bitcoind started
-    //       against it concurrently. The reader blocks on FIFO reads cooperatively with the writer.
+    // Resolve snapshot source. Three mutually-exclusive branches:
     //
-    // Automatic FIFO creation + dumptxoutset RPC trigger is planned as a follow-up — see
-    // enhancements/01-snapshot-fast-sync-spec.md §FAST-C.1. For now, operators pre-arrange the
-    // source and point Fulcrum at it.
-    if (options->fastsyncSnapshotPath.isEmpty()) {
-        Log() << "Phase C fast-sync: no fastsync_snapshot_path configured; unable to proceed.";
-        return false;
+    //   1. Operator-provided path (fastsync_snapshot_path set) — regular file produced via
+    //      `bitcoin-cli dumptxoutset /path latest` or a FIFO that the operator has wired up with a
+    //      concurrent bitcoind writer. Simplest case, no RPC orchestration needed.
+    //
+    //   2. Auto-dump (fastsync_auto_dump=true, the default) — Fulcrum itself picks a path under
+    //      {datadir}/fastsync/ and drives the `dumptxoutset` RPC. On success we continue with the
+    //      freshly-written file. On failure (cross-host filesystem mismatch, bitcoind too old, RPC
+    //      transport drop) we fail LOUD with an actionable message and exit — no silent degradation.
+    //
+    //   3. Neither — nothing to do; fall back to traditional Phase C.
+    //
+    // See enhancements/01-snapshot-fast-sync-spec.md §FAST-C.1 and the "Auto RPC trigger" open item
+    // for the design rationale behind branch 2.
+    if (!options->fastsyncSnapshotPath.isEmpty()) {
+        return runPhaseCFastPipelineWithPath(options->fastsyncSnapshotPath, trigger);
     }
-    QFile snapshotFile(options->fastsyncSnapshotPath);
+    if (options->fastsyncAutoDump) {
+        return beginAutoDumpForFastPipeline(trigger);
+    }
+    Log() << "Phase C fast-sync: no fastsync_snapshot_path configured and fastsync_auto_dump is "
+             "disabled; unable to proceed.";
+    return false;
+}
+
+bool Controller::runPhaseCFastPipelineWithPath(const QString &snapshotPath, const QString &trigger)
+{
+    QFile snapshotFile(snapshotPath);
     if (!snapshotFile.exists()) {
-        Warning() << "Phase C fast-sync: snapshot path does not exist: " << options->fastsyncSnapshotPath;
+        Warning() << "Phase C fast-sync: snapshot path does not exist: " << snapshotPath;
         return false;
     }
     if (!snapshotFile.open(QIODevice::ReadOnly)) {
@@ -2174,7 +2190,7 @@ bool Controller::runPhaseCFastPipeline(const QString &trigger)
     // recomputing it. Reset smokeMode/snapshotHeight; they'll be set below.
     fastSyncState = FastSyncState{};
     fastSyncState.trigger = trigger;
-    fastSyncState.snapshotPath = options->fastsyncSnapshotPath;
+    fastSyncState.snapshotPath = snapshotPath;
     fastSyncState.snapshotBaseBlockHash = hdr.baseBlockHash;
 
     // ---- Branch A: operator override via fastsync_smoke_end_height ----
@@ -2244,6 +2260,150 @@ bool Controller::runPhaseCFastPipeline(const QString &trigger)
 
     // Async path: the getblockheader callback launches the builder, whose `finished` signal
     // calls onFastC3Finished. Caller must NOT fall back synchronously.
+    return true;
+}
+
+bool Controller::beginAutoDumpForFastPipeline(const QString &trigger)
+{
+    // Contract for this path (see enhancements/01-snapshot-fast-sync-spec.md §FAST-C.1 "Auto RPC
+    // trigger"): Fulcrum orchestrates `dumptxoutset` itself so operators get "install Fulcrum, it
+    // works" behaviour without pre-staging a snapshot file.
+    //
+    // Precondition: bitcoind must be able to write the chosen path on its OWN filesystem. In
+    // co-located deployments (same host, or a shared docker volume) this is implicit. In cross-
+    // host deployments where no shared filesystem exists, the RPC fails with "Couldn't open file"
+    // and we surface that as a fatal, actionable error — never silently fall back. The operator
+    // decides whether to fix the deployment (share a volume) or set fastsync_auto_dump=false and
+    // pre-arrange a snapshot manually.
+    //
+    // Version gate: `dumptxoutset` with a `type` arg ("latest"/"rollback"/"<hash>") landed in
+    // Bitcoin Core v25. FAST-C.3's Option δ (`getblock verbosity=3`) already needs v25+, so this
+    // path's floor matches the rest of progressive-fast and we don't introduce a new requirement.
+    // If bitcoind is older, the RPC returns an "Unknown named parameter" or "No such mempool or
+    // blockchain transaction" style error and we fail loud.
+
+    if (!bitcoindmgr) {
+        Warning() << "Phase C fast-sync: no BitcoinDMgr available for auto-dump; cannot proceed.";
+        return false;
+    }
+
+    // Pick the destination. {datadir}/fastsync/utxo.dat — kept under Fulcrum's datadir so operator
+    // cleanup is a single rm -rf. We use a `.partial` suffix during the write and rename on
+    // success, matching the atomic-write pattern used by Phase A/B manifests.
+    const QString fastsyncDir = options->datadir + QDir::separator() + QStringLiteral("fastsync");
+    const QString partialPath = fastsyncDir + QDir::separator() + QStringLiteral("utxo.dat.partial");
+    const QString finalPath   = fastsyncDir + QDir::separator() + QStringLiteral("utxo.dat");
+
+    if (QDir dir; !dir.mkpath(fastsyncDir)) {
+        Warning() << "Phase C fast-sync: cannot create auto-dump directory: " << fastsyncDir;
+        return false;
+    }
+
+    // Crash-recovery cleanup: a prior run may have left a .partial from an interrupted RPC. It's
+    // unusable (bitcoind's dumptxoutset is all-or-nothing) and would collide with our write. We
+    // also remove any stale utxo.dat — the crash-recovery precondition in runPhaseCFastPipeline
+    // (checked before we got here) already forced a datadir wipe if the DB was mid-sync, so any
+    // leftover utxo.dat here is from a prior SUCCESSFUL sync that we'd just be overwriting anyway.
+    if (QFile::exists(partialPath) && !QFile::remove(partialPath)) {
+        Warning() << "Phase C fast-sync: cannot remove stale auto-dump partial: " << partialPath;
+        return false;
+    }
+    if (QFile::exists(finalPath) && !QFile::remove(finalPath)) {
+        Warning() << "Phase C fast-sync: cannot remove stale auto-dump snapshot: " << finalPath;
+        return false;
+    }
+
+    const QString absPartial = QFileInfo(partialPath).absoluteFilePath();
+    const int timeoutMs = options->fastsyncDumpTimeoutSecs * 1000;
+
+    Log() << "Phase C fast-sync: auto-dump — asking bitcoind to write UTXO snapshot to "
+          << absPartial << " (timeout " << options->fastsyncDumpTimeoutSecs << "s). This typically "
+             "takes 15–45 minutes on mainnet.";
+
+    // Suppress stale-connection reconnect while the long silent RPC is in flight. The dumptxoutset
+    // call holds one client in the BitcoinDMgr pool for its entire duration; pings + other RPCs
+    // continue on the remaining clients. See BitcoinD::do_ping isStale() logic: reconnect is
+    // skipped when inBlockDownload=true.
+    emit downloadingBlocks(true);
+
+    auto onDumpResult = [this, trigger, partialPath, finalPath, absPartial](const RPC::Message &resp) {
+        emit downloadingBlocks(false);
+
+        // dumptxoutset returns { coins_written, base_hash, base_height, path, txoutset_hash, nchaintx }
+        // (field names vary slightly across Core versions). We validate the few fields we care about.
+        const QVariantMap m = resp.result().toMap();
+        const qulonglong coinsWritten = m.value(QStringLiteral("coins_written")).toULongLong();
+        const QString baseHash = m.value(QStringLiteral("base_hash")).toString();
+        const QString writtenPath = m.value(QStringLiteral("path")).toString();
+        Log() << "Phase C fast-sync: auto-dump complete — coins_written=" << coinsWritten
+              << " base_hash=" << baseHash << " path=" << writtenPath;
+
+        if (!QFile::exists(partialPath)) {
+            Warning() << "Phase C fast-sync: auto-dump RPC reported success but file "
+                      << partialPath << " does not exist. Aborting.";
+            QFile::remove(partialPath);
+            return;
+        }
+
+        // Atomic rename — POSIX rename(2) is atomic on the same filesystem, so a crash here leaves
+        // either the .partial (cleaned on next boot) or the final file (usable). QFile::rename
+        // wraps rename(2) on POSIX.
+        if (QFile::exists(finalPath)) QFile::remove(finalPath);
+        if (!QFile::rename(partialPath, finalPath)) {
+            Warning() << "Phase C fast-sync: cannot rename " << partialPath << " to " << finalPath
+                      << "; aborting.";
+            return;
+        }
+
+        // Continue the pipeline with the freshly-written snapshot.
+        if (!runPhaseCFastPipelineWithPath(finalPath, trigger)) {
+            Warning() << "Phase C fast-sync: auto-dump produced a snapshot at " << finalPath
+                      << " but the pipeline refused to continue. Falling back to traditional Phase C.";
+            runPhaseCProgressivePipeline(trigger);
+        }
+    };
+
+    // NOTE on Fatal() control flow: Fatal's destructor schedules qApp->quit() via
+    // QTimer::singleShot(0, ...). The callback returns normally here; Fulcrum exits on the next
+    // event-loop tick. We do not need to unwind fastSyncState etc. because we haven't seeded it
+    // yet on this path (that's done inside runPhaseCFastPipelineWithPath, which we never reach on
+    // the failure branches).
+    auto onDumpError = [this, absPartial](const RPC::Message &resp) {
+        emit downloadingBlocks(false);
+        const QString errMsg = resp.errorMessage();
+        // The two most common failure modes and the exact fix-it the operator needs.
+        Fatal() << "Phase C fast-sync: auto-dump FAILED. bitcoind refused `dumptxoutset " << absPartial
+                << " latest` with: \"" << errMsg << "\".\n"
+                << "  This typically means one of:\n"
+                << "    * bitcoind cannot see the path " << absPartial << " on its own filesystem.\n"
+                << "      If bitcoind runs in a separate container/host from Fulcrum, share the\n"
+                << "      volume that contains " << options->datadir << " with bitcoind, or set\n"
+                << "      fastsync_auto_dump=false and pre-arrange a snapshot file manually via\n"
+                << "      `bitcoin-cli dumptxoutset /path/to/shared/utxo.dat latest` and point\n"
+                << "      fastsync_snapshot_path at it.\n"
+                << "    * bitcoind is older than v25 - progressive-fast needs v25+ for dumptxoutset\n"
+                << "      with `type` arg and for the FAST-C.3 `getblock verbosity=3` path. Upgrade\n"
+                << "      bitcoind, or set progressive_boot_mode to a non-fast value.\n"
+                << "  Refusing to silently fall back to traditional Phase C - that would hide this\n"
+                << "  setup error under a 20-hour sync.";
+    };
+
+    auto onDumpFail = [this, absPartial](const RPC::Message::Id &, const QString &msg) {
+        emit downloadingBlocks(false);
+        Fatal() << "Phase C fast-sync: auto-dump RPC transport failure while writing " << absPartial
+                << ": " << msg << ". This means bitcoind disconnected or Fulcrum's "
+                   "configured fastsync_dump_timeout_secs (" << options->fastsyncDumpTimeoutSecs
+                << "s) elapsed before the dump finished.\n"
+                << "  Check bitcoind's logs for a crash or shutdown. If bitcoind is healthy but\n"
+                << "  the dump genuinely needs longer (very slow disk, huge UTXO set), raise\n"
+                << "  fastsync_dump_timeout_secs. Refusing to silently fall back to traditional\n"
+                << "  Phase C.";
+    };
+
+    bitcoindmgr->submitRequest(this, IdMixin::newId(), QStringLiteral("dumptxoutset"),
+                               QVariantList{absPartial, QStringLiteral("latest")},
+                               onDumpResult, onDumpError, onDumpFail, timeoutMs);
+
     return true;
 }
 

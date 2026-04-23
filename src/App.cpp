@@ -1735,6 +1735,31 @@ void App::parseArgs()
         Util::AsyncOnObject(this, [n] { DebugM("config: fastsync_smoke_end_height = ", n); });
     }
 
+    // conf: fastsync_auto_dump
+    if (conf.hasValue("fastsync_auto_dump")) {
+        bool ok = false;
+        const bool v = conf.boolValue("fastsync_auto_dump", true, &ok);
+        if (!ok)
+            throw BadArgs(QString("fastsync_auto_dump: bad value \"%1\" (expected boolean)")
+                          .arg(conf.value("fastsync_auto_dump")));
+        options->fastsyncAutoDump = v;
+        Util::AsyncOnObject(this, [v] { DebugM("config: fastsync_auto_dump = ", v); });
+    }
+
+    // conf: fastsync_dump_timeout_secs
+    if (conf.hasValue("fastsync_dump_timeout_secs")) {
+        bool ok = false;
+        const int n = conf.intValue("fastsync_dump_timeout_secs",
+                                    Options::defaultFastsyncDumpTimeoutSecs, &ok);
+        if (!ok || !Options::isFastsyncDumpTimeoutSecsInRange(n))
+            throw BadArgs(QString("fastsync_dump_timeout_secs: bad value \"%1\" (expected %2..%3 seconds)")
+                          .arg(conf.value("fastsync_dump_timeout_secs"))
+                          .arg(Options::fastsyncDumpTimeoutSecsMin)
+                          .arg(Options::fastsyncDumpTimeoutSecsMax));
+        options->fastsyncDumpTimeoutSecs = n;
+        Util::AsyncOnObject(this, [n] { DebugM("config: fastsync_dump_timeout_secs = ", n); });
+    }
+
     // conf: phase_a_shards
     if (conf.hasValue("phase_a_shards")) {
         bool ok{};

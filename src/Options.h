@@ -392,6 +392,36 @@ public:
     // This option will be removed once FAST-C.2/5/6 land and the full pipeline is operator-ready.
     quint32 fastsyncSmokeEndHeight = 0;
 
+    // config: fastsync_auto_dump
+    // When true AND fastsync_snapshot_path is empty, ProgressiveFast boot mode drives the
+    // `dumptxoutset` RPC itself: Fulcrum picks a target path under {datadir}/fastsync/, asks
+    // bitcoind to write the snapshot there, then proceeds with the normal fast-sync pipeline.
+    // This gives operators a "just install Fulcrum and it works" flow without the two-terminal
+    // pre-arrange-snapshot dance.
+    //
+    // Precondition: bitcoind must be able to write to the chosen path on its own filesystem.
+    // In co-located deployments (same host / shared volume) this is automatic; in cross-host
+    // deployments (bitcoind in a separate container with no shared volume) the RPC fails with
+    // "Couldn't open file" and Fulcrum surfaces a fatal error with a clear fix-it hint. There
+    // is no silent degradation — auto-dump either works or tells the operator exactly why it
+    // can't.
+    //
+    // Set false (or set fastsync_snapshot_path explicitly) if you want to stage the snapshot
+    // yourself (e.g. via `bitcoin-cli dumptxoutset` into a shared volume or a FIFO).
+    bool fastsyncAutoDump = true;
+
+    // config: fastsync_dump_timeout_secs
+    // Per-request timeout (seconds) for the orchestrated `dumptxoutset` RPC when fastsync_auto_dump
+    // is active. Default 2h; mainnet dumptxoutset typically takes 15–45 min depending on disk speed
+    // and UTXO set size. This goes into BitcoinDMgr::submitRequest's `timeout` parameter so the
+    // logical timeout honors long silences on the RPC connection.
+    static constexpr int defaultFastsyncDumpTimeoutSecs = 7200, fastsyncDumpTimeoutSecsMin = 60,
+                         fastsyncDumpTimeoutSecsMax = 86400;
+    static constexpr bool isFastsyncDumpTimeoutSecsInRange(int n) {
+        return n >= fastsyncDumpTimeoutSecsMin && n <= fastsyncDumpTimeoutSecsMax;
+    }
+    int fastsyncDumpTimeoutSecs = defaultFastsyncDumpTimeoutSecs;
+
     // config: phase_a_shards
     // Number of shard files for Phase A capture.
     // 0 = auto (derive from effective worker thread count, capped internally).

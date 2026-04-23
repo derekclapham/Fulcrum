@@ -352,6 +352,22 @@ private:
     /// case the caller falls back synchronously.
     bool runPhaseCFastPipeline(const QString &trigger);
 
+    /// Does the path-using work of runPhaseCFastPipeline: opens the snapshot, validates its header,
+    /// seeds fastSyncState, and launches FAST-C.3 (either via the smoke-override branch or via
+    /// getblockheader-resolved branch). Factored out so both the explicit-path entry and the
+    /// auto-dump RPC success callback share the same continuation. Returns true if an async task
+    /// was launched; false if the caller must fall back synchronously.
+    bool runPhaseCFastPipelineWithPath(const QString &snapshotPath, const QString &trigger);
+
+    /// Drives the `dumptxoutset` RPC on behalf of the operator when fastsync_auto_dump=true and no
+    /// explicit fastsync_snapshot_path was configured. Picks a path under {datadir}/fastsync/,
+    /// clears any stale leftover, fires the RPC with the configured timeout, and on success invokes
+    /// runPhaseCFastPipelineWithPath to continue. On failure (cross-host path, bitcoind version,
+    /// transport) surfaces a fatal, actionable error and returns false synchronously — never
+    /// silently degrades to traditional Phase C. Returns true if the RPC is in flight (caller must
+    /// NOT fall back synchronously).
+    bool beginAutoDumpForFastPipeline(const QString &trigger);
+
     /// Completion handler wired to `FastHistoryIndexBuilder::finished`. Logs the outcome, tears
     /// down the builder, and triggers a fallback to traditional Phase C if appropriate.
     void onFastC3Finished(bool ok, const QString &message, const QString &trigger);
