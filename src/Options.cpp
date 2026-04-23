@@ -253,10 +253,8 @@ QString Options::progressiveBootModeString() const
     switch (progressiveBootMode) {
     case ProgressiveBootMode::Progressive: return "progressive";
     case ProgressiveBootMode::Strict: return "strict";
-    case ProgressiveBootMode::Dual: return "dual";
-    case ProgressiveBootMode::ProgressiveFast: return "progressive-fast";
     }
-    return "strict"; // not reached; suppress compiler warnings
+    return "progressive"; // not reached; suppress compiler warnings
 }
 
 QString Options::logTimestampModeString() const

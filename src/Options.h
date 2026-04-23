@@ -343,35 +343,37 @@ public:
     bool upnp = defaultUpnp;
 
     // config: progressive_boot_mode
-    // NOTE: initial scaffolding for progressive pipeline orchestration.
     //
-    // Mode semantics:
-    //   - Progressive: phased pipeline (A → B → C). Phase C is sequential replay.
-    //   - Strict: legacy behaviour, full sequential indexing from genesis.
-    //   - Dual: intended for side-by-side validation during testing.
-    //   - ProgressiveFast: phased pipeline that replaces Phase C sequential replay with a
-    //     snapshot-driven bulk load (see enhancements/01-snapshot-fast-sync-spec.md). Ingests
-    //     Bitcoin Core's native `dumptxoutset` format directly from the path named by
-    //     `fastsync_snapshot_path` (may be a regular file or a FIFO). Falls back to Progressive
-    //     if the snapshot is missing or invalid.
+    // Binary boot-mode option.
+    //
+    //   - Progressive (default): phased pipeline A → B → C with snapshot-driven Phase C
+    //     (see enhancements/01-snapshot-fast-sync-spec.md). Phase A captures headers + txhash
+    //     runs append-only; Phase B ingests the txhash index; Phase C drives bitcoind's
+    //     `dumptxoutset` RPC, bulk-loads the UTXO set, and builds spend-state indexes. This is
+    //     the supported fast-boot path and requires bitcoind v25+.
+    //   - Strict: legacy behaviour — full sequential block-by-block replay from genesis. Slow
+    //     but dependency-free; does not require `dumptxoutset`.
+    //
+    // Historical names `progressive-fast` and `dual` were removed. `progressive-fast` was
+    // renamed to `progressive`; `dual` was removed entirely.
     enum class ProgressiveBootMode : uint8_t {
         Progressive = 0,
         Strict,
-        Dual,
-        ProgressiveFast,
     };
-    static constexpr ProgressiveBootMode defaultProgressiveBootMode = ProgressiveBootMode::Strict;
+    static constexpr ProgressiveBootMode defaultProgressiveBootMode = ProgressiveBootMode::Progressive;
     ProgressiveBootMode progressiveBootMode = defaultProgressiveBootMode;
     QString progressiveBootModeString() const;
 
     // config: fastsync_snapshot_path
-    // Optional: absolute path from which ProgressiveFast boot mode should read a UTXO snapshot
+    // Optional: absolute path from which Progressive boot mode should read a UTXO snapshot
     // in Bitcoin Core's native `dumptxoutset` format (v2). The path may be either:
     //   - A regular file produced by `bitcoin-cli dumptxoutset /path latest`, or
     //   - A named pipe (FIFO) that bitcoind is writing to concurrently (shared volume with the
     //     Fulcrum container). This streams the UTXO set through kernel pipe buffers — no disk
     //     copy.
-    // If empty, ProgressiveFast falls back to traditional Phase C replay.
+    // If empty AND `fastsync_auto_dump = false`, Phase C cannot start in Progressive mode and
+    // Fulcrum surfaces an operator-facing error. Use `fastsync_auto_dump = true` for the
+    // automatic Stage 2 path (Fulcrum fires the RPC itself).
     QString fastsyncSnapshotPath;
 
     // config: fastsync_shist_workers
@@ -392,7 +394,7 @@ public:
     unsigned fastsyncShistWorkers = defaultFastsyncShistWorkers;
 
     // config: fastsync_smoke_end_height
-    // EXPERIMENTAL / debug: when > 0, ProgressiveFast boot mode will run FAST-C.3 (history-index
+    // EXPERIMENTAL / debug: when > 0, Progressive boot mode will run FAST-C.3 (history-index
     // build) for heights [0, fastsync_smoke_end_height] against bitcoind's `getblock v=3` RPC, then
     // stop and fall back to traditional Phase C replay for everything else. Lets operators smoke-
     // test the FAST-C.3 orchestrator against a real bitcoind without needing FAST-C.2/5/6 to be
@@ -402,7 +404,7 @@ public:
     quint32 fastsyncSmokeEndHeight = 0;
 
     // config: fastsync_auto_dump
-    // When true AND fastsync_snapshot_path is empty, ProgressiveFast boot mode drives the
+    // When true AND fastsync_snapshot_path is empty, Progressive boot mode drives the
     // `dumptxoutset` RPC itself: Fulcrum picks a target path under {datadir}/fastsync/, asks
     // bitcoind to write the snapshot there, then proceeds with the normal fast-sync pipeline.
     // This gives operators a "just install Fulcrum and it works" flow without the two-terminal

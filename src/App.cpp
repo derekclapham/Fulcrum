@@ -1682,6 +1682,10 @@ void App::parseArgs()
     }
 
     // conf: progressive_boot_mode
+    //
+    // Binary option: "progressive" (default) or "strict". Historical values `progressive-fast`
+    // and `dual` were removed — `progressive-fast` was renamed to `progressive` (new semantics =
+    // old ProgressiveFast), and `dual` was dropped entirely.
     if (conf.hasValue("progressive_boot_mode")) {
         const QString mode = conf.value("progressive_boot_mode").trimmed().toLower();
         using PBM = Options::ProgressiveBootMode;
@@ -1689,19 +1693,22 @@ void App::parseArgs()
             options->progressiveBootMode = PBM::Progressive;
         } else if (mode == "strict") {
             options->progressiveBootMode = PBM::Strict;
-        } else if (mode == "dual") {
-            options->progressiveBootMode = PBM::Dual;
         } else if (mode == "progressive-fast" || mode == "progressive_fast" || mode == "progressivefast") {
-            options->progressiveBootMode = PBM::ProgressiveFast;
+            throw BadArgs(QString("progressive_boot_mode: \"%1\" was renamed to \"progressive\". "
+                                  "Please update your config: `progressive_boot_mode = progressive`.")
+                          .arg(mode));
+        } else if (mode == "dual") {
+            throw BadArgs(QString("progressive_boot_mode: \"dual\" was removed. "
+                                  "Valid values are: progressive, strict."));
         } else {
-            throw BadArgs(QString("progressive_boot_mode: bad value \"%1\". Valid values are: progressive, strict, dual, progressive-fast")
+            throw BadArgs(QString("progressive_boot_mode: bad value \"%1\". Valid values are: progressive, strict.")
                           .arg(mode));
         }
         Util::AsyncOnObject(this, [mode] { DebugM("config: progressive_boot_mode = ", mode); });
     }
 
     // conf: fastsync_snapshot_path
-    // Optional path to a pre-produced FSSS-format UTXO snapshot file consumed by progressive-fast
+    // Optional path to a pre-produced FSSS-format UTXO snapshot file consumed by Progressive
     // boot mode. When present, Controller::runPhaseCFastPipeline attempts to bulk-load the
     // utxoset from this file instead of running Phase C's sequential replay.
     if (conf.hasValue("fastsync_snapshot_path")) {

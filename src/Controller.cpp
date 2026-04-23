@@ -1863,9 +1863,7 @@ bool Controller::runPhaseBBulkIngest(std::optional<unsigned> *checkpointOut,
 
 bool Controller::runPhaseBProgressivePipeline(const QString &trigger, const bool prepareResources)
 {
-    if (!storage
-        || (options->progressiveBootMode != Options::ProgressiveBootMode::Progressive
-            && options->progressiveBootMode != Options::ProgressiveBootMode::ProgressiveFast))
+    if (!storage || options->progressiveBootMode != Options::ProgressiveBootMode::Progressive)
         return false;
     if (!storage->isPhaseAReady() || storage->isPhaseBReady())
         return false;
@@ -1983,16 +1981,16 @@ bool Controller::runPhaseBProgressivePipeline(const QString &trigger, const bool
                           ingestedRecords, ingestedFiles,
                           segFileCount, segTotalBytes, segMaxMtimeUtc, true);
     if (phaseBReadyNow) {
-        // Dispatch to the appropriate Phase C path based on boot mode. ProgressiveFast attempts
-        // snapshot-based bulk load first; if prerequisites aren't met, runPhaseCFastPipeline
-        // returns false and we transparently fall through to the traditional replay.
-        if (options->progressiveBootMode == Options::ProgressiveBootMode::ProgressiveFast) {
-            if (!runPhaseCFastPipeline(QStringLiteral("phase-b-ready"))) {
-                Log() << "[C] snapshot fast-sync unavailable; falling back to traditional replay pipeline.";
-                runPhaseCProgressivePipeline(QStringLiteral("phase-b-ready"));
-            }
-        } else {
-            runPhaseCProgressivePipeline(QStringLiteral("phase-b-ready"));
+        // Progressive mode always dispatches Phase C through the snapshot fast-sync pipeline.
+        // If fast-sync cannot start (preconditions unmet — wrong bitcoind version, snapshot dir
+        // unwritable, etc.), runPhaseCFastPipeline itself emits an operator-facing error and the
+        // pipeline in-flight error paths retain a strict-replay safety net
+        // (runPhaseCProgressivePipeline) for mid-flight failures. No outer-level silent fallback.
+        if (!runPhaseCFastPipeline(QStringLiteral("phase-b-ready"))) {
+            Error() << "[C] snapshot fast-sync could not start. Re-check config (bitcoind v25+ "
+                    << "with `dumptxoutset` RPC available, `fastsync_dump_dir` writable from both "
+                    << "containers), or set `progressive_boot_mode = strict` for a fully "
+                    << "dependency-free boot.";
         }
     }
     return true;
@@ -2002,11 +2000,11 @@ bool Controller::runPhaseCProgressivePipeline(const QString &trigger)
 {
     if (!storage)
         return false;
-    // Accept either Progressive (canonical) or ProgressiveFast (fast-sync that fell back to
-    // traditional replay). Both modes converge on this sequential-replay orchestrator when
-    // fast-sync cannot proceed.
-    if (options->progressiveBootMode != Options::ProgressiveBootMode::Progressive
-        && options->progressiveBootMode != Options::ProgressiveBootMode::ProgressiveFast)
+    // Strict-replay safety net for mid-flight fast-sync failures. Invoked by the fast-sync
+    // pipeline's own error paths (abortAndFallback / fallbackToProgressive lambdas) — NOT as
+    // an outer-dispatch fallback anymore. Only active in Progressive mode; strict mode uses
+    // traditional block-by-block indexing and never enters this path.
+    if (options->progressiveBootMode != Options::ProgressiveBootMode::Progressive)
         return false;
     if (!storage->isPhaseBReady() || storage->isPhaseCReady())
         return false;
@@ -2063,7 +2061,7 @@ bool Controller::runPhaseCFastPipeline(const QString &trigger)
 
     if (!storage)
         return false;
-    if (options->progressiveBootMode != Options::ProgressiveBootMode::ProgressiveFast) {
+    if (options->progressiveBootMode != Options::ProgressiveBootMode::Progressive) {
         // Mode mismatch — caller should not have dispatched here.
         return false;
     }
@@ -2072,7 +2070,7 @@ bool Controller::runPhaseCFastPipeline(const QString &trigger)
 
     // Crash-recovery preconditions.
     //
-    // The DB must be in a clean state — either truly empty (fresh progressive-fast boot) or at
+    // The DB must be in a clean state — either truly empty (fresh progressive boot) or at
     // least untouched by any prior Phase C writer. Two checks cover the failure modes:
     //
     //   1. FAST_SYNC_IN_PROGRESS marker set — a prior fast-sync attempt crashed between
@@ -2092,8 +2090,8 @@ bool Controller::runPhaseCFastPipeline(const QString &trigger)
     const auto refuseAndExit = [](const QString &reason) {
         Warning() << "[C-SnapshotAcquisition] " << reason
                   << " The DB is in a half-synced state that cannot be safely resumed. "
-                  << "Wipe the datadir and retry (or disable progressive-fast mode for "
-                  << "traditional Phase C resync). Exiting.";
+                  << "Wipe the datadir and retry (or set `progressive_boot_mode = strict` for "
+                  << "a full dependency-free block-by-block resync). Exiting.";
         QTimer::singleShot(0, qApp, []{ qApp->quit(); });
     };
     if (storage->isFastSyncInProgress()) {
@@ -2342,7 +2340,7 @@ bool Controller::beginAutoDumpForFastPipeline(const QString &trigger)
     //
     // Version gate: `dumptxoutset` with a `type` arg ("latest"/"rollback"/"<hash>") landed in
     // Bitcoin Core v25. FAST-C.3's Option δ (`getblock verbosity=3`) already needs v25+, so this
-    // path's floor matches the rest of progressive-fast and we don't introduce a new requirement.
+    // path's floor matches the rest of Progressive mode and we don't introduce a new requirement.
     // If bitcoind is older, the RPC returns an "Unknown named parameter" or "No such mempool or
     // blockchain transaction" style error and we fail loud.
 
@@ -2461,9 +2459,10 @@ bool Controller::beginAutoDumpForFastPipeline(const QString &trigger)
                 << "      fastsync_auto_dump=false and pre-arrange a snapshot file manually via\n"
                 << "      `bitcoin-cli dumptxoutset /path/to/shared/utxo.dat latest` and point\n"
                 << "      fastsync_snapshot_path at it.\n"
-                << "    * bitcoind is older than v25 - progressive-fast needs v25+ for dumptxoutset\n"
-                << "      with `type` arg and for the FAST-C.3 `getblock verbosity=3` path. Upgrade\n"
-                << "      bitcoind, or set progressive_boot_mode to a non-fast value.\n"
+                << "    * bitcoind is older than v25 - Progressive mode needs v25+ for dumptxoutset\n"
+                << "      with `type` arg and for the [C-HistoryIndexBuild] `getblock verbosity=3` path.\n"
+                << "      Upgrade bitcoind, or set `progressive_boot_mode = strict` for a fully\n"
+                << "      dependency-free block-by-block resync.\n"
                 << "  Refusing to silently fall back to traditional Phase C - that would hide this\n"
                 << "  setup error under a 20-hour sync.";
     };
@@ -2917,8 +2916,7 @@ bool Controller::maybeTransitionToPhaseCReady(const unsigned checkpointHeight, c
 {
     if (!storage)
         return false;
-    if (options->progressiveBootMode != Options::ProgressiveBootMode::Progressive
-        && options->progressiveBootMode != Options::ProgressiveBootMode::ProgressiveFast)
+    if (options->progressiveBootMode != Options::ProgressiveBootMode::Progressive)
         return false;
     if (!storage->isPhaseBReady() || storage->isPhaseCReady())
         return false;
@@ -3272,10 +3270,8 @@ std::optional<unsigned> Controller::recoverPhaseBCheckpointFromSegments(quint64 
 bool Controller::shouldUseProgressivePhaseAFastPath() const
 {
     // Progressive Phase A append-only capture runs until PHASE_B_READY. Once Phase B is ready,
-    // progressive mode must switch back to strict replay (Progressive) or the snapshot-fast-sync
-    // pipeline (ProgressiveFast) to build Phase C spend-state indexes.
-    return (options->progressiveBootMode == Options::ProgressiveBootMode::Progressive
-            || options->progressiveBootMode == Options::ProgressiveBootMode::ProgressiveFast)
+    // Progressive mode dispatches the snapshot-fast-sync Phase C pipeline.
+    return options->progressiveBootMode == Options::ProgressiveBootMode::Progressive
            && bool(storage)
            && !storage->isPhaseBReady();
 }
@@ -3283,8 +3279,7 @@ bool Controller::shouldUseProgressivePhaseAFastPath() const
 bool Controller::isProgressivePhaseACaughtUpTo(const int daemonTipHeight) const
 {
     if (daemonTipHeight < 0
-        || (options->progressiveBootMode != Options::ProgressiveBootMode::Progressive
-            && options->progressiveBootMode != Options::ProgressiveBootMode::ProgressiveFast))
+        || options->progressiveBootMode != Options::ProgressiveBootMode::Progressive)
         return false;
     const auto cp = phaseAManifestCheckpointHeight();
     return cp.has_value() && int(*cp) >= daemonTipHeight;
@@ -3887,9 +3882,7 @@ void Controller::startup()
     const bool phaseAReady = storage->isPhaseAReady();
 
     // Crash-safe resume: rebuild contiguous checkpoint from durable Phase A segment artifacts.
-    if (!phaseAReady
-        && (options->progressiveBootMode == Options::ProgressiveBootMode::Progressive
-            || options->progressiveBootMode == Options::ProgressiveBootMode::ProgressiveFast)) {
+    if (!phaseAReady && options->progressiveBootMode == Options::ProgressiveBootMode::Progressive) {
         if (const auto recoveredCp = recoverPhaseACheckpointFromSegments(); recoveredCp.has_value()) {
             const auto priorCp = phaseAManifestCheckpointHeight();
             if (!priorCp.has_value() || *priorCp != *recoveredCp) {
@@ -3920,8 +3913,7 @@ void Controller::startup()
 
     bool phaseBReady = storage->isPhaseBReady();
     bool phaseCReady = storage->isPhaseCReady();
-    if (options->progressiveBootMode == Options::ProgressiveBootMode::Progressive
-        || options->progressiveBootMode == Options::ProgressiveBootMode::ProgressiveFast) {
+    if (options->progressiveBootMode == Options::ProgressiveBootMode::Progressive) {
         if (phaseAReady && !phaseBReady) {
             runPhaseBProgressivePipeline(QStringLiteral("startup"), false);
             phaseBReady = storage->isPhaseBReady();
@@ -3941,15 +3933,14 @@ void Controller::startup()
             phaseCReady = false;
         }
         if (phaseBReady && !phaseCReady) {
-            // In ProgressiveFast mode at startup, try fast-sync first. If it can't start
-            // (e.g. snapshot missing or invalid), fall through to the traditional replay.
-            if (options->progressiveBootMode == Options::ProgressiveBootMode::ProgressiveFast) {
-                if (!runPhaseCFastPipeline(QStringLiteral("startup"))) {
-                    Log() << "[C] snapshot fast-sync unavailable at startup; falling back to traditional replay.";
-                    runPhaseCProgressivePipeline(QStringLiteral("startup"));
-                }
-            } else {
-                runPhaseCProgressivePipeline(QStringLiteral("startup"));
+            // Progressive mode: snapshot fast-sync is the only Phase C dispatch at startup. If
+            // it can't start, surface an operator-facing error. Mid-flight fallbacks inside the
+            // fast-sync pipeline still call runPhaseCProgressivePipeline as a safety net.
+            if (!runPhaseCFastPipeline(QStringLiteral("startup"))) {
+                Error() << "[C] snapshot fast-sync could not start at startup. Check config "
+                        << "(bitcoind v25+ with `dumptxoutset`, `fastsync_dump_dir` mounted RW in "
+                        << "both containers). Set `progressive_boot_mode = strict` to fall back to "
+                        << "block-by-block indexing.";
             }
         }
         else if (phaseCReady) {
@@ -4141,10 +4132,9 @@ void Controller::startup()
     // Assumption: tx #1 is not a bitcoind wallet tx. (If it is, then we will get a possible false positive here).
     auto connPtr2 = std::make_shared<QMetaObject::Connection>();
     *connPtr2 = connect(this, &Controller::upToDate, this, [this, connPtr2] {
-        if (options->progressiveBootMode == Options::ProgressiveBootMode::Progressive
-            || options->progressiveBootMode == Options::ProgressiveBootMode::ProgressiveFast) {
-            // Progressive / progressive-fast modes intentionally defer strict txnum2txhash
-            // assumptions during startup (Phase C replay / FAST-C.3 respectively builds them).
+        if (options->progressiveBootMode == Options::ProgressiveBootMode::Progressive) {
+            // Progressive mode intentionally defers strict txnum2txhash assumptions during
+            // startup (fast-sync Phase C pipeline builds them in [C-HistoryIndexBuild]).
             disconnect(*connPtr2);
             Log() << "Progressive mode: deferring strict txindex verification probe during startup.";
             return;
@@ -5500,8 +5490,7 @@ void Controller::process(bool beSilentIfUpToDate)
         } else {
             resetPhaseAFastCapture();
             const bool progressivePhaseA =
-                (options->progressiveBootMode == Options::ProgressiveBootMode::Progressive
-                 || options->progressiveBootMode == Options::ProgressiveBootMode::ProgressiveFast)
+                options->progressiveBootMode == Options::ProgressiveBootMode::Progressive
                 && !storage->isPhaseAReady();
             if (progressivePhaseA) {
                 Log() << "Captured " << N << " " << Util::Pluralize("block", N) << " for Phase A with "

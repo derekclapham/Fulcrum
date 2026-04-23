@@ -20,7 +20,7 @@ Current Phase C is O(chain_size) sequential work. Bitcoin Core already maintains
 
 ## Architecture
 
-A new progressive boot mode `progressive_boot_mode=progressive-fast` enabling snapshot-based fast sync. Legacy `progressive` mode continues to work as today (traditional Phase C).
+A new progressive boot mode `progressive_boot_mode=progressive` enabling snapshot-based fast sync. Legacy `progressive` mode continues to work as today (traditional Phase C).
 
 ### Wire format: Bitcoin Core native `dumptxoutset` (v2)
 
@@ -229,7 +229,7 @@ Wall-time estimate (mainnet H≈900k): dominated by bitcoind's JSON serializatio
 
 ## Configuration surface
 
-- `progressive_boot_mode=progressive-fast` — activates the fast-sync pipeline. If the pipeline returns false (because snapshot is missing, invalid, or not-yet-implemented stages fall back), traditional Phase C runs transparently.
+- `progressive_boot_mode=progressive` — activates the fast-sync pipeline. If the pipeline returns false (because snapshot is missing, invalid, or not-yet-implemented stages fall back), traditional Phase C runs transparently.
 - `fastsync_snapshot_path` — absolute path to read from. May be a regular file or a named pipe. Empty = no fast-sync attempted.
 - `fastsync_shist_workers` — **repurposed** as parallelism for PhaseC-HistoryIndexBuild's main scan (was the originally-planned shist-drain step before the bucket-file cut). Default 4, range [0, 64]; 0 = auto.
 

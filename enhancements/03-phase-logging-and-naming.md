@@ -178,7 +178,7 @@ Phase C has two paths: a single-loop **strict replay** and a multi-step **snapsh
 | Log tag | Canonical name | Trigger |
 |---|---|---|
 | `[C-Strict]` | `PhaseC-Strict` | `progressive_boot_mode=progressive` (default) — sequential `addBlock()` replay. **No sub-steps.** |
-| `[C-SnapshotAcquisition]` … `[C-ValidateAndCommit]` | `PhaseC-SnapshotAcquisition` … `PhaseC-ValidateAndCommit` | `progressive_boot_mode=progressive-fast` — snapshot fast-sync. **Five sub-steps**; execution order in §3.4. |
+| `[C-SnapshotAcquisition]` … `[C-ValidateAndCommit]` | `PhaseC-SnapshotAcquisition` … `PhaseC-ValidateAndCommit` | `progressive_boot_mode=progressive` — snapshot fast-sync. **Five sub-steps**; execution order in §3.4. |
 
 **Snapshot fast-sync sub-steps** (name-based; numbers used in prose for ordering but never in
 tags; see §3.4 for migration from the old `FAST-C.x` numbering):
