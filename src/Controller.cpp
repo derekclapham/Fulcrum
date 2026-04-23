@@ -2203,8 +2203,10 @@ bool Controller::runPhaseCFastPipelineWithPath(const QString &snapshotPath, cons
         fastSyncState.snapshotHeight = smokeEndHeight; // recorded for logging, not authoritative here
         Log() << "Phase C fast-sync: smoke-test mode active (fastsync_smoke_end_height="
               << smokeEndHeight << ") — FAST-C.2/6 suppressed, will fall back to traditional after FAST-C.3.";
+        // Smoke mode: always synchronous, no auto-dump race to bridge (the operator drives
+        // everything and supplies a path Phase A has already covered). Empty supplemental map.
         QString startErr;
-        if (!launchFastC3Builder(smokeEndHeight, trigger, &startErr)) {
+        if (!launchFastC3Builder(smokeEndHeight, trigger, {}, &startErr)) {
             Warning() << "Phase C fast-sync: " << startErr;
             return false;
         }
@@ -2235,12 +2237,46 @@ bool Controller::runPhaseCFastPipelineWithPath(const QString &snapshotPath, cons
         const quint32 snapshotHeight = quint32(h);
         fastSyncState.smokeMode = false;
         fastSyncState.snapshotHeight = snapshotHeight;
-        Log() << "Phase C fast-sync: snapshot height resolved to " << snapshotHeight
-              << "; launching FAST-C.3 builder for [0, " << snapshotHeight << "]";
-        QString startErr;
-        if (!launchFastC3Builder(snapshotHeight, trigger, &startErr)) {
-            Warning() << "Phase C fast-sync: " << startErr << ". Falling back.";
-            runPhaseCProgressivePipeline(trigger);
+        Log() << "Phase C fast-sync: snapshot height resolved to " << snapshotHeight;
+
+        // Stage 2 auto-dump race: Phase A finished at some height M before the dumptxoutset RPC
+        // completed, and bitcoind may have advanced during the dump so snapshotHeight > M. If so,
+        // the FAST-C.3 pre-pass won't find nTx for heights (M, snapshotHeight] in `.paseg`, and
+        // it would refuse to start. Pre-fetch the missing nTx via getblockhash+getblock RPCs and
+        // pass the map into the builder so the pre-pass can stitch over the gap.
+        const auto phaseAEndOpt = phaseAManifestCheckpointHeight();
+        const quint32 phaseAEnd = phaseAEndOpt.has_value() ? quint32(*phaseAEndOpt) : 0u;
+        if (!phaseAEndOpt.has_value()) {
+            Warning() << "Phase C fast-sync: Phase A manifest has no checkpoint height; "
+                         "proceeding without gap-fill supplement (FAST-C.3 will fail if a gap exists).";
+        }
+
+        auto launchWithSupplement = [this, snapshotHeight, trigger](std::map<uint32_t, uint32_t> supplement) {
+            Log() << "Phase C fast-sync: launching FAST-C.3 builder for [0, " << snapshotHeight
+                  << "] (supplement covers " << supplement.size() << " heights)";
+            QString startErr;
+            if (!launchFastC3Builder(snapshotHeight, trigger, std::move(supplement), &startErr)) {
+                Warning() << "Phase C fast-sync: " << startErr << ". Falling back.";
+                runPhaseCProgressivePipeline(trigger);
+            }
+        };
+
+        if (phaseAEndOpt.has_value() && snapshotHeight > phaseAEnd) {
+            const quint32 gapStart = phaseAEnd + 1u;
+            const quint32 gapEnd = snapshotHeight;
+            Log() << "Phase C fast-sync: pre-pass gap detected — Phase A covers [0, " << phaseAEnd
+                  << "], snapshot at " << snapshotHeight << ". Fetching nTx for "
+                  << (gapEnd - gapStart + 1u) << " block(s) (" << gapStart << ".." << gapEnd
+                  << ") from bitcoind before launching FAST-C.3.";
+            fetchNTxGapFromBitcoind(gapStart, gapEnd, launchWithSupplement,
+                [this, trigger](const QString &err) {
+                    Warning() << "Phase C fast-sync: pre-pass gap-fill failed: " << err
+                              << ". Falling back.";
+                    runPhaseCProgressivePipeline(trigger);
+                });
+        } else {
+            // Happy path: Phase A covers the snapshot height; no supplement needed.
+            launchWithSupplement({});
         }
     };
     auto onHeaderError = [this, trigger, baseHashHex](const RPC::Message &resp) {
@@ -2411,7 +2447,9 @@ bool Controller::beginAutoDumpForFastPipeline(const QString &trigger)
     return true;
 }
 
-bool Controller::launchFastC3Builder(quint32 endHeight, const QString &trigger, QString *errorOut)
+bool Controller::launchFastC3Builder(quint32 endHeight, const QString &trigger,
+                                     std::map<uint32_t, uint32_t> supplementalNTx,
+                                     QString *errorOut)
 {
     if (fastC3Builder) {
         if (errorOut) *errorOut = QStringLiteral("FastHistoryIndexBuilder already active");
@@ -2425,7 +2463,8 @@ bool Controller::launchFastC3Builder(quint32 endHeight, const QString &trigger, 
     // knob; the writer path remains sequential.
     const unsigned inFlightDepth = options->fastsyncShistWorkers;
     fastC3Builder = std::make_unique<FastHistoryIndexBuilder>(
-        bitcoindmgr.get(), storage.get(), segmentDir, 0u, endHeight, inFlightDepth, this);
+        bitcoindmgr.get(), storage.get(), segmentDir, 0u, endHeight, inFlightDepth,
+        std::move(supplementalNTx), this);
 
     connect(fastC3Builder.get(), &FastHistoryIndexBuilder::progress, this,
             [](uint32_t currentHeight, uint32_t totalBlocks) {
@@ -2450,6 +2489,103 @@ bool Controller::launchFastC3Builder(quint32 endHeight, const QString &trigger, 
     // combining partial fast-sync writes with a subsequent fresh attempt.
     storage->setFastSyncInProgress(true);
     return true;
+}
+
+void Controller::fetchNTxGapFromBitcoind(quint32 startH, quint32 endH,
+                                         std::function<void(std::map<uint32_t, uint32_t>)> onOk,
+                                         std::function<void(const QString &)> onFail)
+{
+    // Chain of async RPCs: for each height h in [startH, endH], issue getblockhash(h) then
+    // getblock(hash, 1) to read back `nTx`. Verbosity 1 returns the block summary (including
+    // nTx) without the full tx list — cheap response shape. We run them in parallel (one
+    // outstanding chain per height) since BitcoinDMgr's client pool will multiplex across
+    // its RPC clients; for a typical Stage 2 gap of 0-20 heights this is trivially fast.
+    //
+    // Careful shared state: we hand completion callbacks `shared_ptr` captures to a small
+    // state struct that counts down and holds the accumulating map. When the last result
+    // arrives (either success or failure), we invoke the appropriate terminal callback
+    // exactly once.
+    if (startH > endH) {
+        // Empty range — call onOk immediately with an empty map.
+        onOk({});
+        return;
+    }
+    if (!bitcoindmgr) {
+        onFail(QStringLiteral("bitcoindmgr is null"));
+        return;
+    }
+
+    struct State {
+        std::map<uint32_t, uint32_t> nTxByHeight;
+        quint32 pending; // heights not yet answered
+        bool terminated = false; // set when we've fired onOk or onFail
+        std::function<void(std::map<uint32_t, uint32_t>)> onOk;
+        std::function<void(const QString &)> onFail;
+    };
+    auto st = std::make_shared<State>();
+    st->pending = endH - startH + 1u;
+    st->onOk = std::move(onOk);
+    st->onFail = std::move(onFail);
+
+    auto finishWithError = [st](const QString &err) {
+        if (st->terminated) return;
+        st->terminated = true;
+        st->onFail(err);
+    };
+    auto maybeFinishOk = [st] {
+        if (st->terminated) return;
+        if (st->pending == 0u) {
+            st->terminated = true;
+            st->onOk(std::move(st->nTxByHeight));
+        }
+    };
+
+    for (quint32 h = startH; h <= endH; ++h) {
+        // Step 1: getblockhash(h).
+        auto onHashOk = [this, h, st, finishWithError, maybeFinishOk](const RPC::Message &resp) {
+            if (st->terminated) return;
+            const QString hashHex = resp.result().toString();
+            if (hashHex.isEmpty()) {
+                finishWithError(QStringLiteral("getblockhash(%1) returned empty hash").arg(h));
+                return;
+            }
+            // Step 2: getblock(hash, 1) — verbosity 1 gives us nTx without the tx list.
+            auto onBlockOk = [h, st, finishWithError, maybeFinishOk](const RPC::Message &bresp) {
+                if (st->terminated) return;
+                const QVariantMap bm = bresp.result().toMap();
+                bool nok = false;
+                const auto nTxLL = bm.value(QStringLiteral("nTx")).toULongLong(&nok);
+                if (!nok || nTxLL > std::numeric_limits<uint32_t>::max()) {
+                    finishWithError(QStringLiteral("getblock verbosity=1 for height %1 returned "
+                                                   "unparseable or out-of-range nTx").arg(h));
+                    return;
+                }
+                st->nTxByHeight[h] = uint32_t(nTxLL);
+                --st->pending;
+                maybeFinishOk();
+            };
+            auto onBlockErr = [h, finishWithError](const RPC::Message &bresp) {
+                finishWithError(QStringLiteral("getblock verbosity=1 for height %1 returned error: %2")
+                                    .arg(h).arg(bresp.errorMessage()));
+            };
+            auto onBlockFail = [h, finishWithError](const RPC::Message::Id &, const QString &msg) {
+                finishWithError(QStringLiteral("getblock verbosity=1 for height %1 transport failure: %2")
+                                    .arg(h).arg(msg));
+            };
+            bitcoindmgr->submitRequest(this, IdMixin::newId(), QStringLiteral("getblock"),
+                                       QVariantList{hashHex, qulonglong(1)},
+                                       onBlockOk, onBlockErr, onBlockFail);
+        };
+        auto onHashErr = [h, finishWithError](const RPC::Message &resp) {
+            finishWithError(QStringLiteral("getblockhash(%1) returned error: %2")
+                                .arg(h).arg(resp.errorMessage()));
+        };
+        auto onHashFail = [h, finishWithError](const RPC::Message::Id &, const QString &msg) {
+            finishWithError(QStringLiteral("getblockhash(%1) transport failure: %2").arg(h).arg(msg));
+        };
+        bitcoindmgr->submitRequest(this, IdMixin::newId(), QStringLiteral("getblockhash"),
+                                   QVariantList{qulonglong(h)}, onHashOk, onHashErr, onHashFail);
+    }
 }
 
 bool Controller::runFastC2UtxoBulkLoad(QString *errorOut)

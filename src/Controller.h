@@ -31,6 +31,7 @@
 #include <concepts> // for std::derived_from
 #include <deque>
 #include <functional> // for std::hash
+#include <map>
 #include <iterator> // for std::size
 #include <limits>
 #include <memory>
@@ -374,8 +375,23 @@ private:
 
     /// Construct + start the FAST-C.3 builder targeting [0, endHeight]. Factored out of
     /// runPhaseCFastPipeline so both the smoke-test-override path and the auto-resolve
-    /// (getblockheader RPC) path can share it. Returns false if construction/start failed.
-    bool launchFastC3Builder(quint32 endHeight, const QString &trigger, QString *errorOut);
+    /// (getblockheader RPC) path can share it. `supplementalNTx` covers heights that are
+    /// BEYOND the `.paseg` files' coverage — used by the Stage 2 auto-dump path to bridge
+    /// the race where Phase A finished at M but the snapshot anchored at N > M. Empty map
+    /// on the happy path where Phase A already covers endHeight. Returns false if
+    /// construction/start failed.
+    bool launchFastC3Builder(quint32 endHeight, const QString &trigger,
+                             std::map<uint32_t, uint32_t> supplementalNTx,
+                             QString *errorOut);
+
+    /// Async helper: fetch `nTx` for every height in [startH, endH] (inclusive) from bitcoind
+    /// via getblockhash + getblock verbosity=1 pairs. On success calls `onOk` with a populated
+    /// (height -> nTx) map on the Controller thread. On failure calls `onFail` with a
+    /// diagnostic string. Used by Stage 2 auto-dump to fill the race gap between Phase A's end
+    /// and the snapshot's base height. Caller is responsible for ensuring bitcoindmgr is live.
+    void fetchNTxGapFromBitcoind(quint32 startH, quint32 endH,
+                                 std::function<void(std::map<uint32_t, uint32_t>)> onOk,
+                                 std::function<void(const QString &)> onFail);
 
     /// Synchronous FAST-C.2 step: re-open the configured snapshot, stream through it with
     /// CoreUtxoSetReader::Reader, bulk-load UTXOs into the utxoset/shunspent CFs via

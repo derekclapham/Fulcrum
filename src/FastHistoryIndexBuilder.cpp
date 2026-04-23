@@ -41,6 +41,7 @@ FastHistoryIndexBuilder::FastHistoryIndexBuilder(BitcoinDMgr *bdmgr_,
                                                  uint32_t startHeight_,
                                                  uint32_t endHeight_,
                                                  unsigned inFlightDepth_,
+                                                 std::map<uint32_t, uint32_t> supplementalNTx_,
                                                  QObject *parent)
     : QObject(parent),
       bdmgr(bdmgr_),
@@ -48,7 +49,8 @@ FastHistoryIndexBuilder::FastHistoryIndexBuilder(BitcoinDMgr *bdmgr_,
       segmentDir(std::move(segmentDir_)),
       startHeight(startHeight_),
       endHeight(endHeight_),
-      inFlightDepth(inFlightDepth_ > 0 ? inFlightDepth_ : kDefaultInFlightDepth)
+      inFlightDepth(inFlightDepth_ > 0 ? inFlightDepth_ : kDefaultInFlightDepth),
+      supplementalNTx(std::move(supplementalNTx_))
 {
 }
 
@@ -84,9 +86,47 @@ bool FastHistoryIndexBuilder::start(QString *errorOut)
         return false;
     }
     if (psum.maxHeight < endHeight) {
-        if (errorOut) *errorOut = QStringLiteral("FastHistoryIndexBuilder: Phase A covers only up to height %1, need %2")
-                                      .arg(psum.maxHeight).arg(endHeight);
-        return false;
+        // Stage 2 auto-dump race: Phase A finished capturing at height M before `dumptxoutset`
+        // was fired, but bitcoind advanced during the dump so the snapshot is anchored at
+        // N > M. The `.paseg` files don't cover (M, N], so the pre-pass can't extract nTx
+        // for those heights from disk. Controller pre-fetches nTx from bitcoind for the gap
+        // heights and passes it via `supplementalNTx`; stitch it onto the prefix sum here so
+        // the rest of the builder (which reads only nTx from the prefix sum) sees a fully
+        // covered [0, endHeight] range.
+        //
+        // Invariants from PhaseASegmentReader.cpp:
+        //   - psum.txNum0ByHeight has size maxHeight+1, indexed [0, maxHeight].
+        //   - psum.txNum0ByHeight[h] == cumulative nTx across [0, h), EXCLUSIVE of h.
+        //   - psum.totalTxCount == cumulative nTx across [0, maxHeight], INCLUSIVE of maxHeight.
+        // So nTx[maxHeight] = totalTxCount - txNum0ByHeight[maxHeight], which we use to bootstrap
+        // the next entry (no supplemental lookup for `maxHeight` itself — it's already in .paseg).
+        const uint32_t gapStart = psum.maxHeight + 1u; // first height NOT covered by .paseg
+        const uint32_t gapEnd = endHeight;              // last height we need
+        // Require supplemental coverage for every height in [gapStart, gapEnd] before mutating
+        // anything — a partial extension would leave an inconsistent prefix sum.
+        for (uint32_t h = gapStart; h <= gapEnd; ++h) {
+            if (supplementalNTx.find(h) == supplementalNTx.end()) {
+                if (errorOut)
+                    *errorOut = QStringLiteral("FastHistoryIndexBuilder: Phase A covers only up to height %1, "
+                                               "need %2, and supplementalNTx is missing height %3 "
+                                               "(Controller did not provide gap coverage)")
+                                    .arg(psum.maxHeight).arg(endHeight).arg(h);
+                return false;
+            }
+        }
+        psum.txNum0ByHeight.reserve(size_t(gapEnd) + 1u);
+        // The first new entry is txNum0ByHeight[gapStart] = cumulative nTx across [0, gapStart),
+        // which equals psum.totalTxCount (inclusive of maxHeight).
+        quint64 running = psum.totalTxCount;
+        for (uint32_t h = gapStart; h <= gapEnd; ++h) {
+            psum.txNum0ByHeight.push_back(running);
+            running += quint64(supplementalNTx.at(h));
+        }
+        psum.maxHeight = gapEnd;
+        psum.totalTxCount = running; // now inclusive of new max
+        Log() << "FAST-C.3 pre-pass: filled " << (gapEnd - gapStart + 1u) << "-block gap from bitcoind "
+              << "(heights " << gapStart << ".." << gapEnd
+              << ", snapshot advanced past Phase A end).";
     }
     txNum0ByHeight = std::move(psum.txNum0ByHeight);
     Log() << "FAST-C.3: prefix-sum ready — " << psum.totalTxCount << " transactions across "

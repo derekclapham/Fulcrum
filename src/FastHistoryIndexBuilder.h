@@ -76,6 +76,13 @@ public:
     /// @param inFlightDepth  Max concurrent RPC chains. 0 = pick a sensible default (4).
     ///                       Larger values parallelize across bitcoind RPC connections but
     ///                       also increase peak memory (one ParsedBlock per in-flight height).
+    /// @param supplementalNTx Optional (height -> nTx) supplement used by the pre-pass to
+    ///                       cover heights beyond the `.paseg` files' coverage. This is the
+    ///                       escape hatch for Stage 2 auto-dump's race: when Phase A finished
+    ///                       at height M but bitcoind advanced during `dumptxoutset` so the
+    ///                       snapshot is anchored at N > M, the Controller pre-fetches
+    ///                       `nTx` for heights (M, N] from bitcoind and passes it here. Map
+    ///                       entries outside (Phase A maxHeight, endHeight] are ignored.
     /// @param parent         QObject parent — typically the Controller.
     FastHistoryIndexBuilder(BitcoinDMgr *bdmgr,
                             Storage *storage,
@@ -83,6 +90,7 @@ public:
                             uint32_t startHeight,
                             uint32_t endHeight,
                             unsigned inFlightDepth,
+                            std::map<uint32_t, uint32_t> supplementalNTx = {},
                             QObject *parent = nullptr);
     ~FastHistoryIndexBuilder() override;
 
@@ -127,6 +135,7 @@ private:
     const uint32_t startHeight;
     const uint32_t endHeight;
     const unsigned inFlightDepth;
+    const std::map<uint32_t, uint32_t> supplementalNTx;
 
     /// (height → txNum0) prefix sum; index is absolute block height.
     std::vector<quint64> txNum0ByHeight;
