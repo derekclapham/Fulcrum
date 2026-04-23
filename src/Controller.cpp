@@ -673,6 +673,110 @@ Controller::Controller(const std::shared_ptr<const Options> &o, const SSLCertMon
 
 Controller::~Controller() { DebugM(__func__); cleanup(); }
 
+// ---- Fast-sync crash-recovery (resiliency) ------------------------------------------------
+//
+// A prior fast-sync attempt that crashed between `launchFastC3Builder` (which stamps the
+// FAST_SYNC_IN_PROGRESS marker) and `commitFastSyncReady` (which clears it) leaves the DB in
+// a half-synced state from which we cannot safely resume. Policy:
+//   - On boot, if the marker is still set: auto-wipe partial state and retry once.
+//   - If the retry ALSO crashes, surface a fatal operator-facing error and refuse to loop.
+// The retry counter persists in a sidecar file OUTSIDE the wipe radius so it survives the
+// wipe. The wipe nukes everything the pipeline would ever touch (DB, Phase A segments, phase
+// manifests, partial dump files) — see `performFastSyncCrashWipe` for the exact list.
+//
+// Intentionally full-wipe, not surgical-partial. Phase A segments and headers DRA are shared
+// writers with FAST-C.3; one off-by-one truncation turns "retry" into "silent corruption",
+// which is worse than re-doing Phase A.
+
+QString Controller::fastSyncRetrySidecarPath() const
+{
+    return options->datadir + QDir::separator() + QStringLiteral(".fast_sync_retry_count");
+}
+
+int Controller::readFastSyncRetryCount() const
+{
+    QFile f(fastSyncRetrySidecarPath());
+    if (!f.exists()) return 0;
+    if (!f.open(QIODevice::ReadOnly | QIODevice::Text)) return 0;
+    bool ok = false;
+    const int n = QString::fromUtf8(f.readAll()).trimmed().toInt(&ok);
+    return ok ? std::max(0, n) : 0;
+}
+
+bool Controller::writeFastSyncRetryCount(const int count)
+{
+    QSaveFile f(fastSyncRetrySidecarPath());
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Text)) {
+        Warning() << "[crash-recovery] unable to open fast-sync retry sidecar for writing: "
+                  << f.fileName() << ": " << f.errorString();
+        return false;
+    }
+    const auto bytes = QString::number(count).toUtf8();
+    if (f.write(bytes) != bytes.size() || !f.commit()) {
+        Warning() << "[crash-recovery] unable to persist fast-sync retry sidecar: "
+                  << f.fileName() << ": " << f.errorString();
+        return false;
+    }
+    return true;
+}
+
+void Controller::clearFastSyncRetryCount()
+{
+    const QString p = fastSyncRetrySidecarPath();
+    if (QFile::exists(p)) {
+        if (!QFile::remove(p))
+            Warning() << "[crash-recovery] could not remove retry sidecar " << p
+                      << " after successful fast-sync commit. Harmless — next boot will read 0.";
+    }
+}
+
+bool Controller::performFastSyncCrashWipe()
+{
+    const QString datadir = options->datadir;
+    if (storage) {
+        Log() << "[crash-recovery] closing storage before wipe...";
+        storage->cleanup();
+        storage.reset();
+    }
+
+    auto removeTree = [](const QString &absPath) -> bool {
+        QDir d(absPath);
+        if (!d.exists()) return true;
+        Log() << "[crash-recovery] removing directory " << absPath;
+        if (!d.removeRecursively()) {
+            Warning() << "[crash-recovery] could not fully remove " << absPath;
+            return false;
+        }
+        return true;
+    };
+    auto removeFile = [](const QString &absPath) -> bool {
+        if (!QFile::exists(absPath)) return true;
+        Log() << "[crash-recovery] removing file " << absPath;
+        if (!QFile::remove(absPath)) {
+            Warning() << "[crash-recovery] could not remove " << absPath;
+            return false;
+        }
+        return true;
+    };
+
+    bool ok = true;
+    // The RocksDB subdirectory — hard-coded name matches `kDBName` in Storage.cpp.
+    ok &= removeTree(datadir + QDir::separator() + QStringLiteral("fulc2_db"));
+    // Phase A segment frames (durable Phase A capture state).
+    ok &= removeTree(datadir + QDir::separator() + kPhaseASegmentDirName);
+    // Phase manifests — these mirror DB state so wipe alongside the DB for consistency.
+    ok &= removeFile(phaseAManifestPath());
+    ok &= removeFile(phaseBManifestPath());
+    ok &= removeFile(phaseCManifestPath());
+    // Partial fast-sync dump. Only the .partial; leave any completed utxo.dat alone — operator
+    // may want to keep it (though we'll happily regenerate it on retry).
+    if (!options->fastsyncDumpDir.isEmpty()) {
+        ok &= removeFile(options->fastsyncDumpDir + QDir::separator()
+                         + QStringLiteral("utxo.dat.partial"));
+    }
+    return ok;
+}
+
 QString Controller::phaseAManifestPath() const
 {
     return options->datadir + QDir::separator() + kPhaseManifestFileName;
@@ -2068,39 +2172,31 @@ bool Controller::runPhaseCFastPipeline(const QString &trigger)
     if (!storage->isPhaseBReady() || storage->isPhaseCReady())
         return false;
 
-    // Crash-recovery preconditions.
+    // Defensive crash-recovery precondition check.
     //
-    // The DB must be in a clean state — either truly empty (fresh progressive boot) or at
-    // least untouched by any prior Phase C writer. Two checks cover the failure modes:
-    //
-    //   1. FAST_SYNC_IN_PROGRESS marker set — a prior fast-sync attempt crashed between
-    //      launchFastC3Builder (which stamps the marker) and commitFastSyncReady (which clears
-    //      it). The DB has partial writes that can't safely merge with a fresh attempt.
-    //   2. headers DRA has rows — something wrote to the canonical indexes. Could be a crashed
-    //      fast-sync that didn't even get to stamp its marker, or a partially-run traditional
-    //      Phase C. Either way, FAST-C.3's appendHeader path requires an empty DRA.
-    //
-    // If either fires, we EXIT Fulcrum cleanly with a prominent instruction to wipe the
-    // datadir. Falling back to traditional Phase C here is worse: it would hit the same DRA
-    // invariant violation and crash non-obviously. Exiting cleanly surfaces the actionable
-    // "wipe and retry" to the operator rather than burying it in a FATAL stack trace.
-    //
-    // Use QTimer::singleShot(0, quit) so we return cleanly from the current callback first,
-    // letting any in-flight async work finish without racing with app shutdown.
-    const auto refuseAndExit = [](const QString &reason) {
-        Warning() << "[C-SnapshotAcquisition] " << reason
-                  << " The DB is in a half-synced state that cannot be safely resumed. "
-                  << "Wipe the datadir and retry (or set `progressive_boot_mode = strict` for "
-                  << "a full dependency-free block-by-block resync). Exiting.";
+    // The canonical crash-recovery path now lives in Controller::startup(): on boot, if the
+    // FAST_SYNC_IN_PROGRESS marker is still set, we auto-wipe partial state and retry (once;
+    // second crash is fatal). By the time we reach runPhaseCFastPipeline, that recovery has
+    // already run, and neither of the below invariants should fire. We keep the checks as a
+    // defense-in-depth guard — if they DO fire, it means a non-startup code path somehow left
+    // canonical DRAs non-empty or the marker set, and we must abort this attempt before
+    // FAST-C.3's appendHeader path corrupts the state further.
+    const auto abortWithGuidance = [](const QString &reason) {
+        Error() << "[C-SnapshotAcquisition] " << reason
+                << " The DB is in a half-synced state that the startup crash-recovery did not "
+                << "clean up. Wipe the datadir manually and restart, or set "
+                << "`progressive_boot_mode = strict` for a dependency-free resync. Exiting.";
         QTimer::singleShot(0, qApp, []{ qApp->quit(); });
     };
     if (storage->isFastSyncInProgress()) {
-        refuseAndExit(QStringLiteral("FAST_SYNC_IN_PROGRESS marker is set from a prior incomplete attempt."));
+        abortWithGuidance(QStringLiteral("FAST_SYNC_IN_PROGRESS marker is set AFTER startup "
+                                         "crash-recovery — this should not happen."));
         return true; // suppress fallback — we're exiting
     }
     if (const auto tipOpt = storage->latestHeight(); tipOpt.has_value()) {
-        refuseAndExit(QStringLiteral("headers DRA is non-empty (latestHeight=%1) — a prior sync started writing.")
-                          .arg(*tipOpt));
+        abortWithGuidance(QStringLiteral("headers DRA is non-empty (latestHeight=%1) — "
+                                          "a prior sync started writing.")
+                              .arg(*tipOpt));
         return true; // suppress fallback — we're exiting
     }
 
@@ -2876,6 +2972,9 @@ void Controller::onFastC3Finished(bool ok, const QString &message, const QString
         // post-commit compaction runs with the fast-sync snapshot's data on disk in a shape
         // the tip-catch-up reads don't have to fight.
         restoreNormalWriteMode();
+        // Successful commit — clear the retry sidecar counter so a future crash starts
+        // fresh at retry 0. Harmless if the sidecar doesn't exist.
+        clearFastSyncRetryCount();
         Log() << "[C] snapshot fast-sync complete: PHASE_C_READY set at height "
               << fastSyncState.snapshotHeight
               << " (base block confirmed with " << confirmations << " confirmations).";
@@ -2928,6 +3027,14 @@ bool Controller::maybeTransitionToPhaseCReady(const unsigned checkpointHeight, c
         return false;
     }
     storage->setPhaseCReady(true);
+    // Clear FAST_SYNC_IN_PROGRESS if set — in the in-flight fallback path (fast-sync crashes
+    // mid-flight then runPhaseCProgressivePipeline recovers via strict replay), the marker
+    // was stamped by launchFastC3Builder but never cleared via commitFastSyncReady. Clearing
+    // here ensures the next boot doesn't treat this as an "in-progress crash" and wipe the
+    // DB. Also clear the retry sidecar for the same reason.
+    if (storage->isFastSyncInProgress())
+        storage->setFastSyncInProgress(false);
+    clearFastSyncRetryCount();
     if (!phaseCProgress.active)
         phaseCProgress.active = true;
     phaseCProgress.checkpointHeight = checkpointHeight;
@@ -3874,6 +3981,76 @@ void Controller::startup()
     conns += connect(storage.get(), &Storage::dbSuccessfullyOpened, this, &Controller::dbSuccessfullyOpened, Qt::DirectConnection);
 
     storage->startup(); // may throw here
+
+    // Fast-sync crash recovery. If a prior fast-sync attempt crashed between the
+    // FAST_SYNC_IN_PROGRESS stamp (launchFastC3Builder) and its clear (commitFastSyncReady),
+    // the marker is still set. Policy:
+    //   - Progressive mode: auto-wipe partial state and retry once. A second crash with the
+    //     same marker is a fatal operator-facing error (avoids infinite wipe loop).
+    //   - Strict mode: wipe unconditionally (the DB is in a known-bad state from a prior
+    //     progressive crash) but don't count it as a fast-sync retry — strict never SETS
+    //     the marker, so no loop risk.
+    // Retry counter lives in a sidecar file outside the wipe radius.
+    if (storage->isFastSyncInProgress()) {
+        const bool progressiveMode =
+            options->progressiveBootMode == Options::ProgressiveBootMode::Progressive;
+        if (progressiveMode) {
+            const int retryCount = readFastSyncRetryCount();
+            if (retryCount >= 1) {
+                Error() << "[crash-recovery] FAST_SYNC_IN_PROGRESS marker is still set after "
+                        << retryCount << " auto-wipe retry attempt(s). The DB is in a half-"
+                        << "synced state that cannot be safely resumed.\n"
+                        << "  Next steps:\n"
+                        << "    1. Inspect the log above for the fast-sync failure's root cause.\n"
+                        << "    2. Wipe the datadir manually: `rm -rf " << options->datadir << "`\n"
+                        << "       (including the retry sidecar: "
+                        << fastSyncRetrySidecarPath() << ").\n"
+                        << "    3. Fix the underlying issue (bitcoind v25+ with dumptxoutset, "
+                        << "`fastsync_dump_dir` writable, etc.) OR\n"
+                        << "       set `progressive_boot_mode = strict` in your config for a "
+                        << "fully dependency-free block-by-block resync.\n"
+                        << "  Exiting.";
+                throw InternalError(QStringLiteral("fast-sync crash recovery exhausted after "
+                                                   "%1 retry attempt(s); see log for details")
+                                    .arg(retryCount));
+            }
+            Warning() << "[crash-recovery] FAST_SYNC_IN_PROGRESS marker set from a prior "
+                      << "incomplete fast-sync attempt. Auto-wiping partial state and retrying "
+                      << "(attempt 1 of 1).";
+        } else {
+            Warning() << "[crash-recovery] FAST_SYNC_IN_PROGRESS marker set from a prior "
+                      << "progressive-mode crash; wiping partial state for a clean strict-mode "
+                      << "boot. This is not counted as a fast-sync retry.";
+        }
+        if (!performFastSyncCrashWipe()) {
+            Error() << "[crash-recovery] wipe failed — could not clean partial fast-sync state. "
+                    << "Wipe the datadir manually (`rm -rf " << options->datadir
+                    << "`) and restart.";
+            throw InternalError(QStringLiteral("fast-sync crash recovery wipe failed"));
+        }
+        if (progressiveMode) {
+            // Persist the retry counter BEFORE re-opening storage, so a crash during the
+            // re-open is still counted and the next boot correctly sees retry >= 1.
+            if (!writeFastSyncRetryCount(readFastSyncRetryCount() + 1)) {
+                Error() << "[crash-recovery] could not persist retry sidecar — refusing to "
+                        << "retry without a durable counter (would risk an infinite wipe loop "
+                        << "on repeated crashes). Wipe the datadir manually and restart.";
+                throw InternalError(QStringLiteral("could not persist fast-sync retry sidecar"));
+            }
+        } else {
+            // Strict mode: clear any stale progressive-mode counter.
+            clearFastSyncRetryCount();
+        }
+        Log() << "[crash-recovery] wipe complete; re-opening storage on clean datadir...";
+        storage = std::make_shared<Storage>(options);
+        conns += connect(storage.get(), &Storage::dbSuccessfullyOpened, this,
+                         &Controller::dbSuccessfullyOpened, Qt::DirectConnection);
+        storage->startup(); // may throw
+        Log() << "[crash-recovery] storage re-opened clean; proceeding with fresh "
+              << (progressiveMode ? "progressive" : "strict")
+              << " boot (Phase A will re-capture from zero).";
+    }
+
     loadPhaseAManifestFromDisk();
     if (!initPhaseASegmentCapture()) {
         Warning() << "Phase A segment capture is disabled due to initialization/recovery errors";

@@ -297,6 +297,20 @@ private:
     /// If --dump-sh was specified on CLI, this will execute at startup() time right after storage has been loaded. May throw.
     void dumpScriptHashes(const QString &fileName);
 
+    /// Fast-sync crash-recovery helpers. If a prior fast-sync attempt crashed between
+    /// `launchFastC3Builder` (which stamps FAST_SYNC_IN_PROGRESS) and `commitFastSyncReady`
+    /// (which clears it), the marker is still set on boot. We auto-wipe partial state and retry
+    /// once; a second crash with the same marker is a hard-fail. The retry counter lives in a
+    /// small sidecar file outside the wipe radius.
+    QString fastSyncRetrySidecarPath() const;
+    int readFastSyncRetryCount() const;
+    bool writeFastSyncRetryCount(int count);
+    void clearFastSyncRetryCount();
+    /// Close storage, wipe the DB subdir + Phase A segments + phase manifests + partial dump
+    /// files, and re-open storage on a clean datadir. Does NOT touch the retry sidecar (callers
+    /// persist and increment that themselves). Returns false if any unlink fails.
+    bool performFastSyncCrashWipe();
+
     /// Progressive Phase A manifest/checkpoint helpers. The manifest lives in datadir/phase_manifest.json
     QString phaseAManifestPath() const;
     void loadPhaseAManifestFromDisk();
