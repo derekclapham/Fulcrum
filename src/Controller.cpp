@@ -2108,6 +2108,17 @@ bool Controller::runPhaseCFastPipeline(const QString &trigger)
 
     Log() << "Phase C fast-sync start trigger: " << trigger;
 
+    // Claim the orchestration-active interlock. From this point until a terminal outcome
+    // (onFastC3Finished, a fatal exit, or a sync fallback), the state machine's GetBlocks
+    // dispatcher defers — no traditional addBlock() writes can pollute the canonical DRAs
+    // while we're mid-orchestration. The builder-active check (`if (fastC3Builder)`) alone is
+    // insufficient because the auto-dump RPC takes seconds-to-minutes to complete, during
+    // which fastC3Builder is still null. See Controller.h's fastSyncPipelineActive comment.
+    //
+    // The crash-recovery preconditions above already verified headers DRA is empty; claiming
+    // the flag here keeps it that way.
+    fastSyncPipelineActive = true;
+
     // Resolve snapshot source. Three mutually-exclusive branches:
     //
     //   1. Operator-provided path (fastsync_snapshot_path set) — regular file produced via
@@ -2124,13 +2135,24 @@ bool Controller::runPhaseCFastPipeline(const QString &trigger)
     // See enhancements/01-snapshot-fast-sync-spec.md §FAST-C.1 and the "Auto RPC trigger" open item
     // for the design rationale behind branch 2.
     if (!options->fastsyncSnapshotPath.isEmpty()) {
-        return runPhaseCFastPipelineWithPath(options->fastsyncSnapshotPath, trigger);
+        if (!runPhaseCFastPipelineWithPath(options->fastsyncSnapshotPath, trigger)) {
+            // Sync failure — release interlock so caller's fallback to traditional Phase C
+            // is allowed to dispatch block downloads.
+            fastSyncPipelineActive = false;
+            return false;
+        }
+        return true;
     }
     if (options->fastsyncAutoDump) {
-        return beginAutoDumpForFastPipeline(trigger);
+        if (!beginAutoDumpForFastPipeline(trigger)) {
+            fastSyncPipelineActive = false;
+            return false;
+        }
+        return true;
     }
     Log() << "Phase C fast-sync: no fastsync_snapshot_path configured and fastsync_auto_dump is "
              "disabled; unable to proceed.";
+    fastSyncPipelineActive = false;
     return false;
 }
 
@@ -2224,14 +2246,21 @@ bool Controller::runPhaseCFastPipelineWithPath(const QString &snapshotPath, cons
     Log() << "Phase C fast-sync: resolving snapshot base-block height via getblockheader "
           << baseHashHex << " ...";
 
-    auto onHeaderResult = [this, trigger, baseHashHex](const RPC::Message &resp) {
+    // Fallback helper — MUST release the orchestration interlock before handing off to
+    // runPhaseCProgressivePipeline, otherwise the progressive pipeline's state machine stays
+    // deferred and nothing catches up.
+    auto fallbackToProgressive = [this, trigger](const QString &why) {
+        Warning() << "Phase C fast-sync: " << why << ". Falling back.";
+        fastSyncPipelineActive = false;
+        runPhaseCProgressivePipeline(trigger);
+    };
+
+    auto onHeaderResult = [this, trigger, baseHashHex, fallbackToProgressive](const RPC::Message &resp) {
         const QVariantMap m = resp.result().toMap();
         bool ok = false;
         const auto h = m.value(QStringLiteral("height")).toLongLong(&ok);
         if (!ok || h < 0 || quint64(h) > std::numeric_limits<quint32>::max()) {
-            Warning() << "Phase C fast-sync: bitcoind returned unparseable height for "
-                      << baseHashHex << "; falling back.";
-            runPhaseCProgressivePipeline(trigger);
+            fallbackToProgressive(QStringLiteral("bitcoind returned unparseable height for %1").arg(baseHashHex));
             return;
         }
         const quint32 snapshotHeight = quint32(h);
@@ -2251,14 +2280,17 @@ bool Controller::runPhaseCFastPipelineWithPath(const QString &snapshotPath, cons
                          "proceeding without gap-fill supplement (FAST-C.3 will fail if a gap exists).";
         }
 
-        auto launchWithSupplement = [this, snapshotHeight, trigger](std::map<uint32_t, uint32_t> supplement) {
+        auto launchWithSupplement = [this, snapshotHeight, trigger, fallbackToProgressive]
+                                    (std::map<uint32_t, uint32_t> supplement) {
             Log() << "Phase C fast-sync: launching FAST-C.3 builder for [0, " << snapshotHeight
                   << "] (supplement covers " << supplement.size() << " heights)";
             QString startErr;
             if (!launchFastC3Builder(snapshotHeight, trigger, std::move(supplement), &startErr)) {
-                Warning() << "Phase C fast-sync: " << startErr << ". Falling back.";
-                runPhaseCProgressivePipeline(trigger);
+                // launchFastC3Builder failed to construct the builder — the interlock is still
+                // held, so the fallback helper releases it before handing off to progressive.
+                fallbackToProgressive(startErr);
             }
+            // On success, the interlock stays held until onFastC3Finished releases it.
         };
 
         if (phaseAEndOpt.has_value() && snapshotHeight > phaseAEnd) {
@@ -2269,25 +2301,21 @@ bool Controller::runPhaseCFastPipelineWithPath(const QString &snapshotPath, cons
                   << (gapEnd - gapStart + 1u) << " block(s) (" << gapStart << ".." << gapEnd
                   << ") from bitcoind before launching FAST-C.3.";
             fetchNTxGapFromBitcoind(gapStart, gapEnd, launchWithSupplement,
-                [this, trigger](const QString &err) {
-                    Warning() << "Phase C fast-sync: pre-pass gap-fill failed: " << err
-                              << ". Falling back.";
-                    runPhaseCProgressivePipeline(trigger);
+                [fallbackToProgressive](const QString &err) {
+                    fallbackToProgressive(QStringLiteral("pre-pass gap-fill failed: %1").arg(err));
                 });
         } else {
             // Happy path: Phase A covers the snapshot height; no supplement needed.
             launchWithSupplement({});
         }
     };
-    auto onHeaderError = [this, trigger, baseHashHex](const RPC::Message &resp) {
-        Warning() << "Phase C fast-sync: getblockheader " << baseHashHex
-                  << " returned error: " << resp.errorMessage() << ". Falling back.";
-        runPhaseCProgressivePipeline(trigger);
+    auto onHeaderError = [baseHashHex, fallbackToProgressive](const RPC::Message &resp) {
+        fallbackToProgressive(QStringLiteral("getblockheader %1 returned error: %2")
+                                  .arg(baseHashHex).arg(resp.errorMessage()));
     };
-    auto onHeaderFail = [this, trigger, baseHashHex](const RPC::Message::Id &, const QString &msg) {
-        Warning() << "Phase C fast-sync: getblockheader " << baseHashHex
-                  << " transport failure: " << msg << ". Falling back.";
-        runPhaseCProgressivePipeline(trigger);
+    auto onHeaderFail = [baseHashHex, fallbackToProgressive](const RPC::Message::Id &, const QString &msg) {
+        fallbackToProgressive(QStringLiteral("getblockheader %1 transport failure: %2")
+                                  .arg(baseHashHex).arg(msg));
     };
 
     bitcoindmgr->submitRequest(this, IdMixin::newId(), QStringLiteral("getblockheader"),
@@ -2378,10 +2406,19 @@ bool Controller::beginAutoDumpForFastPipeline(const QString &trigger)
         Log() << "Phase C fast-sync: auto-dump complete — coins_written=" << coinsWritten
               << " base_hash=" << baseHash << " path=" << writtenPath;
 
+        // Post-dump sanity + continuation. Any failure branch here MUST release the orchestration
+        // interlock before surfacing to the progressive fallback, or the state machine will stay
+        // deferred forever and the fallback syncs nothing.
+        auto abortAndFallback = [this, trigger](const QString &why) {
+            Warning() << "Phase C fast-sync: " << why << ". Falling back to traditional Phase C.";
+            fastSyncPipelineActive = false;
+            runPhaseCProgressivePipeline(trigger);
+        };
+
         if (!QFile::exists(partialPath)) {
-            Warning() << "Phase C fast-sync: auto-dump RPC reported success but file "
-                      << partialPath << " does not exist. Aborting.";
             QFile::remove(partialPath);
+            abortAndFallback(QStringLiteral("auto-dump RPC reported success but file %1 does not exist")
+                                 .arg(partialPath));
             return;
         }
 
@@ -2390,16 +2427,15 @@ bool Controller::beginAutoDumpForFastPipeline(const QString &trigger)
         // wraps rename(2) on POSIX.
         if (QFile::exists(finalPath)) QFile::remove(finalPath);
         if (!QFile::rename(partialPath, finalPath)) {
-            Warning() << "Phase C fast-sync: cannot rename " << partialPath << " to " << finalPath
-                      << "; aborting.";
+            abortAndFallback(QStringLiteral("cannot rename %1 to %2").arg(partialPath).arg(finalPath));
             return;
         }
 
-        // Continue the pipeline with the freshly-written snapshot.
+        // Continue the pipeline with the freshly-written snapshot. runPhaseCFastPipelineWithPath
+        // inherits the orchestration interlock; its own terminal paths release it.
         if (!runPhaseCFastPipelineWithPath(finalPath, trigger)) {
-            Warning() << "Phase C fast-sync: auto-dump produced a snapshot at " << finalPath
-                      << " but the pipeline refused to continue. Falling back to traditional Phase C.";
-            runPhaseCProgressivePipeline(trigger);
+            abortAndFallback(QStringLiteral("auto-dump produced a snapshot at %1 but the pipeline "
+                                            "refused to continue").arg(finalPath));
         }
     };
 
@@ -2410,6 +2446,10 @@ bool Controller::beginAutoDumpForFastPipeline(const QString &trigger)
     // the failure branches).
     auto onDumpError = [this, absPartial](const RPC::Message &resp) {
         emit downloadingBlocks(false);
+        // Release the orchestration interlock before Fatal() schedules qApp->quit(). Fatal's
+        // quit runs on the next event-loop tick, and we don't want any state-machine tick in
+        // between blocked on a stale flag.
+        fastSyncPipelineActive = false;
         const QString errMsg = resp.errorMessage();
         // The two most common failure modes and the exact fix-it the operator needs.
         Fatal() << "Phase C fast-sync: auto-dump FAILED. bitcoind refused `dumptxoutset " << absPartial
@@ -2430,6 +2470,8 @@ bool Controller::beginAutoDumpForFastPipeline(const QString &trigger)
 
     auto onDumpFail = [this, absPartial](const RPC::Message::Id &, const QString &msg) {
         emit downloadingBlocks(false);
+        // See onDumpError for why we release the interlock before Fatal().
+        fastSyncPipelineActive = false;
         Fatal() << "Phase C fast-sync: auto-dump RPC transport failure while writing " << absPartial
                 << ": " << msg << ". This means bitcoind disconnected or Fulcrum's "
                    "configured fastsync_dump_timeout_secs (" << options->fastsyncDumpTimeoutSecs
@@ -2649,11 +2691,17 @@ void Controller::onFastC3Finished(bool ok, const QString &message, const QString
     // attempt (e.g. operator reconfigures and restarts Fulcrum).
     fastC3Builder.reset();
 
-    if (!ok) {
-        Warning() << "FAST-C.3 builder reported failure: " << message
-                  << ". Falling back to traditional Phase C replay.";
+    // Any fallback exit must release the orchestration interlock — otherwise the progressive
+    // pipeline's state machine stays deferred forever.
+    auto fallbackToProgressive = [this, trigger](const QString &why) {
+        Warning() << why << ". Falling back to traditional Phase C replay.";
+        fastSyncPipelineActive = false;
         runPhaseCProgressivePipeline(trigger);
         AGAIN();
+    };
+
+    if (!ok) {
+        fallbackToProgressive(QStringLiteral("FAST-C.3 builder reported failure: %1").arg(message));
         return;
     }
 
@@ -2662,10 +2710,7 @@ void Controller::onFastC3Finished(bool ok, const QString &message, const QString
     // smokeEndHeight). Don't try FAST-C.2/6; fall back to traditional Phase C which will take
     // over from wherever FAST-C.3 left off.
     if (fastSyncState.smokeMode) {
-        Log() << "FAST-C.3 smoke-test range complete; FAST-C.2/6 suppressed. "
-              << "Falling back to traditional Phase C for the remaining blocks.";
-        runPhaseCProgressivePipeline(trigger);
-        AGAIN();
+        fallbackToProgressive(QStringLiteral("FAST-C.3 smoke-test range complete; FAST-C.2/6 suppressed"));
         return;
     }
 
@@ -2675,10 +2720,8 @@ void Controller::onFastC3Finished(bool ok, const QString &message, const QString
     // bitcoind RPCs.
     QString err;
     if (!runFastC2UtxoBulkLoad(&err)) {
-        Warning() << err << ". Falling back to traditional Phase C (the DB may be in an "
-                  << "inconsistent state; operator may need to wipe and resync).";
-        runPhaseCProgressivePipeline(trigger);
-        AGAIN();
+        fallbackToProgressive(QStringLiteral("%1 (the DB may be in an inconsistent state; "
+                                             "operator may need to wipe and resync)").arg(err));
         return;
     }
 
@@ -2702,12 +2745,18 @@ void Controller::onFastC3Finished(bool ok, const QString &message, const QString
           << " is still in the main chain ...";
 
     auto onReorgResult = [this, trigger](const RPC::Message &resp) {
+        // Every terminal branch in this callback releases the orchestration interlock. The
+        // happy path (PHASE_C_READY set) transitions control of block downloads back to the
+        // state machine's regular flow (tip catch-up via addBlock). The abort branches leave
+        // the DB in its current state; the server never serves until a later attempt or a
+        // manual operator intervention.
         const QVariantMap m = resp.result().toMap();
         bool ok = false;
         const auto confirmations = m.value(QStringLiteral("confirmations")).toLongLong(&ok);
         if (!ok) {
             Warning() << "FAST-C.6 pre-commit: bitcoind returned unparseable 'confirmations' "
                       << "on the base-block getblockheader; aborting fast-sync commit.";
+            fastSyncPipelineActive = false;
             return;
         }
         if (confirmations < 0) {
@@ -2716,12 +2765,14 @@ void Controller::onFastC3Finished(bool ok, const QString &message, const QString
                       << "Refusing to flip PHASE_C_READY. Wipe datadir and retry with a fresh "
                       << "snapshot, or fall back to traditional Phase C on next boot.";
             // PHASE_C_READY stays unset; partial DB state is recoverable via wipe or retry.
+            fastSyncPipelineActive = false;
             return;
         }
         QString err;
         if (!storage->commitFastSyncReady(&err)) {
             Warning() << "FAST-C.6 commit failed: " << err
                       << ". DB is in an ambiguous state — investigate before retrying.";
+            fastSyncPipelineActive = false;
             return;
         }
         Log() << "Snapshot fast-sync complete: PHASE_C_READY set at height "
@@ -2729,6 +2780,8 @@ void Controller::onFastC3Finished(bool ok, const QString &message, const QString
               << " (base block confirmed with " << confirmations << " confirmations). "
               << "Tip catch-up for [" << (fastSyncState.snapshotHeight + 1)
               << ", bitcoind tip] will proceed via traditional addBlock on the next poll.";
+        fastSyncPipelineActive = false; // hand off to state machine for tip catch-up
+        Q_UNUSED(trigger);
         AGAIN();
     };
     auto onReorgError = [this, baseHashHex](const RPC::Message &resp) {
@@ -2736,11 +2789,13 @@ void Controller::onFastC3Finished(bool ok, const QString &message, const QString
                   << " returned error (snapshot base may have been orphaned): "
                   << resp.errorMessage()
                   << ". Refusing to flip PHASE_C_READY.";
+        fastSyncPipelineActive = false;
     };
     auto onReorgFail = [this, baseHashHex](const RPC::Message::Id &, const QString &msg) {
         Warning() << "FAST-C.6 pre-commit: getblockheader " << baseHashHex
                   << " transport failure: " << msg
                   << ". Refusing to flip PHASE_C_READY (conservative — bitcoind may be down).";
+        fastSyncPipelineActive = false;
     };
 
     bitcoindmgr->submitRequest(this, IdMixin::newId(), QStringLiteral("getblockheader"),
@@ -5243,16 +5298,27 @@ void Controller::process(bool beSilentIfUpToDate)
     } else if (sm->state == State::GetBlocks) {
         FatalAssert(sm->ht >= 0, "Inconsistent state -- sm->ht cannot be negative in State::GetBlocks! FIXME!"); // paranoia
 
-        // FAST-C.3 interlock: if the snapshot-fast-sync history-index builder is active, the state
-        // machine MUST NOT spawn block-download tasks — those would drive traditional addBlock() via
-        // on_putBlock(), racing with the builder on the shared DRA-backed CFs (headers, txnum2txhash)
-        // and triggering the "TxNum file and internal txNumNext counter disagree" FATAL. We park
-        // here; the builder's `finished` signal runs onFastC3Finished which in turn calls
-        // runPhaseCProgressivePipeline, at which point the state machine picks up naturally from
-        // wherever the builder left off.
-        if (fastC3Builder) {
-            DebugM("GetBlocks: deferring block download — FAST-C.3 builder is active");
-            return; // process() will be re-entered from onFastC3Finished / normal polling
+        // Fast-sync orchestration interlock: the state machine MUST NOT spawn block-download tasks
+        // while any fast-sync orchestration is active — traditional addBlock() via on_putBlock()
+        // would race against FAST-C.3's writer on the shared DRA-backed CFs (headers, txnum2txhash)
+        // and either trigger "TxNum file and internal txNumNext counter disagree" FATALs or (worse)
+        // silently leave the DRA non-empty before FAST-C.3 even starts, causing the pre-pass's
+        // `applyFastSyncBlock(0)` to find non-zero writer state and abort.
+        //
+        // Two flags gate this:
+        //   - `fastC3Builder` — live only while the FAST-C.3 builder itself is running.
+        //   - `fastSyncPipelineActive` — covers the broader orchestration window: dispatcher entry
+        //     through final terminal outcome (success commit, fallback, or fatal exit). In Stage 2
+        //     the auto-dump RPC can take 30 seconds to 45 minutes with fastC3Builder still null;
+        //     this flag stops the state machine from dispatching downloads during that window.
+        //
+        // Both flags are released by the orchestrator's own terminal paths — see
+        // onFastC3Finished, onReorgResult/Error/Fail, onDumpError/Fail, fallbackToProgressive.
+        if (fastC3Builder || fastSyncPipelineActive) {
+            DebugM("GetBlocks: deferring block download — fast-sync orchestration active "
+                   "(fastC3Builder=", bool(fastC3Builder),
+                   ", fastSyncPipelineActive=", fastSyncPipelineActive, ")");
+            return; // process() will be re-entered from terminal callback / normal polling
         }
         size_t base = size_t(storage->latestTip().first + 1);
         const bool progressiveFastPath = shouldUseProgressivePhaseAFastPath();

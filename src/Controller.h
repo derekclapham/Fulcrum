@@ -237,6 +237,15 @@ private:
     /// runPhaseCFastPipeline, cleared by onFastC3Finished. Null at all other times.
     std::unique_ptr<FastHistoryIndexBuilder> fastC3Builder;
 
+    /// True from the moment runPhaseCFastPipeline's dispatcher is entered until a terminal
+    /// outcome is reached (fast-sync completed, permanently fell back, or fatal-exited). This
+    /// covers the async orchestration window that fastC3Builder-alone misses: the ~0.1-45 min
+    /// gap between "we've decided to attempt fast-sync" and "the builder is actually writing".
+    /// The state machine's GetBlocks dispatcher checks this so it doesn't race with fast-sync
+    /// orchestration and pollute the canonical DRAs via traditional addBlock(). See the
+    /// interlock comment in Controller::process() around State::GetBlocks for background.
+    bool fastSyncPipelineActive = false;
+
     /// Fast-sync per-run state. Populated when a fast-sync attempt starts, cleared when it
     /// finishes (success or failure). All fields are meaningful only while fastC3Builder is
     /// non-null or immediately after completion.
