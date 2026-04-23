@@ -185,9 +185,22 @@ signals:
     /// when new blocks arrive); this is emitted every time we successfully poll the mempool for new txns.
     void synchedMempool();
 
+public:
+    /// Concise phase/progress blob for the `/progress` HTTP endpoint. Thread-safe (dispatches
+    /// onto Controller's thread via Util::LambdaOnObject). Returns a focused JSON-serialisable
+    /// map: mode, phase, phase_markers, current_height, daemon_height, pct (0-100 or null).
+    /// Unlike `statsSafe()` which returns the full internal state dump, this is a stable
+    /// operator-facing surface intended for monitoring. Always available — the /progress
+    /// HTTP endpoint starts with the stats server, independent of the RPC server gate
+    /// (which now only binds at PHASE_C_READY).
+    QVariantMap progressStatusSafe(int timeout_ms = 5000) const;
+
 protected:
     Stats stats() const override; // from StatsMixin
     Stats debug(const StatsParams &) const override; // from StatsMixin
+
+    /// Thread-local implementation of progressStatusSafe. Must be called on Controller's thread.
+    QVariantMap progressStatus() const;
 
 protected slots:
     void process(bool beSilentIfUpToDate); ///< generic callback to advance state

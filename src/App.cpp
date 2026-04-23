@@ -2013,7 +2013,7 @@ void App::start_httpServer(const Options::Interface &iface)
     std::shared_ptr<SimpleHttpServer> server(new SimpleHttpServer(iface.first, iface.second, 16384));
     httpServers.push_back(server);
     server->tryStart(); // may throw, waits for server to start
-    server->set404Message("Error: Unknown endpoint. /stats & /debug are the only valid endpoint I understand.\r\n");
+    server->set404Message("Error: Unknown endpoint. /stats, /debug, and /progress are the only valid endpoints I understand.\r\n");
     static const auto CRLF = QByteArrayLiteral("\r\n");
     server->addEndpoint("/stats",[this](SimpleHttpServer::Request &req){
         req.response.contentType = "application/json; charset=utf-8";
@@ -2027,6 +2027,16 @@ void App::start_httpServer(const Options::Interface &iface)
         auto stats = controller->debugSafe(params);
         stats = stats.isNull() ? QVariantList{QVariant()} : stats;
         req.response.data = Json::toUtf8(stats, false) + CRLF; // may throw -- caller will handle exception
+    });
+    // /progress — concise phase/progress blob for monitoring. Stable shape (no churn from
+    // internal metrics). Available immediately when the stats server starts, independent of
+    // the RPC-server gate (which binds only at PHASE_C_READY — see "abandon early serving"
+    // commit). Operators can poll this to watch a cold progressive boot progress through
+    // Phase A -> B -> C -> TipCatchup -> UpToDate.
+    server->addEndpoint("/progress",[this](SimpleHttpServer::Request &req){
+        req.response.contentType = "application/json; charset=utf-8";
+        auto blob = QVariant(controller->progressStatusSafe());
+        req.response.data = Json::toUtf8(blob, false) + CRLF; // may throw
     });
 }
 

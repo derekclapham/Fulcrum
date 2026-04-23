@@ -6416,6 +6416,101 @@ auto Controller::stats() const -> Stats
     return st;
 }
 
+QVariantMap Controller::progressStatus() const
+{
+    // Called on Controller's own thread. Returns a concise operator-facing progress blob.
+    // Designed for the `/progress` HTTP endpoint: stable shape, no churn from internal metrics.
+    //
+    // Field notes:
+    //   - `phase` is a derived string. See the derivation ladder in the body.
+    //   - `daemon_height` is the last-observed bitcoind tip (populated by the polling state
+    //     machine). Can lag a few seconds behind bitcoind's actual tip. null when unknown.
+    //   - `pct` is null until we have both `current_height >= 0` and `daemon_height > 0`.
+    //   - `phase_markers` exposes the three durable phase markers; these are the ground truth.
+
+    QVariantMap out;
+    if (!storage) {
+        out["mode"] = options->progressiveBootModeString();
+        out["phase"] = "Bootstrap";
+        return out;
+    }
+
+    const auto [currentTip, _tipHash] = storage->latestTip();
+    (void)_tipHash;
+    const bool phaseA = storage->isPhaseAReady();
+    const bool phaseB = storage->isPhaseBReady();
+    const bool phaseC = storage->isPhaseCReady();
+
+    // Daemon height: peek at the state-machine's latest observed value. sm lives behind
+    // smLock; use a shared lock since we only read.
+    std::optional<qint64> daemonHeight;
+    {
+        std::shared_lock g(smLock);
+        if (sm && sm->ht >= 0)
+            daemonHeight = sm->ht;
+    }
+
+    // Derive phase string:
+    //   - no phase A: Bootstrap or PhaseA-BlockCapture (we're capturing)
+    //   - phase A done, phase B not done: PhaseB-TxhashIndex
+    //   - phase B done, phase C not done: PhaseC-* (fast-sync in progress)
+    //   - phase C done, but tip not synced yet: PhaseC-TipCatchup
+    //   - phase C done + tip synced: UpToDate
+    QString phaseName;
+    if (!phaseA) {
+        // Distinguish bootstrap (no captured blocks yet) from in-progress capture.
+        phaseName = currentTip < 0 ? QStringLiteral("Bootstrap") : QStringLiteral("PhaseA-BlockCapture");
+    } else if (!phaseB) {
+        phaseName = QStringLiteral("PhaseB-TxhashIndex");
+    } else if (!phaseC) {
+        // Phase C fast-sync subphase. The sub-phase is tracked in fastSyncPipelineActive +
+        // fastSyncState, but surfacing that cleanly would require locking the state machine
+        // for each field. Collapse to the umbrella string for the status blob; operators
+        // who want finer granularity can `tail -f` the log for [C-*] tags.
+        phaseName = QStringLiteral("PhaseC");
+    } else {
+        // Phase C ready. Either catching up to tip or fully up-to-date.
+        if (daemonHeight.has_value() && currentTip >= 0 && *daemonHeight > currentTip)
+            phaseName = QStringLiteral("PhaseC-TipCatchup");
+        else
+            phaseName = QStringLiteral("UpToDate");
+    }
+
+    // Percentage complete. Only meaningful if we know the target.
+    QVariant pct;
+    if (phaseC && daemonHeight.has_value() && currentTip >= *daemonHeight) {
+        pct = 100.0;
+    } else if (daemonHeight.has_value() && *daemonHeight > 0 && currentTip >= 0) {
+        const double num = double(currentTip);
+        const double denom = double(*daemonHeight);
+        pct = std::round(num * 10000.0 / denom) / 100.0;
+    }
+
+    out["mode"] = options->progressiveBootModeString();
+    out["phase"] = phaseName;
+    out["phase_complete"] = phaseC;
+    out["current_height"] = currentTip >= 0 ? QVariant(currentTip) : QVariant();
+    out["daemon_height"] = daemonHeight.has_value() ? QVariant(qlonglong(*daemonHeight)) : QVariant();
+    out["pct"] = pct;
+    out["phase_markers"] = QVariantMap{
+        { "PHASE_A_READY", phaseA },
+        { "PHASE_B_READY", phaseB },
+        { "PHASE_C_READY", phaseC },
+    };
+    return out;
+}
+
+QVariantMap Controller::progressStatusSafe(const int timeout_ms) const
+{
+    try {
+        return Util::LambdaOnObject<QVariantMap>(
+            this, [this]{ return progressStatus(); }, timeout_ms);
+    } catch (const std::exception &e) {
+        DebugM("progressStatusSafe dispatch failed: ", e.what());
+        return QVariantMap{{ "error", e.what() }};
+    }
+}
+
 auto Controller::debug(const StatsParams &p) const -> Stats // from StatsMixin
 {
     QVariantMap ret;
