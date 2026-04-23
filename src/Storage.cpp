@@ -4748,7 +4748,7 @@ bool Storage::bulkLoadUtxosFromSnapshot(::CoreUtxoSetReader::Reader &reader,
         return false;
     }
 
-    Log() << "Snapshot bulk-load complete: " << totalEntries << " utxos written in " << t0.msecStr() << " msec";
+    Log() << "[C-UtxoBulkLoad] bulk-load complete: " << totalEntries << " utxos written in " << t0.msecStr() << " msec";
 
     // Sampled consistency validator. For every entry we stashed during the stream, re-read its
     // (TXO → TXOInfo) from the utxoset CF and compare against the expected serialized bytes.
@@ -4832,7 +4832,7 @@ bool Storage::bulkLoadUtxosFromSnapshot(::CoreUtxoSetReader::Reader &reader,
             }
         }
 
-        Log() << "Snapshot bulk-load: sampled validator passed " << checked << "/" << checked
+        Log() << "[C-UtxoBulkLoad] sampled validator passed " << checked << "/" << checked
               << " spot-checks in " << tValidate.msecStr() << " msec";
     }
 
@@ -4885,7 +4885,10 @@ bool Storage::applyFastSyncBlock(BlockHeight height,
         // Sequential-append invariant checks — these catch orchestrator bugs early.
         const auto nHeadersPre = p->db.headersDRA->numRecords();
         const auto nTxNumsPre  = p->db.txNumsDRA->numRecords();
-        DebugM("applyFastSyncBlock: entry height=", height, " txNum0=", txNum0,
+        // Trace-level: fires once per block (130k+ lines on signet). See spec 03 §4 — per-block
+        // cadence belongs at Trace, not Debug, so `--debug` stays usable for sub-step
+        // diagnostics without drowning in per-block entries.
+        TraceM("[C-HistoryIndexBuild] applyFastSyncBlock: height=", height, " txNum0=", txNum0,
                " nTxs=", parsed.txs.size(),
                " headersDRA.numRecords=", nHeadersPre, " txNumsDRA.numRecords=", nTxNumsPre);
         if (nHeadersPre != height) {
@@ -5158,18 +5161,18 @@ bool Storage::commitFastSyncReady(QString *errorOut)
         ExclusiveLockGuard g(p->blocksLock);
 
         if (!p->db.meta) {
-            if (errorOut) *errorOut = QStringLiteral("commitFastSyncReady: DB not open");
+            if (errorOut) *errorOut = QStringLiteral("[C-ValidateAndCommit] DB not open");
             return false;
         }
         if (!p->progressiveReadiness.phaseBReadyCachedVal) {
-            if (errorOut) *errorOut = QStringLiteral("commitFastSyncReady: PHASE_B_READY is not set");
+            if (errorOut) *errorOut = QStringLiteral("[C-ValidateAndCommit] PHASE_B_READY is not set");
             return false;
         }
 
         rocksdb::WriteBatch batch;
         // Flip PHASE_C_READY.
         if (auto st = batch.Put(p->db.meta, kPhaseCReady, kTrue); !st.ok()) {
-            if (errorOut) *errorOut = QStringLiteral("commitFastSyncReady: batch Put PHASE_C_READY failed: %1")
+            if (errorOut) *errorOut = QStringLiteral("[C-ValidateAndCommit] batch Put PHASE_C_READY failed: %1")
                                           .arg(StatusString(st));
             return false;
         }
@@ -5181,7 +5184,7 @@ bool Storage::commitFastSyncReady(QString *errorOut)
         // Replace the last byte ':' with ';' for the exclusive upper bound.
         endKey[endKey.size() - 1] = char(kPhaseBTxHashHeightPrefix.back() + 1);
         if (auto st = batch.DeleteRange(p->db.meta, ToSlice(beginKey), ToSlice(endKey)); !st.ok()) {
-            if (errorOut) *errorOut = QStringLiteral("commitFastSyncReady: batch DeleteRange phase_b_txh failed: %1")
+            if (errorOut) *errorOut = QStringLiteral("[C-ValidateAndCommit] batch DeleteRange phase_b_txh failed: %1")
                                           .arg(StatusString(st));
             return false;
         }
@@ -5189,7 +5192,7 @@ bool Storage::commitFastSyncReady(QString *errorOut)
         // committed. This write is part of the same atomic batch as PHASE_C_READY flip and the
         // phase_b_txh DeleteRange, so a crash between these three operations is not possible.
         if (auto st = batch.Put(p->db.meta, kFastSyncInProgress, kFalse); !st.ok()) {
-            if (errorOut) *errorOut = QStringLiteral("commitFastSyncReady: batch Put FAST_SYNC_IN_PROGRESS=false failed: %1")
+            if (errorOut) *errorOut = QStringLiteral("[C-ValidateAndCommit] batch Put FAST_SYNC_IN_PROGRESS=false failed: %1")
                                           .arg(StatusString(st));
             return false;
         }
@@ -5198,7 +5201,7 @@ bool Storage::commitFastSyncReady(QString *errorOut)
         // want to be durable regardless of what happens next — it's the transition from
         // "fast-sync window" back to normal operation.
         if (auto st = p->db->Write(p->db.defWriteOpts, &batch); !st.ok()) {
-            if (errorOut) *errorOut = QStringLiteral("commitFastSyncReady: RocksDB Write failed: %1")
+            if (errorOut) *errorOut = QStringLiteral("[C-ValidateAndCommit] RocksDB Write failed: %1")
                                           .arg(StatusString(st));
             return false;
         }
@@ -5206,10 +5209,10 @@ bool Storage::commitFastSyncReady(QString *errorOut)
         // Update in-memory cached flag to match. Downstream code reads this without hitting RocksDB.
         p->progressiveReadiness.phaseCReadyCachedVal = 1;
 
-        Log() << "commitFastSyncReady: PHASE_C_READY set; phase_b_txh:* temp index purged.";
+        Log() << "[C-ValidateAndCommit] PHASE_C_READY set; phase_b_txh:* temp index purged.";
         return true;
     } catch (const std::exception &e) {
-        if (errorOut) *errorOut = QStringLiteral("commitFastSyncReady exception: %1").arg(QString::fromUtf8(e.what()));
+        if (errorOut) *errorOut = QStringLiteral("[C-ValidateAndCommit] commit exception: %1").arg(QString::fromUtf8(e.what()));
         return false;
     }
 }

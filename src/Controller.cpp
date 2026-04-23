@@ -906,7 +906,7 @@ void Controller::updatePhaseCProgressForStrictReplay(const unsigned height, cons
     persistPhaseCManifest(kPhaseManifestStateCRunning, phaseCProgress.checkpointHeight, false, true);
     if (!reason.isEmpty()) {
         const auto blockDateDisplay = formatBlockDateSuffix(storage.get(), phaseCProgress.checkpointHeight);
-        Log() << "Phase C checkpoint commit: checkpoint=" << phaseCProgress.checkpointHeight
+        Log() << "[C] checkpoint commit: checkpoint=" << phaseCProgress.checkpointHeight
               << ", commit_seq=" << qulonglong(phaseCProgress.commitSeq)
               << ", reorg_epoch=" << qulonglong(phaseCProgress.reorgEpoch)
               << ", reason=" << reason.toString()
@@ -929,7 +929,7 @@ void Controller::notePhaseCReorgEvent(const unsigned priorTip, const unsigned ne
 
     if (storage->isPhaseCReady()) {
         storage->setPhaseCReady(false);
-        Log() << "Phase C reorg guard: cleared PHASE_C_READY after reorg depth=" << depth;
+        Log() << "[C] reorg guard: cleared PHASE_C_READY after reorg depth=" << depth;
     }
 
     ++phaseCProgress.reorgEpoch;
@@ -938,7 +938,7 @@ void Controller::notePhaseCReorgEvent(const unsigned priorTip, const unsigned ne
         phaseCProgress.checkpointHeight = newTip;
         phaseCProgress.blocksSinceCheckpoint = 0u;
         ++phaseCProgress.commitSeq;
-        Log() << "Phase C bounded rewind: depth=" << depth
+        Log() << "[C] bounded rewind: depth=" << depth
               << " exceeded phase_c_reorg_delta_window_blocks=" << window
               << ", rewinding checkpoint to " << newTip;
     } else if (phaseCProgress.checkpointHeight > newTip) {
@@ -1048,7 +1048,7 @@ bool Controller::runPhaseBRunGeneration(std::optional<unsigned> *checkpointOut,
 
     QDir runDir(phaseBRunDirPath());
     if (!runDir.exists() && !QDir().mkpath(runDir.path())) {
-        Warning() << "Phase B run generation: unable to create run dir: " << runDir.path();
+        Warning() << "[B-RunGen] unable to create run dir: " << runDir.path();
         return false;
     }
 
@@ -1144,7 +1144,7 @@ bool Controller::runPhaseBRunGeneration(std::optional<unsigned> *checkpointOut,
 
     const auto existingRunInfos = runDir.entryInfoList({kPhaseBRunFilePattern}, QDir::Files, QDir::Name);
     if (!QFile::exists(runManifestPath) && !existingRunInfos.isEmpty()) {
-        Warning() << "Phase B run generation: run files exist but run manifest is missing; resetting run artifacts";
+        Warning() << "[B-RunGen] run files exist but run manifest is missing; resetting run artifacts";
         clearPhaseBArtifactsForFreshRun();
         completedSourceFiles.clear();
         runGenerationComplete = false;
@@ -1163,14 +1163,14 @@ bool Controller::runPhaseBRunGeneration(std::optional<unsigned> *checkpointOut,
                 *runRecordsOut = totalRunRecords;
             if (runFilesOut)
                 *runFilesOut = totalRunFiles;
-            Log() << "Phase B run generation: run manifest already complete, reusing existing runs "
+            Log() << "[B-RunGen] run manifest already complete, reusing existing runs "
                   << "(files=" << qulonglong(totalRunFiles)
                   << ", records=" << qulonglong(totalRunRecords)
                   << ", checkpoint=" << (maxHeightSeen.has_value() ? QString::number(*maxHeightSeen) : QStringLiteral("<none>"))
                   << ")";
             return true;
         }
-        Warning() << "Phase B run generation: run manifest says complete but no run files exist; rebuilding.";
+        Warning() << "[B-RunGen] run manifest says complete but no run files exist; rebuilding.";
         runGenerationComplete = false;
         completedSourceFiles.clear();
     }
@@ -1210,12 +1210,12 @@ bool Controller::runPhaseBRunGeneration(std::optional<unsigned> *checkpointOut,
             m["phase_b_checkpoint_height"] = qulonglong(*maxHeightSeen);
         QSaveFile sf(runManifestPath);
         if (!sf.open(QIODevice::WriteOnly | QIODevice::Text)) {
-            Warning() << "Phase B run generation: unable to write run manifest: " << sf.fileName() << ": " << sf.errorString();
+            Warning() << "[B-RunGen] unable to write run manifest: " << sf.fileName() << ": " << sf.errorString();
             return false;
         }
         const auto json = QJsonDocument::fromVariant(m).toJson(QJsonDocument::Indented);
         if (sf.write(json) != json.size() || !sf.commit()) {
-            Warning() << "Phase B run generation: failed to persist run manifest: " << sf.fileName() << ": " << sf.errorString();
+            Warning() << "[B-RunGen] failed to persist run manifest: " << sf.fileName() << ": " << sf.errorString();
             return false;
         }
         return true;
@@ -1233,7 +1233,7 @@ bool Controller::runPhaseBRunGeneration(std::optional<unsigned> *checkpointOut,
                                      .arg(shardRunIndex[shard]++, 6, 10, QLatin1Char('0'));
         QSaveFile sf(runDir.filePath(fileName));
         if (!sf.open(QIODevice::WriteOnly)) {
-            Warning() << "Phase B run generation: unable to open run file: " << sf.fileName() << ": " << sf.errorString();
+            Warning() << "[B-RunGen] unable to open run file: " << sf.fileName() << ": " << sf.errorString();
             return false;
         }
         QDataStream ds(&sf);
@@ -1244,12 +1244,12 @@ bool Controller::runPhaseBRunGeneration(std::optional<unsigned> *checkpointOut,
         for (const auto &rec : buf) {
             ds << quint32(rec.height);
             if (sf.write(rec.txhash.data(), qint64(rec.txhash.size())) != qint64(rec.txhash.size())) {
-                Warning() << "Phase B run generation: short write for run file: " << sf.fileName();
+                Warning() << "[B-RunGen] short write for run file: " << sf.fileName();
                 return false;
             }
         }
         if (!sf.commit()) {
-            Warning() << "Phase B run generation: failed to commit run file: " << sf.fileName() << ": " << sf.errorString();
+            Warning() << "[B-RunGen] failed to commit run file: " << sf.fileName() << ": " << sf.errorString();
             return false;
         }
         totalRunRecords += quint64(buf.size());
@@ -1267,7 +1267,7 @@ bool Controller::runPhaseBRunGeneration(std::optional<unsigned> *checkpointOut,
         return true;
     };
 
-    Log() << "Phase B run generation: building sharded/sorted runs from " << qulonglong(files.size())
+    Log() << "[B-RunGen] building sharded/sorted runs from " << qulonglong(files.size())
           << " capture files, shards=" << qulonglong(shardCount)
           << ", flush_threshold_records=" << qulonglong(flushThresholdRecords)
           << ", target_checkpoint=" << (targetCheckpoint.has_value() ? QString::number(*targetCheckpoint)
@@ -1282,14 +1282,14 @@ bool Controller::runPhaseBRunGeneration(std::optional<unsigned> *checkpointOut,
     unsigned lastRunGenHeightLogged = 0u;
     for (int i = 0; i < files.size(); ++i) {
         if (shutdownRequested(&stopFlag)) {
-            Log() << "Phase B run generation: cancelled";
+            Log() << "[B-RunGen] cancelled";
             return false;
         }
         const auto fileName = files.at(i);
         if (completedSourceFiles.contains(fileName))
             continue;
         const auto path = segDir.filePath(fileName);
-        Log() << "Phase B run generation: [" << (i + 1) << "/" << files.size()
+        Log() << "[B-RunGen] [" << (i + 1) << "/" << files.size()
               << "] scanning " << fileName;
 
         auto payloadCb = [&](const QByteArray &payload) {
@@ -1331,7 +1331,7 @@ bool Controller::runPhaseBRunGeneration(std::optional<unsigned> *checkpointOut,
                 }
                 if (h != lastRunGenHeightLogged || pctBucket != lastRunGenPctBucket) {
                     const auto blockDateDisplay = formatBlockDateSuffix(storage.get(), h);
-                    Log() << "Phase B run generation progress: max_height_seen=" << h
+                    Log() << "[B-RunGen] progress: max_height_seen=" << h
                           << pctDetail
                           << ", frames_seen=" << qulonglong(runGenFramesSeen)
                           << ", tx_hashes_seen=" << qulonglong(runGenTxHashesSeen)
@@ -1348,13 +1348,13 @@ bool Controller::runPhaseBRunGeneration(std::optional<unsigned> *checkpointOut,
 
         const auto stats = recoverPhaseAFrameFile(path, nullptr, {}, [this] { return shutdownRequested(&stopFlag); }, {}, payloadCb);
         if (stats.aborted || shutdownRequested(&stopFlag)) {
-            Log() << "Phase B run generation: cancelled while scanning " << fileName;
+            Log() << "[B-RunGen] cancelled while scanning " << fileName;
             return false;
         }
         if (generationFailed)
             return false;
         if (!stats.ok) {
-            Warning() << "Phase B run generation: unable to recover " << fileName << ", aborting run build";
+            Warning() << "[B-RunGen] unable to recover " << fileName << ", aborting run build";
             return false;
         }
         completedSourceFiles.insert(fileName);
@@ -1374,7 +1374,7 @@ bool Controller::runPhaseBRunGeneration(std::optional<unsigned> *checkpointOut,
     if (runFilesOut)
         *runFilesOut = totalRunFiles;
 
-    Log() << "Phase B run generation complete: run_files=" << qulonglong(totalRunFiles)
+    Log() << "[B-RunGen] complete: run_files=" << qulonglong(totalRunFiles)
           << ", run_records=" << qulonglong(totalRunRecords)
           << ", checkpoint=" << (maxHeightSeen.has_value() ? QString::number(*maxHeightSeen) : QStringLiteral("<none>"))
           << (maxHeightSeen.has_value() ? formatBlockDateSuffix(storage.get(), *maxHeightSeen) : QString{});
@@ -1396,7 +1396,7 @@ bool Controller::runPhaseBShardMerge(std::optional<unsigned> *checkpointOut,
 
     QDir mergedDir(phaseBMergedDirPath());
     if (!mergedDir.exists() && !QDir().mkpath(mergedDir.path())) {
-        Warning() << "Phase B shard merge: unable to create merged dir: " << mergedDir.path();
+        Warning() << "[B-ShardMerge] unable to create merged dir: " << mergedDir.path();
         return false;
     }
 
@@ -1475,19 +1475,19 @@ bool Controller::runPhaseBShardMerge(std::optional<unsigned> *checkpointOut,
             m["phase_b_checkpoint_height"] = qulonglong(*effectiveCheckpoint);
         QSaveFile sf(mergeManifestPath);
         if (!sf.open(QIODevice::WriteOnly | QIODevice::Text)) {
-            Warning() << "Phase B shard merge: unable to write merge manifest: " << sf.fileName() << ": " << sf.errorString();
+            Warning() << "[B-ShardMerge] unable to write merge manifest: " << sf.fileName() << ": " << sf.errorString();
             return false;
         }
         const auto json = QJsonDocument::fromVariant(m).toJson(QJsonDocument::Indented);
         if (sf.write(json) != json.size() || !sf.commit()) {
-            Warning() << "Phase B shard merge: failed to persist merge manifest: " << sf.fileName() << ": " << sf.errorString();
+            Warning() << "[B-ShardMerge] failed to persist merge manifest: " << sf.fileName() << ": " << sf.errorString();
             return false;
         }
         Q_UNUSED(forceWrite);
         return true;
     };
 
-    Log() << "Phase B shard merge: merging " << qulonglong(runFiles.size())
+    Log() << "[B-ShardMerge] merging " << qulonglong(runFiles.size())
           << " run files across " << qulonglong(runsByShard.size()) << " shards";
 
     const auto totalShards = runsByShard.size();
@@ -1495,7 +1495,7 @@ bool Controller::runPhaseBShardMerge(std::optional<unsigned> *checkpointOut,
     for (const auto &[shard, files] : runsByShard) {
         ++shardOrdinal;
         if (shutdownRequested(&stopFlag)) {
-            Log() << "Phase B shard merge: cancelled";
+            Log() << "[B-ShardMerge] cancelled";
             return false;
         }
         const auto outPath = mergedFilePathForShard(shard);
@@ -1514,7 +1514,7 @@ bool Controller::runPhaseBShardMerge(std::optional<unsigned> *checkpointOut,
         for (const auto &path : files) {
             auto rr = std::make_unique<PhaseBRunReader>();
             if (!rr->open(path)) {
-                Warning() << "Phase B shard merge: unable to open run file: " << path;
+                Warning() << "[B-ShardMerge] unable to open run file: " << path;
                 return false;
             }
             if (rr->hasCurrent())
@@ -1523,7 +1523,7 @@ bool Controller::runPhaseBShardMerge(std::optional<unsigned> *checkpointOut,
 
         QSaveFile sf(outPath);
         if (!sf.open(QIODevice::WriteOnly)) {
-            Warning() << "Phase B shard merge: unable to open merged output: " << outPath << ": " << sf.errorString();
+            Warning() << "[B-ShardMerge] unable to open merged output: " << outPath << ": " << sf.errorString();
             return false;
         }
         QDataStream ds(&sf);
@@ -1554,38 +1554,38 @@ bool Controller::runPhaseBShardMerge(std::optional<unsigned> *checkpointOut,
             if (!isDup) {
                 ds << quint32(rec.height);
                 if (sf.write(rec.txhash.data(), qint64(rec.txhash.size())) != qint64(rec.txhash.size())) {
-                    Warning() << "Phase B shard merge: short write in merged output: " << outPath;
+                    Warning() << "[B-ShardMerge] short write in merged output: " << outPath;
                     return false;
                 }
                 lastWritten = rec;
                 ++shardCount;
             }
             if (!readers[size_t(best)]->advance()) {
-                Warning() << "Phase B shard merge: corrupt/short run input while reading shard " << qulonglong(shard);
+                Warning() << "[B-ShardMerge] corrupt/short run input while reading shard " << qulonglong(shard);
                 return false;
             }
         }
 
         if (!sf.seek(countPos)) {
-            Warning() << "Phase B shard merge: failed to seek count in merged output: " << outPath;
+            Warning() << "[B-ShardMerge] failed to seek count in merged output: " << outPath;
             return false;
         }
         QDataStream cds(&sf);
         cds.setByteOrder(QDataStream::LittleEndian);
         cds << quint64(shardCount);
         if (cds.status() != QDataStream::Ok) {
-            Warning() << "Phase B shard merge: failed to write count in merged output: " << outPath;
+            Warning() << "[B-ShardMerge] failed to write count in merged output: " << outPath;
             return false;
         }
         if (!sf.commit()) {
-            Warning() << "Phase B shard merge: commit failed for merged output: " << outPath << ": " << sf.errorString();
+            Warning() << "[B-ShardMerge] commit failed for merged output: " << outPath << ": " << sf.errorString();
             return false;
         }
 
         totalMergedRecords += shardCount;
         ++totalMergedFiles;
         completedShards.insert(shard);
-        Log() << "Phase B shard merge: completed shard " << qulonglong(shard)
+        Log() << "[B-ShardMerge] completed shard " << qulonglong(shard)
               << " (" << qulonglong(shardOrdinal) << "/" << qulonglong(totalShards) << ")"
               << " from " << qulonglong(files.size()) << " runs, merged_records=" << qulonglong(shardCount);
         if (!persistMergeManifest(false))
@@ -1602,7 +1602,7 @@ bool Controller::runPhaseBShardMerge(std::optional<unsigned> *checkpointOut,
     if (mergedFilesOut)
         *mergedFilesOut = totalMergedFiles;
 
-    Log() << "Phase B shard merge complete: merged_files=" << qulonglong(totalMergedFiles)
+    Log() << "[B-ShardMerge] complete: merged_files=" << qulonglong(totalMergedFiles)
           << ", merged_records=" << qulonglong(totalMergedRecords)
           << ", checkpoint=" << (effectiveCheckpoint.has_value() ? QString::number(*effectiveCheckpoint)
                                                                  : QStringLiteral("<none>"))
@@ -1686,12 +1686,12 @@ bool Controller::runPhaseBBulkIngest(std::optional<unsigned> *checkpointOut,
             m["phase_b_checkpoint_height"] = qulonglong(*effectiveCheckpoint);
         QSaveFile sf(ingestManifestPath);
         if (!sf.open(QIODevice::WriteOnly | QIODevice::Text)) {
-            Warning() << "Phase B bulk ingest: unable to write ingest manifest: " << sf.fileName() << ": " << sf.errorString();
+            Warning() << "[B-BulkIngest] unable to write ingest manifest: " << sf.fileName() << ": " << sf.errorString();
             return false;
         }
         const auto json = QJsonDocument::fromVariant(m).toJson(QJsonDocument::Indented);
         if (sf.write(json) != json.size() || !sf.commit()) {
-            Warning() << "Phase B bulk ingest: failed to persist ingest manifest: " << sf.fileName() << ": " << sf.errorString();
+            Warning() << "[B-BulkIngest] failed to persist ingest manifest: " << sf.fileName() << ": " << sf.errorString();
             return false;
         }
         return true;
@@ -1744,7 +1744,7 @@ bool Controller::runPhaseBBulkIngest(std::optional<unsigned> *checkpointOut,
                                    || sleepMsec != lastThrottleSleepMsec
                                    || (now - lastThrottleLogTs) >= 5.0;
             if (shouldLog) {
-                Log() << "Phase B bulk ingest: compaction throttle triggered "
+                Log() << "[B-BulkIngest] compaction throttle triggered "
                       << "(reason=" << throttleReason
                       << ", sleep_ms=" << sleepMsec
                       << ", pending_mib=" << qulonglong(pendingMiB)
@@ -1770,7 +1770,7 @@ bool Controller::runPhaseBBulkIngest(std::optional<unsigned> *checkpointOut,
         quint64 wrote = 0u;
         QString err;
         if (!storage->ingestPhaseBTxHashHeightBatch(batch, &wrote, &err)) {
-            Warning() << "Phase B bulk ingest: failed writing batch of "
+            Warning() << "[B-BulkIngest] failed writing batch of "
                       << qulonglong(batch.size()) << " rows: " << err;
             return false;
         }
@@ -1780,7 +1780,7 @@ bool Controller::runPhaseBBulkIngest(std::optional<unsigned> *checkpointOut,
         return true;
     };
 
-    Log() << "Phase B bulk ingest: ingesting merged shard outputs into RocksDB "
+    Log() << "[B-BulkIngest] ingesting merged shard outputs into RocksDB "
           << "(files=" << qulonglong(mergedFiles.size())
           << ", batch_records=" << qulonglong(batchTargetRecords)
           << ", compaction_throttle=" << compactionThrottle << ")";
@@ -1789,7 +1789,7 @@ bool Controller::runPhaseBBulkIngest(std::optional<unsigned> *checkpointOut,
     for (int shardOrdinal = 0; shardOrdinal < mergedFiles.size(); ++shardOrdinal) {
         const auto &fi = mergedFiles.at(shardOrdinal);
         if (shutdownRequested(&stopFlag)) {
-            Log() << "Phase B bulk ingest: cancelled";
+            Log() << "[B-BulkIngest] cancelled";
             return false;
         }
         const auto shardOpt = parsePhaseBMergedShardIndex(fi.fileName());
@@ -1810,7 +1810,7 @@ bool Controller::runPhaseBBulkIngest(std::optional<unsigned> *checkpointOut,
 
         PhaseBRunReader reader;
         if (!reader.open(path, kPhaseBMergedFileMagic, kPhaseBMergedFileVersion)) {
-            Warning() << "Phase B bulk ingest: unable to open merged shard file: " << path;
+            Warning() << "[B-BulkIngest] unable to open merged shard file: " << path;
             return false;
         }
 
@@ -1825,7 +1825,7 @@ bool Controller::runPhaseBBulkIngest(std::optional<unsigned> *checkpointOut,
             if (batch.size() >= effectiveBatchTarget && !flushBatch())
                 return false;
             if (!reader.advance()) {
-                Warning() << "Phase B bulk ingest: corrupt/short merged input while reading shard "
+                Warning() << "[B-BulkIngest] corrupt/short merged input while reading shard "
                           << qulonglong(shard);
                 return false;
             }
@@ -1835,7 +1835,7 @@ bool Controller::runPhaseBBulkIngest(std::optional<unsigned> *checkpointOut,
 
         ++totalIngestedFiles;
         completedShards.insert(shard);
-        Log() << "Phase B bulk ingest: completed shard "
+        Log() << "[B-BulkIngest] completed shard "
               << qulonglong(shard) << "/" << qulonglong(totalMergedShards)
               << ", records=" << qulonglong(shardRows);
         if (!persistIngestManifest(false))
@@ -1852,7 +1852,7 @@ bool Controller::runPhaseBBulkIngest(std::optional<unsigned> *checkpointOut,
     if (ingestedFilesOut)
         *ingestedFilesOut = totalIngestedFiles;
 
-    Log() << "Phase B bulk ingest complete: ingested_files=" << qulonglong(totalIngestedFiles)
+    Log() << "[B-BulkIngest] complete: ingested_files=" << qulonglong(totalIngestedFiles)
           << ", ingested_records=" << qulonglong(totalIngestedRecords)
           << ", throttle_events=" << qulonglong(throttleEvents)
           << ", checkpoint=" << (effectiveCheckpoint.has_value() ? QString::number(*effectiveCheckpoint)
@@ -1874,12 +1874,12 @@ bool Controller::runPhaseBProgressivePipeline(const QString &trigger, const bool
         // Ensure Phase A hot-path state is fully drained before heavy Phase B file/DB work starts.
         resetPhaseAFastCapture();
         if (!flushPhaseASegmentCaptureFile())
-            Warning() << "Phase B prep: Phase A segment flush failed before starting Phase B";
+            Warning() << "[B-TxhashIndex] prep: Phase A segment flush failed before starting Phase B";
         phaseASegmentCapture.activeFile.reset();
-        Log() << "Phase B prep: drained Phase A workers/queues and flushed capture files.";
+        Log() << "[B-TxhashIndex] prep: drained Phase A workers/queues and flushed capture files.";
     }
 
-    Log() << "Phase B start trigger: " << trigger;
+    Log() << "[B-TxhashIndex] start trigger: " << trigger;
 
     quint64 phaseBFrames = 0, phaseBTxHashes = 0;
     std::optional<unsigned> phaseBCp;
@@ -1894,7 +1894,7 @@ bool Controller::runPhaseBProgressivePipeline(const QString &trigger, const bool
         phaseBCp = *trustedPhaseACp;
         if (priorCp.has_value() && *priorCp > *phaseBCp)
             phaseBCp = *priorCp;
-        Log() << "Phase B recovery fast-path: trusted Phase A checkpoint="
+        Log() << "[B-Recovery] fast-path: trusted Phase A checkpoint="
               << *trustedPhaseACp
               << ", prior_phase_b_checkpoint="
               << (priorCp.has_value() ? QString::number(*priorCp) : QStringLiteral("<none>"))
@@ -1902,7 +1902,7 @@ bool Controller::runPhaseBProgressivePipeline(const QString &trigger, const bool
     } else if (priorCp.has_value() && currentSegFootprint.has_value() && priorSegFootprint.has_value()
                && *currentSegFootprint == *priorSegFootprint) {
         phaseBCp = *priorCp;
-        Log() << "Phase B recovery fast-path: segment footprint unchanged since last run ("
+        Log() << "[B-Recovery] fast-path: segment footprint unchanged since last run ("
               << formatPhaseASegmentFootprint(*currentSegFootprint)
               << "), reusing prior_phase_b_checkpoint=" << *priorCp
               << " and skipping full recovery scan.";
@@ -1911,17 +1911,17 @@ bool Controller::runPhaseBProgressivePipeline(const QString &trigger, const bool
         if (priorCp.has_value()) {
             if (currentSegFootprint.has_value() && priorSegFootprint.has_value()
                 && *currentSegFootprint != *priorSegFootprint) {
-                Log() << "Phase B recovery required: segment footprint changed since last run"
+                Log() << "[B-Recovery] required: segment footprint changed since last run"
                       << " (previous: " << formatPhaseASegmentFootprint(*priorSegFootprint)
                       << ", current: " << formatPhaseASegmentFootprint(*currentSegFootprint) << ")";
             } else if (!priorSegFootprint.has_value() || !currentSegFootprint.has_value()) {
-                Log() << "Phase B recovery required: missing comparable segment footprint metadata"
+                Log() << "[B-Recovery] required: missing comparable segment footprint metadata"
                       << " (prior_checkpoint=" << *priorCp << ")";
             }
         }
         phaseBCp = *recoveredBCp;
         if (!priorCp.has_value() || *priorCp != *recoveredBCp) {
-            Log() << "Phase B checkpoint reconciled from segment replay: "
+            Log() << "[B-TxhashIndex] checkpoint reconciled from segment replay: "
                   << (priorCp.has_value() ? QString::number(*priorCp) : QStringLiteral("<none>"))
                   << " -> " << *recoveredBCp;
         }
@@ -1929,7 +1929,7 @@ bool Controller::runPhaseBProgressivePipeline(const QString &trigger, const bool
     quint64 runRecords = 0, runFiles = 0;
     const bool runGenOk = runPhaseBRunGeneration(&phaseBCp, &runRecords, &runFiles);
     if (runGenOk) {
-        Log() << "Phase B startup run generation status: run_files=" << qulonglong(runFiles)
+        Log() << "[B-TxhashIndex] startup run generation status: run_files=" << qulonglong(runFiles)
               << ", run_records=" << qulonglong(runRecords)
               << ", checkpoint=" << (phaseBCp.has_value() ? QString::number(*phaseBCp) : QStringLiteral("<none>"))
               << (phaseBCp.has_value() ? formatBlockDateSuffix(storage.get(), *phaseBCp) : QString{});
@@ -1939,18 +1939,18 @@ bool Controller::runPhaseBProgressivePipeline(const QString &trigger, const bool
     if (options->phaseBMergeEnable) {
         mergeOk = runPhaseBShardMerge(&phaseBCp, &mergedRecords, &mergedFiles);
         if (mergeOk) {
-            Log() << "Phase B startup shard-merge status: merged_files=" << qulonglong(mergedFiles)
+            Log() << "[B-TxhashIndex] startup shard-merge status: merged_files=" << qulonglong(mergedFiles)
                   << ", merged_records=" << qulonglong(mergedRecords)
                   << ", checkpoint=" << (phaseBCp.has_value() ? QString::number(*phaseBCp) : QStringLiteral("<none>"))
                   << (phaseBCp.has_value() ? formatBlockDateSuffix(storage.get(), *phaseBCp) : QString{});
         }
     } else {
-        Log() << "Phase B startup shard-merge skipped (phase_b_merge_enable=0)";
+        Log() << "[B-TxhashIndex] startup shard-merge skipped (phase_b_merge_enable=0)";
     }
     quint64 ingestedRecords = 0, ingestedFiles = 0;
     const bool ingestOk = runPhaseBBulkIngest(&phaseBCp, &ingestedRecords, &ingestedFiles);
     if (ingestOk) {
-        Log() << "Phase B startup bulk-ingest status: ingested_files=" << qulonglong(ingestedFiles)
+        Log() << "[B-TxhashIndex] startup bulk-ingest status: ingested_files=" << qulonglong(ingestedFiles)
               << ", ingested_records=" << qulonglong(ingestedRecords)
               << ", checkpoint=" << (phaseBCp.has_value() ? QString::number(*phaseBCp) : QStringLiteral("<none>"))
               << (phaseBCp.has_value() ? formatBlockDateSuffix(storage.get(), *phaseBCp) : QString{});
@@ -1962,13 +1962,13 @@ bool Controller::runPhaseBProgressivePipeline(const QString &trigger, const bool
         storage->setPhaseCReady(false);
         phaseCProgress = {};
         persistPhaseCManifest(kPhaseManifestStateCBootstrap, phaseBCp, false, true);
-        Log() << "Phase C reset: cleared PHASE_C_READY because Phase B rebuilt indexing inputs.";
+        Log() << "[C] reset: cleared PHASE_C_READY because Phase B rebuilt indexing inputs.";
     }
     if (phaseBReadyNow && !storage->isPhaseBReady()) {
         storage->setPhaseBReady(true);
-        Log() << "Phase B transition: " << kPhaseManifestStateBReady;
+        Log() << "[B-TxhashIndex] transition: " << kPhaseManifestStateBReady;
     } else if (phaseBPartial) {
-        Log() << "Phase B transition: " << kPhaseManifestStateBPartial;
+        Log() << "[B-TxhashIndex] transition: " << kPhaseManifestStateBPartial;
     }
 
     const QString phaseBState = phaseBReadyNow ? kPhaseManifestStateBReady
@@ -1988,7 +1988,7 @@ bool Controller::runPhaseBProgressivePipeline(const QString &trigger, const bool
         // returns false and we transparently fall through to the traditional replay.
         if (options->progressiveBootMode == Options::ProgressiveBootMode::ProgressiveFast) {
             if (!runPhaseCFastPipeline(QStringLiteral("phase-b-ready"))) {
-                Log() << "Phase C fast-sync unavailable; falling back to traditional replay pipeline.";
+                Log() << "[C] snapshot fast-sync unavailable; falling back to traditional replay pipeline.";
                 runPhaseCProgressivePipeline(QStringLiteral("phase-b-ready"));
             }
         } else {
@@ -2039,8 +2039,8 @@ bool Controller::runPhaseCProgressivePipeline(const QString &trigger)
     phaseCProgress.invariantSampleHashXs.clear();
     phaseCProgress.blocksSinceCheckpoint = 0u;
 
-    Log() << "Phase C start trigger: " << trigger;
-    Log() << "Phase C strict replay: Phase B is ready, enabling deterministic strict catch-up for spend-state parity.";
+    Log() << "[C] start trigger: " << trigger;
+    Log() << "[C-Strict] Phase B is ready, enabling deterministic strict catch-up for spend-state parity.";
     persistPhaseCManifest(kPhaseManifestStateCRunning,
                           checkpoint.has_value() ? checkpoint : std::make_optional(phaseCProgress.checkpointHeight),
                           false, true);
@@ -2090,7 +2090,7 @@ bool Controller::runPhaseCFastPipeline(const QString &trigger)
     // Use QTimer::singleShot(0, quit) so we return cleanly from the current callback first,
     // letting any in-flight async work finish without racing with app shutdown.
     const auto refuseAndExit = [](const QString &reason) {
-        Warning() << "Phase C fast-sync: " << reason
+        Warning() << "[C-SnapshotAcquisition] " << reason
                   << " The DB is in a half-synced state that cannot be safely resumed. "
                   << "Wipe the datadir and retry (or disable progressive-fast mode for "
                   << "traditional Phase C resync). Exiting.";
@@ -2106,7 +2106,7 @@ bool Controller::runPhaseCFastPipeline(const QString &trigger)
         return true; // suppress fallback — we're exiting
     }
 
-    Log() << "Phase C fast-sync start trigger: " << trigger;
+    Log() << "[C] snapshot fast-sync start trigger: " << trigger;
 
     // Claim the orchestration-active interlock. From this point until a terminal outcome
     // (onFastC3Finished, a fatal exit, or a sync fallback), the state machine's GetBlocks
@@ -2150,7 +2150,7 @@ bool Controller::runPhaseCFastPipeline(const QString &trigger)
         }
         return true;
     }
-    Log() << "Phase C fast-sync: no fastsync_snapshot_path configured and fastsync_auto_dump is "
+    Log() << "[C] no fastsync_snapshot_path configured and fastsync_auto_dump is "
              "disabled; unable to proceed.";
     fastSyncPipelineActive = false;
     return false;
@@ -2160,11 +2160,11 @@ bool Controller::runPhaseCFastPipelineWithPath(const QString &snapshotPath, cons
 {
     QFile snapshotFile(snapshotPath);
     if (!snapshotFile.exists()) {
-        Warning() << "Phase C fast-sync: snapshot path does not exist: " << snapshotPath;
+        Warning() << "[C-SnapshotAcquisition] snapshot path does not exist: " << snapshotPath;
         return false;
     }
     if (!snapshotFile.open(QIODevice::ReadOnly)) {
-        Warning() << "Phase C fast-sync: cannot open snapshot path: " << snapshotFile.errorString();
+        Warning() << "[C-SnapshotAcquisition] cannot open snapshot path: " << snapshotFile.errorString();
         return false;
     }
 
@@ -2172,7 +2172,7 @@ bool Controller::runPhaseCFastPipelineWithPath(const QString &snapshotPath, cons
     CoreUtxoSetReader::Header hdr;
     QString err;
     if (!reader.readHeader(&hdr, &err)) {
-        Warning() << "Phase C fast-sync: snapshot header invalid: " << err;
+        Warning() << "[C-SnapshotAcquisition] snapshot header invalid: " << err;
         return false;
     }
 
@@ -2189,7 +2189,7 @@ bool Controller::runPhaseCFastPipelineWithPath(const QString &snapshotPath, cons
         return QStringLiteral("unknown");
     }();
 
-    Log() << "Phase C fast-sync: snapshot header OK"
+    Log() << "[C-SnapshotAcquisition] snapshot header OK"
           << " (network=" << networkName
           << ", version=" << hdr.version
           << ", utxos=" << hdr.coinsCount
@@ -2198,13 +2198,13 @@ bool Controller::runPhaseCFastPipelineWithPath(const QString &snapshotPath, cons
     snapshotFile.close();
 
     if (fastC3Builder) {
-        Warning() << "Phase C fast-sync: a FastHistoryIndexBuilder is already active; "
+        Warning() << "[C-HistoryIndexBuild] a builder is already active; "
                   << "this should not happen. Falling back.";
         return false;
     }
 
     if (!bitcoindmgr) {
-        Warning() << "Phase C fast-sync: no BitcoinDMgr available. Falling back.";
+        Warning() << "[C-SnapshotAcquisition] no BitcoinDMgr available. Falling back.";
         return false;
     }
 
@@ -2223,13 +2223,13 @@ bool Controller::runPhaseCFastPipelineWithPath(const QString &snapshotPath, cons
     if (const quint32 smokeEndHeight = options->fastsyncSmokeEndHeight; smokeEndHeight > 0u) {
         fastSyncState.smokeMode = true;
         fastSyncState.snapshotHeight = smokeEndHeight; // recorded for logging, not authoritative here
-        Log() << "Phase C fast-sync: smoke-test mode active (fastsync_smoke_end_height="
+        Log() << "[C-HistoryIndexBuild] smoke-test mode active (fastsync_smoke_end_height="
               << smokeEndHeight << ") — FAST-C.2/6 suppressed, will fall back to traditional after FAST-C.3.";
         // Smoke mode: always synchronous, no auto-dump race to bridge (the operator drives
         // everything and supplies a path Phase A has already covered). Empty supplemental map.
         QString startErr;
         if (!launchFastC3Builder(smokeEndHeight, trigger, {}, &startErr)) {
-            Warning() << "Phase C fast-sync: " << startErr;
+            Warning() << "[C-SnapshotAcquisition] " << startErr;
             return false;
         }
         return true;
@@ -2243,14 +2243,14 @@ bool Controller::runPhaseCFastPipelineWithPath(const QString &snapshotPath, cons
         baseHashDisplay[i] = hdr.baseBlockHash[hdr.baseBlockHash.size() - 1 - i];
     const QString baseHashHex = QString::fromLatin1(baseHashDisplay.toHex());
 
-    Log() << "Phase C fast-sync: resolving snapshot base-block height via getblockheader "
+    Log() << "[C-SnapshotAcquisition] resolving snapshot base-block height via getblockheader "
           << baseHashHex << " ...";
 
     // Fallback helper — MUST release the orchestration interlock before handing off to
     // runPhaseCProgressivePipeline, otherwise the progressive pipeline's state machine stays
     // deferred and nothing catches up.
     auto fallbackToProgressive = [this, trigger](const QString &why) {
-        Warning() << "Phase C fast-sync: " << why << ". Falling back.";
+        Warning() << "[C-SnapshotAcquisition] " << why << ". Falling back.";
         fastSyncPipelineActive = false;
         runPhaseCProgressivePipeline(trigger);
     };
@@ -2266,7 +2266,7 @@ bool Controller::runPhaseCFastPipelineWithPath(const QString &snapshotPath, cons
         const quint32 snapshotHeight = quint32(h);
         fastSyncState.smokeMode = false;
         fastSyncState.snapshotHeight = snapshotHeight;
-        Log() << "Phase C fast-sync: snapshot height resolved to " << snapshotHeight;
+        Log() << "[C-SnapshotAcquisition] snapshot height resolved to " << snapshotHeight;
 
         // Stage 2 auto-dump race: Phase A finished at some height M before the dumptxoutset RPC
         // completed, and bitcoind may have advanced during the dump so snapshotHeight > M. If so,
@@ -2276,13 +2276,13 @@ bool Controller::runPhaseCFastPipelineWithPath(const QString &snapshotPath, cons
         const auto phaseAEndOpt = phaseAManifestCheckpointHeight();
         const quint32 phaseAEnd = phaseAEndOpt.has_value() ? quint32(*phaseAEndOpt) : 0u;
         if (!phaseAEndOpt.has_value()) {
-            Warning() << "Phase C fast-sync: Phase A manifest has no checkpoint height; "
+            Warning() << "[C-SnapshotAcquisition] Phase A manifest has no checkpoint height; "
                          "proceeding without gap-fill supplement (FAST-C.3 will fail if a gap exists).";
         }
 
         auto launchWithSupplement = [this, snapshotHeight, trigger, fallbackToProgressive]
                                     (std::map<uint32_t, uint32_t> supplement) {
-            Log() << "Phase C fast-sync: launching FAST-C.3 builder for [0, " << snapshotHeight
+            Log() << "[C-HistoryIndexBuild] launching builder for [0, " << snapshotHeight
                   << "] (supplement covers " << supplement.size() << " heights)";
             QString startErr;
             if (!launchFastC3Builder(snapshotHeight, trigger, std::move(supplement), &startErr)) {
@@ -2296,7 +2296,7 @@ bool Controller::runPhaseCFastPipelineWithPath(const QString &snapshotPath, cons
         if (phaseAEndOpt.has_value() && snapshotHeight > phaseAEnd) {
             const quint32 gapStart = phaseAEnd + 1u;
             const quint32 gapEnd = snapshotHeight;
-            Log() << "Phase C fast-sync: pre-pass gap detected — Phase A covers [0, " << phaseAEnd
+            Log() << "[C-SnapshotAcquisition] pre-pass gap detected — Phase A covers [0, " << phaseAEnd
                   << "], snapshot at " << snapshotHeight << ". Fetching nTx for "
                   << (gapEnd - gapStart + 1u) << " block(s) (" << gapStart << ".." << gapEnd
                   << ") from bitcoind before launching FAST-C.3.";
@@ -2347,7 +2347,7 @@ bool Controller::beginAutoDumpForFastPipeline(const QString &trigger)
     // blockchain transaction" style error and we fail loud.
 
     if (!bitcoindmgr) {
-        Warning() << "Phase C fast-sync: no BitcoinDMgr available for auto-dump; cannot proceed.";
+        Warning() << "[C-SnapshotAcquisition] no BitcoinDMgr available; cannot proceed.";
         return false;
     }
 
@@ -2363,7 +2363,7 @@ bool Controller::beginAutoDumpForFastPipeline(const QString &trigger)
     const QString finalPath   = fastsyncDir + QDir::separator() + QStringLiteral("utxo.dat");
 
     if (QDir dir; !dir.mkpath(fastsyncDir)) {
-        Warning() << "Phase C fast-sync: cannot create auto-dump directory: " << fastsyncDir;
+        Warning() << "[C-SnapshotAcquisition] cannot create auto-dump directory: " << fastsyncDir;
         return false;
     }
 
@@ -2373,18 +2373,18 @@ bool Controller::beginAutoDumpForFastPipeline(const QString &trigger)
     // (checked before we got here) already forced a datadir wipe if the DB was mid-sync, so any
     // leftover utxo.dat here is from a prior SUCCESSFUL sync that we'd just be overwriting anyway.
     if (QFile::exists(partialPath) && !QFile::remove(partialPath)) {
-        Warning() << "Phase C fast-sync: cannot remove stale auto-dump partial: " << partialPath;
+        Warning() << "[C-SnapshotAcquisition] cannot remove stale auto-dump partial: " << partialPath;
         return false;
     }
     if (QFile::exists(finalPath) && !QFile::remove(finalPath)) {
-        Warning() << "Phase C fast-sync: cannot remove stale auto-dump snapshot: " << finalPath;
+        Warning() << "[C-SnapshotAcquisition] cannot remove stale auto-dump snapshot: " << finalPath;
         return false;
     }
 
     const QString absPartial = QFileInfo(partialPath).absoluteFilePath();
     const int timeoutMs = options->fastsyncDumpTimeoutSecs * 1000;
 
-    Log() << "Phase C fast-sync: auto-dump — asking bitcoind to write UTXO snapshot to "
+    Log() << "[C-SnapshotAcquisition] auto-dump — asking bitcoind to write UTXO snapshot to "
           << absPartial << " (timeout " << options->fastsyncDumpTimeoutSecs << "s). This typically "
              "takes 15–45 minutes on mainnet.";
 
@@ -2403,14 +2403,14 @@ bool Controller::beginAutoDumpForFastPipeline(const QString &trigger)
         const qulonglong coinsWritten = m.value(QStringLiteral("coins_written")).toULongLong();
         const QString baseHash = m.value(QStringLiteral("base_hash")).toString();
         const QString writtenPath = m.value(QStringLiteral("path")).toString();
-        Log() << "Phase C fast-sync: auto-dump complete — coins_written=" << coinsWritten
+        Log() << "[C-SnapshotAcquisition] auto-dump complete — coins_written=" << coinsWritten
               << " base_hash=" << baseHash << " path=" << writtenPath;
 
         // Post-dump sanity + continuation. Any failure branch here MUST release the orchestration
         // interlock before surfacing to the progressive fallback, or the state machine will stay
         // deferred forever and the fallback syncs nothing.
         auto abortAndFallback = [this, trigger](const QString &why) {
-            Warning() << "Phase C fast-sync: " << why << ". Falling back to traditional Phase C.";
+            Warning() << "[C-SnapshotAcquisition] " << why << ". Falling back to traditional Phase C.";
             fastSyncPipelineActive = false;
             runPhaseCProgressivePipeline(trigger);
         };
@@ -2452,7 +2452,7 @@ bool Controller::beginAutoDumpForFastPipeline(const QString &trigger)
         fastSyncPipelineActive = false;
         const QString errMsg = resp.errorMessage();
         // The two most common failure modes and the exact fix-it the operator needs.
-        Fatal() << "Phase C fast-sync: auto-dump FAILED. bitcoind refused `dumptxoutset " << absPartial
+        Fatal() << "[C-SnapshotAcquisition] auto-dump FAILED. bitcoind refused `dumptxoutset " << absPartial
                 << " latest` with: \"" << errMsg << "\".\n"
                 << "  This typically means one of:\n"
                 << "    * bitcoind cannot see the path " << absPartial << " on its own filesystem.\n"
@@ -2472,7 +2472,7 @@ bool Controller::beginAutoDumpForFastPipeline(const QString &trigger)
         emit downloadingBlocks(false);
         // See onDumpError for why we release the interlock before Fatal().
         fastSyncPipelineActive = false;
-        Fatal() << "Phase C fast-sync: auto-dump RPC transport failure while writing " << absPartial
+        Fatal() << "[C-SnapshotAcquisition] auto-dump RPC transport failure while writing " << absPartial
                 << ": " << msg << ". This means bitcoind disconnected or Fulcrum's "
                    "configured fastsync_dump_timeout_secs (" << options->fastsyncDumpTimeoutSecs
                 << "s) elapsed before the dump finished.\n"
@@ -2510,7 +2510,7 @@ bool Controller::launchFastC3Builder(quint32 endHeight, const QString &trigger,
 
     connect(fastC3Builder.get(), &FastHistoryIndexBuilder::progress, this,
             [](uint32_t currentHeight, uint32_t totalBlocks) {
-        Log() << "FAST-C.3 progress: block " << currentHeight << " / " << totalBlocks;
+        Log() << "[C-HistoryIndexBuild] progress: block " << currentHeight << " / " << totalBlocks;
     });
     connect(fastC3Builder.get(), &FastHistoryIndexBuilder::finished, this,
             [this, trigger](bool ok, const QString &msg) {
@@ -2520,7 +2520,7 @@ bool Controller::launchFastC3Builder(quint32 endHeight, const QString &trigger,
     QString startErr;
     if (!fastC3Builder->start(&startErr)) {
         fastC3Builder.reset();
-        if (errorOut) *errorOut = QStringLiteral("FAST-C.3 start failed: %1").arg(startErr);
+        if (errorOut) *errorOut = QStringLiteral("[C-HistoryIndexBuild] start failed: %1").arg(startErr);
         return false;
     }
 
@@ -2633,19 +2633,19 @@ void Controller::fetchNTxGapFromBitcoind(quint32 startH, quint32 endH,
 bool Controller::runFastC2UtxoBulkLoad(QString *errorOut)
 {
     if (fastSyncState.snapshotPath.isEmpty()) {
-        if (errorOut) *errorOut = QStringLiteral("FAST-C.2: snapshot path empty (state lost?)");
+        if (errorOut) *errorOut = QStringLiteral("[C-UtxoBulkLoad] snapshot path empty (state lost?)");
         return false;
     }
     QFile f(fastSyncState.snapshotPath);
     if (!f.open(QIODevice::ReadOnly)) {
-        if (errorOut) *errorOut = QStringLiteral("FAST-C.2: cannot re-open snapshot: %1").arg(f.errorString());
+        if (errorOut) *errorOut = QStringLiteral("[C-UtxoBulkLoad] cannot re-open snapshot: %1").arg(f.errorString());
         return false;
     }
     CoreUtxoSetReader::Reader reader(&f);
     CoreUtxoSetReader::Header hdr;
     QString err;
     if (!reader.readHeader(&hdr, &err)) {
-        if (errorOut) *errorOut = QStringLiteral("FAST-C.2: snapshot re-open header parse failed: %1").arg(err);
+        if (errorOut) *errorOut = QStringLiteral("[C-UtxoBulkLoad] snapshot re-open header parse failed: %1").arg(err);
         return false;
     }
 
@@ -2666,22 +2666,22 @@ bool Controller::runFastC2UtxoBulkLoad(QString *errorOut)
     auto progress = [](quint64 loaded, quint64 total) {
         if (total > 0) {
             const double pct = (100.0 * double(loaded)) / double(total);
-            Log() << "FAST-C.2 progress: " << loaded << " / " << total
+            Log() << "[C-UtxoBulkLoad] progress: " << loaded << " / " << total
                   << " UTXOs (" << QString::number(pct, 'f', 1) << "%)";
         } else {
-            Log() << "FAST-C.2 progress: " << loaded << " UTXOs loaded";
+            Log() << "[C-UtxoBulkLoad] progress: " << loaded << " UTXOs loaded";
         }
     };
 
     const Tic t0;
-    Log() << "FAST-C.2: starting UTXO bulk-load (" << hdr.coinsCount
+    Log() << "[C-UtxoBulkLoad] starting: UTXO bulk-load (" << hdr.coinsCount
           << " utxos at snapshot height " << fastSyncState.snapshotHeight << ")";
     QString loadErr;
     if (!storage->bulkLoadUtxosFromSnapshot(reader, resolver, progress, &loadErr)) {
-        if (errorOut) *errorOut = QStringLiteral("FAST-C.2 failed: %1").arg(loadErr);
+        if (errorOut) *errorOut = QStringLiteral("[C-UtxoBulkLoad] failed: %1").arg(loadErr);
         return false;
     }
-    Log() << "FAST-C.2: bulk-load complete in " << t0.msecStr() << " msec";
+    Log() << "[C-UtxoBulkLoad] bulk-load complete in " << t0.msecStr() << " msec";
     return true;
 }
 
@@ -2701,7 +2701,7 @@ void Controller::onFastC3Finished(bool ok, const QString &message, const QString
     };
 
     if (!ok) {
-        fallbackToProgressive(QStringLiteral("FAST-C.3 builder reported failure: %1").arg(message));
+        fallbackToProgressive(QStringLiteral("[C-HistoryIndexBuild] builder reported failure: %1").arg(message));
         return;
     }
 
@@ -2710,7 +2710,8 @@ void Controller::onFastC3Finished(bool ok, const QString &message, const QString
     // smokeEndHeight). Don't try FAST-C.2/6; fall back to traditional Phase C which will take
     // over from wherever FAST-C.3 left off.
     if (fastSyncState.smokeMode) {
-        fallbackToProgressive(QStringLiteral("FAST-C.3 smoke-test range complete; FAST-C.2/6 suppressed"));
+        fallbackToProgressive(QStringLiteral("[C-HistoryIndexBuild] smoke-test range complete; "
+                                             "[C-UtxoBulkLoad] + [C-ValidateAndCommit] suppressed"));
         return;
     }
 
@@ -2741,7 +2742,7 @@ void Controller::onFastC3Finished(bool ok, const QString &message, const QString
         baseHashDisplay[i] = fastSyncState.snapshotBaseBlockHash[fastSyncState.snapshotBaseBlockHash.size() - 1 - i];
     const QString baseHashHex = QString::fromLatin1(baseHashDisplay.toHex());
 
-    Log() << "FAST-C.6 pre-commit: verifying snapshot base block " << baseHashHex
+    Log() << "[C-ValidateAndCommit] pre-commit: verifying snapshot base block " << baseHashHex
           << " is still in the main chain ...";
 
     auto onReorgResult = [this, trigger](const RPC::Message &resp) {
@@ -2754,13 +2755,13 @@ void Controller::onFastC3Finished(bool ok, const QString &message, const QString
         bool ok = false;
         const auto confirmations = m.value(QStringLiteral("confirmations")).toLongLong(&ok);
         if (!ok) {
-            Warning() << "FAST-C.6 pre-commit: bitcoind returned unparseable 'confirmations' "
+            Warning() << "[C-ValidateAndCommit] pre-commit: bitcoind returned unparseable 'confirmations' "
                       << "on the base-block getblockheader; aborting fast-sync commit.";
             fastSyncPipelineActive = false;
             return;
         }
         if (confirmations < 0) {
-            Warning() << "FAST-C.6 pre-commit: snapshot base block was orphaned during fast-sync "
+            Warning() << "[C-ValidateAndCommit] pre-commit: snapshot base block was orphaned during fast-sync "
                       << "(confirmations=" << confirmations << "). "
                       << "Refusing to flip PHASE_C_READY. Wipe datadir and retry with a fresh "
                       << "snapshot, or fall back to traditional Phase C on next boot.";
@@ -2770,12 +2771,12 @@ void Controller::onFastC3Finished(bool ok, const QString &message, const QString
         }
         QString err;
         if (!storage->commitFastSyncReady(&err)) {
-            Warning() << "FAST-C.6 commit failed: " << err
+            Warning() << "[C-ValidateAndCommit] commit failed: " << err
                       << ". DB is in an ambiguous state — investigate before retrying.";
             fastSyncPipelineActive = false;
             return;
         }
-        Log() << "Snapshot fast-sync complete: PHASE_C_READY set at height "
+        Log() << "[C] snapshot fast-sync complete: PHASE_C_READY set at height "
               << fastSyncState.snapshotHeight
               << " (base block confirmed with " << confirmations << " confirmations). "
               << "Tip catch-up for [" << (fastSyncState.snapshotHeight + 1)
@@ -2785,14 +2786,14 @@ void Controller::onFastC3Finished(bool ok, const QString &message, const QString
         AGAIN();
     };
     auto onReorgError = [this, baseHashHex](const RPC::Message &resp) {
-        Warning() << "FAST-C.6 pre-commit: getblockheader " << baseHashHex
+        Warning() << "[C-ValidateAndCommit] pre-commit: getblockheader " << baseHashHex
                   << " returned error (snapshot base may have been orphaned): "
                   << resp.errorMessage()
                   << ". Refusing to flip PHASE_C_READY.";
         fastSyncPipelineActive = false;
     };
     auto onReorgFail = [this, baseHashHex](const RPC::Message::Id &, const QString &msg) {
-        Warning() << "FAST-C.6 pre-commit: getblockheader " << baseHashHex
+        Warning() << "[C-ValidateAndCommit] pre-commit: getblockheader " << baseHashHex
                   << " transport failure: " << msg
                   << ". Refusing to flip PHASE_C_READY (conservative — bitcoind may be down).";
         fastSyncPipelineActive = false;
@@ -2824,7 +2825,7 @@ bool Controller::maybeTransitionToPhaseCReady(const unsigned checkpointHeight, c
         phaseCProgress.active = true;
     phaseCProgress.checkpointHeight = checkpointHeight;
     persistPhaseCManifest(kPhaseManifestStateCReady, checkpointHeight, true, true);
-    Log() << "Phase C transition: " << kPhaseManifestStateCReady
+    Log() << "[C] transition: " << kPhaseManifestStateCReady
           << " (checkpoint=" << checkpointHeight
           << ", trigger=" << trigger.toString() << ")"
           << formatBlockDateSuffix(storage.get(), checkpointHeight);
@@ -2909,7 +2910,7 @@ std::optional<unsigned> Controller::recoverPhaseACheckpointFromSegments()
         if (fi.exists() && fi.isFile())
             totalInputBytes += quint64(std::max<qint64>(0, fi.size()));
     }
-    Log() << "Phase A recovery: scanning " << qulonglong(files.size())
+    Log() << "[A-Recovery] scanning " << qulonglong(files.size())
           << " capture files (" << fmtBytes(totalInputBytes) << ") to reconstruct checkpoint ...";
 
     std::vector<unsigned> heights;
@@ -2923,14 +2924,14 @@ std::optional<unsigned> Controller::recoverPhaseACheckpointFromSegments()
 
     for (int idx = 0; idx < files.size(); ++idx) {
         if (shutdownRequested(&stopFlag)) {
-            Log() << "Phase A recovery: abort requested during startup scan";
+            Log() << "[A-Recovery] abort requested during startup scan";
             return std::nullopt;
         }
         const auto &fileName = files.at(idx);
         const auto path = segDir.filePath(fileName);
         const QFileInfo fi(path);
         const quint64 fileSize = quint64(std::max<qint64>(0, fi.size()));
-        Log() << "Phase A recovery: [" << (idx + 1) << "/" << files.size() << "] scanning "
+        Log() << "[A-Recovery] [" << (idx + 1) << "/" << files.size() << "] scanning "
               << fileName << " (" << fmtBytes(fileSize) << ") ...";
 
         auto progressCb = [&](const QString &, const quint64 doneBytes, const quint64 totalBytes, const quint64) {
@@ -2948,19 +2949,19 @@ std::optional<unsigned> Controller::recoverPhaseACheckpointFromSegments()
             const double elapsed = std::max(0.001, now - recoveryStartTs);
             const double remainingFrac = std::max(0.0, 100.0 - pct) / std::max(0.1, pct);
             const double etaSecs = elapsed * remainingFrac;
-            Log() << "Phase A recovery progress: " << QString::number(pct, 'f', 1) << "% ("
+            Log() << "[A-Recovery] progress: " << QString::number(pct, 'f', 1) << "% ("
                   << fmtBytes(overallDone) << "/" << fmtBytes(totalInputBytes)
                   << "), ETA ~" << QString::number(etaSecs, 'f', etaSecs < 120.0 ? 0 : 1) << "s";
         };
 
         auto stats = recoverPhaseAFrameFile(path, &heights, progressCb, [this] { return shutdownRequested(&stopFlag); });
         if (stats.aborted || shutdownRequested(&stopFlag)) {
-            Log() << "Phase A recovery: cancelled while scanning " << fileName;
+            Log() << "[A-Recovery] cancelled while scanning " << fileName;
             return std::nullopt;
         }
         if (!stats.ok) {
             ++failedFiles;
-            Warning() << "Phase A recovery: failed file " << fileName;
+            Warning() << "[A-Recovery] failed file " << fileName;
             completedInputBytes += fileSize;
             continue;
         }
@@ -2969,7 +2970,7 @@ std::optional<unsigned> Controller::recoverPhaseACheckpointFromSegments()
         totalFrames += stats.validFrames;
         totalBytes += stats.validBytes;
         completedInputBytes += fileSize;
-        Log() << "Phase A recovery: completed " << fileName
+        Log() << "[A-Recovery] completed " << fileName
               << ", valid_frames=" << qulonglong(stats.validFrames)
               << ", valid_bytes=" << fmtBytes(stats.validBytes)
               << (stats.truncated ? ", tail_truncated=1" : ", tail_truncated=0");
@@ -3010,7 +3011,7 @@ std::optional<unsigned> Controller::recoverPhaseACheckpointFromSegments()
 
     if (summary.firstGapHeight.has_value() && summary.maxRecoveredHeight.has_value()
         && *summary.maxRecoveredHeight > *summary.checkpoint) {
-        Log() << "Phase A recovery: non-contiguous capture detected (gap starts at height "
+        Log() << "[A-Recovery] non-contiguous capture detected (gap starts at height "
               << *summary.firstGapHeight << ", max_recovered_height=" << *summary.maxRecoveredHeight
               << "). Resuming from last contiguous checkpoint for correctness.";
     }
@@ -3045,7 +3046,7 @@ std::optional<unsigned> Controller::recoverPhaseBCheckpointFromSegments(quint64 
         if (fi.exists() && fi.isFile())
             totalInputBytes += quint64(std::max<qint64>(0, fi.size()));
     }
-    Log() << "Phase B recovery: scanning " << qulonglong(files.size())
+    Log() << "[B-Recovery] scanning " << qulonglong(files.size())
           << " Phase A capture files (" << fmtBytes(totalInputBytes) << ") to reconstruct B checkpoint ...";
 
     std::vector<unsigned> heights;
@@ -3059,14 +3060,14 @@ std::optional<unsigned> Controller::recoverPhaseBCheckpointFromSegments(quint64 
 
     for (int idx = 0; idx < files.size(); ++idx) {
         if (shutdownRequested(&stopFlag)) {
-            Log() << "Phase B recovery: abort requested during startup scan";
+            Log() << "[B-Recovery] abort requested during startup scan";
             return std::nullopt;
         }
         const auto &fileName = files.at(idx);
         const auto path = segDir.filePath(fileName);
         const QFileInfo fi(path);
         const quint64 fileSize = quint64(std::max<qint64>(0, fi.size()));
-        Log() << "Phase B recovery: [" << (idx + 1) << "/" << files.size() << "] scanning "
+        Log() << "[B-Recovery] [" << (idx + 1) << "/" << files.size() << "] scanning "
               << fileName << " (" << fmtBytes(fileSize) << ") ...";
 
         auto progressCb = [&](const QString &, const quint64 doneBytes, const quint64 totalBytesInFile, const quint64) {
@@ -3083,7 +3084,7 @@ std::optional<unsigned> Controller::recoverPhaseBCheckpointFromSegments(quint64 
             const double elapsed = std::max(0.001, now - recoveryStartTs);
             const double remainingFrac = std::max(0.0, 100.0 - pct) / std::max(0.1, pct);
             const double etaSecs = elapsed * remainingFrac;
-            Log() << "Phase B recovery progress: " << QString::number(pct, 'f', 1) << "% ("
+            Log() << "[B-Recovery] progress: " << QString::number(pct, 'f', 1) << "% ("
                   << fmtBytes(overallDone) << "/" << fmtBytes(totalInputBytes)
                   << "), ETA ~" << QString::number(etaSecs, 'f', etaSecs < 120.0 ? 0 : 1) << "s";
         };
@@ -3094,12 +3095,12 @@ std::optional<unsigned> Controller::recoverPhaseBCheckpointFromSegments(quint64 
 
         const auto stats = recoverPhaseAFrameFile(path, &heights, progressCb, [this] { return shutdownRequested(&stopFlag); }, frameMetaCb);
         if (stats.aborted || shutdownRequested(&stopFlag)) {
-            Log() << "Phase B recovery: cancelled while scanning " << fileName;
+            Log() << "[B-Recovery] cancelled while scanning " << fileName;
             return std::nullopt;
         }
         if (!stats.ok) {
             ++failedFiles;
-            Warning() << "Phase B recovery: failed file " << fileName;
+            Warning() << "[B-Recovery] failed file " << fileName;
             completedInputBytes += fileSize;
             continue;
         }
@@ -3108,7 +3109,7 @@ std::optional<unsigned> Controller::recoverPhaseBCheckpointFromSegments(quint64 
         totalFrames += stats.validFrames;
         totalBytes += stats.validBytes;
         completedInputBytes += fileSize;
-        Log() << "Phase B recovery: completed " << fileName
+        Log() << "[B-Recovery] completed " << fileName
               << ", valid_frames=" << qulonglong(stats.validFrames)
               << ", valid_bytes=" << fmtBytes(stats.validBytes)
               << (stats.truncated ? ", tail_truncated=1" : ", tail_truncated=0");
@@ -3127,10 +3128,10 @@ std::optional<unsigned> Controller::recoverPhaseBCheckpointFromSegments(quint64 
         || summary.maxRecoveredHeight != summaryReversed.maxRecoveredHeight
         || summary.uniqueHeights != summaryReversed.uniqueHeights
         || summary.duplicateHeights != summaryReversed.duplicateHeights) {
-        Warning() << "Phase B recovery determinism check failed: checkpoint summaries differ across equivalent inputs";
+        Warning() << "[B-Recovery] determinism check failed: checkpoint summaries differ across equivalent inputs";
     }
 
-    Log() << "Phase B recovery scan: files=" << qulonglong(files.size())
+    Log() << "[B-Recovery] scan: files=" << qulonglong(files.size())
           << ", failed=" << qulonglong(failedFiles)
           << ", truncated=" << qulonglong(truncatedFiles)
           << ", frames=" << qulonglong(totalFrames)
@@ -3152,7 +3153,7 @@ std::optional<unsigned> Controller::recoverPhaseBCheckpointFromSegments(quint64 
 
     if (summary.firstGapHeight.has_value() && summary.maxRecoveredHeight.has_value()
         && *summary.maxRecoveredHeight > *summary.checkpoint) {
-        Log() << "Phase B recovery: non-contiguous capture detected (gap starts at height "
+        Log() << "[B-Recovery] non-contiguous capture detected (gap starts at height "
               << *summary.firstGapHeight << ", max_recovered_height=" << *summary.maxRecoveredHeight
               << "). Resuming from last contiguous checkpoint for correctness.";
     }
@@ -3188,7 +3189,7 @@ void Controller::maybeEmitUpToDateForProgressiveServing()
         return;
     if (!storage->isPhaseAReady())
         return;
-    Log() << "Progressive mode: PHASE_A_READY reached, enabling early server startup.";
+    Log() << "[A-BlockCapture] PHASE_A_READY reached, enabling early server startup.";
     emit upToDate();
 }
 
@@ -3573,7 +3574,7 @@ void Controller::initPhaseAFastCapture(const unsigned baseHeight, const unsigned
     if (!QDir().mkpath(phaseASegmentDirPath()))
         Warning() << "Unable to create Phase A segment directory for sharded capture: " << phaseASegmentDirPath();
     fc.enabled = true;
-    Log() << "Phase A sharded capture enabled: shards=" << qulonglong(fc.shardCount)
+    Log() << "[A-BlockCapture] sharded capture enabled: shards=" << qulonglong(fc.shardCount)
           << (configuredShards ? " (configured)" : " (auto)")
           << ", auto_shard_target=" << qulonglong(autoShardTarget)
           << ", worker_threads=" << workerThreads
@@ -3847,7 +3848,7 @@ void Controller::startup()
             // (e.g. snapshot missing or invalid), fall through to the traditional replay.
             if (options->progressiveBootMode == Options::ProgressiveBootMode::ProgressiveFast) {
                 if (!runPhaseCFastPipeline(QStringLiteral("startup"))) {
-                    Log() << "Phase C fast-sync unavailable at startup; falling back to traditional replay.";
+                    Log() << "[C] snapshot fast-sync unavailable at startup; falling back to traditional replay.";
                     runPhaseCProgressivePipeline(QStringLiteral("startup"));
                 }
             } else {
@@ -4850,7 +4851,7 @@ void Controller::onPhaseAFastCaptureComplete(const bool ok, const unsigned heigh
         persistPhaseAManifest(kPhaseManifestStateRunning, unsigned(fc.contiguousHeight), false);
 
     if (!(height % 10000u) || inflightTargetChanged) {
-        DebugM("Phase A adaptive inflight: target=", inflightTarget,
+        DebugM("[A-BlockCapture] adaptive inflight: target=", inflightTarget,
                ", min=", minInFlight, ", max=", maxInFlight,
                ", pending=", qulonglong(pendingJobs),
                ", queued_bytes=", qulonglong(queuedBytes),
@@ -5253,10 +5254,10 @@ void Controller::process(bool beSilentIfUpToDate)
                     if (!sm->phaseATipSkipPathActive) {
                         sm->phaseATipSkipPathActive = true;
                         sm->phaseATipSkipPathLastLogTs = now;
-                        Log() << "Phase A capture already at tip (" << sm->ht
+                        Log() << "[A-BlockCapture] already at tip (" << sm->ht
                               << "), skipping strict catch-up path in progressive mode.";
                     } else if (now - sm->phaseATipSkipPathLastLogTs >= kTipSkipSummaryIntervalSecs) {
-                        Log() << "Phase A capture still at tip (" << sm->ht
+                        Log() << "[A-BlockCapture] still at tip (" << sm->ht
                               << "), continuing progressive strict-catch-up skip path; repeats in last minute="
                               << qulonglong(sm->phaseATipSkipPathRepeats);
                         sm->phaseATipSkipPathLastLogTs = now;
@@ -5344,7 +5345,7 @@ void Controller::process(bool beSilentIfUpToDate)
                 storage->setPhaseAReady(true);
                 persistPhaseAManifest(kPhaseManifestStateReady, unsigned(sm->ht), true, true);
                 maybeEmitUpToDateForProgressiveServing();
-                Log() << "Phase A capture reached tip at height " << sm->ht
+                Log() << "[A-BlockCapture] reached tip at height " << sm->ht
                       << "; no additional strict block download needed.";
             }
             resetPhaseAFastCapture();

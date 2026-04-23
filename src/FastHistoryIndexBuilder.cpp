@@ -75,7 +75,7 @@ bool FastHistoryIndexBuilder::start(QString *errorOut)
     // --- Pre-pass: build the (height → txNum0) prefix-sum map from .paseg files.
     PhaseASegmentReader::PrefixSumResult psum;
     QString psumErr;
-    Log() << "FAST-C.3: building (height → txNum0) prefix-sum from " << segmentDir;
+    Log() << "[C-HistoryIndexBuild] building (height → txNum0) prefix-sum from " << segmentDir;
     const Tic tPsum;
     if (!PhaseASegmentReader::buildTxNum0PrefixSum(segmentDir, &psum, &psumErr)) {
         if (errorOut) *errorOut = QStringLiteral("FastHistoryIndexBuilder: prefix-sum pre-pass failed: %1").arg(psumErr);
@@ -124,12 +124,12 @@ bool FastHistoryIndexBuilder::start(QString *errorOut)
         }
         psum.maxHeight = gapEnd;
         psum.totalTxCount = running; // now inclusive of new max
-        Log() << "FAST-C.3 pre-pass: filled " << (gapEnd - gapStart + 1u) << "-block gap from bitcoind "
+        Log() << "[C-HistoryIndexBuild] pre-pass: filled " << (gapEnd - gapStart + 1u) << "-block gap from bitcoind "
               << "(heights " << gapStart << ".." << gapEnd
               << ", snapshot advanced past Phase A end).";
     }
     txNum0ByHeight = std::move(psum.txNum0ByHeight);
-    Log() << "FAST-C.3: prefix-sum ready — " << psum.totalTxCount << " transactions across "
+    Log() << "[C-HistoryIndexBuild] prefix-sum ready — " << psum.totalTxCount << " transactions across "
           << (psum.maxHeight + 1) << " blocks (" << tPsum.msecStr() << " ms)";
 
     // --- Prepare the writer-side batch. Same batch handling as before — flushed whenever it
@@ -141,7 +141,7 @@ bool FastHistoryIndexBuilder::start(QString *errorOut)
     nextWriteHeight = startHeight;
     inFlightCount = 0;
 
-    Log() << "FAST-C.3: main scan starting [" << startHeight << ", " << endHeight
+    Log() << "[C-HistoryIndexBuild] main scan starting [" << startHeight << ", " << endHeight
           << "] with " << inFlightDepth << " in-flight RPC chain(s)";
 
     // Fire the initial in-flight batch. pumpFetches() rate-limits to inFlightDepth.
@@ -313,7 +313,7 @@ void FastHistoryIndexBuilder::finishOK()
 {
     if (done) return;
     done = true;
-    Log() << "FAST-C.3 complete: " << (endHeight - startHeight + 1u) << " blocks indexed";
+    Log() << "[C-HistoryIndexBuild] complete: " << (endHeight - startHeight + 1u) << " blocks indexed";
     emit finished(true, QString());
 }
 
@@ -322,6 +322,6 @@ void FastHistoryIndexBuilder::finishWithError(const QString &err)
     if (done || cancelled) return;
     cancelled = true;
     done = true;
-    Warning() << "FAST-C.3 aborted: " << err;
+    Warning() << "[C-HistoryIndexBuild] aborted: " << err;
     emit finished(false, err);
 }

@@ -133,10 +133,14 @@ in brackets. No decoder ring needed to go between them.
 
 | Log tag | Canonical name | Role |
 |---|---|---|
-| `[A-BlockCapture]` | `PhaseA-BlockCapture` | Sharded, progressive block capture → `.paseg` segments. |
-| `[B-TxhashIndex]`  | `PhaseB-TxhashIndex`  | Build `txhash → height` index in meta CF from Phase A segments. |
-| `[C-…]`            | `PhaseC-…`            | Canonical indexes. Two paths; see §3.3 for the `C-*` values. |
-| `[D-TipServing]`   | `PhaseD-TipServing`   | Serve Electrum-protocol RPCs + follow tip (existing; unchanged). |
+| `[A-…]`          | `PhaseA-…`          | Phase A: block capture. Sub-tags in §3.3. |
+| `[B-…]`          | `PhaseB-…`          | Phase B: `txhash → height` index. Sub-tags in §3.3. |
+| `[C-…]`          | `PhaseC-…`          | Phase C: canonical indexes. Two paths; sub-tags in §3.3. |
+| `[D-TipServing]` | `PhaseD-TipServing` | Phase D: serve Electrum-protocol RPCs + follow tip. No sub-structure. |
+
+Both Phase A and Phase B have multiple internal steps; operators benefit from sub-tags for
+grep-by-step as much as Phase C does. The sub-tag tables in §3.3 cover every phase that has
+internal sub-structure.
 
 **Usage:**
 - **Log tag** (`[A-BlockCapture]`, `[C-UtxoBulkLoad]`): every log line's first token after
@@ -147,7 +151,27 @@ in brackets. No decoder ring needed to go between them.
 Short/unqualified names like "BlockCapture" are fine in prose within a section where the
 phase is already established, but never appear in logs.
 
-### 3.3 Phase C paths
+### 3.3 Sub-tags
+
+#### Phase A
+
+| Log tag | Canonical name | Description |
+|---|---|---|
+| `[A-BlockCapture]` | `PhaseA-BlockCapture` | Normal operation: sharded capture of blocks into `.paseg` segments, plus per-1000-block progress pings during replay. |
+| `[A-Recovery]`     | `PhaseA-Recovery`     | Startup boot-time scan of existing `.paseg` files to reconstruct checkpoint state. Runs before any fresh capture. |
+| `[A-RpaIndex]`     | `PhaseA-RpaIndex`     | Reverse-prefix-address (RPA) index build when `rpa=1`. A Phase-A-adjacent indexing step that emits its own per-block progress pings. |
+
+#### Phase B
+
+| Log tag | Canonical name | Description |
+|---|---|---|
+| `[B-Recovery]`    | `PhaseB-Recovery`    | Boot-time recovery scan of any prior Phase B state. Fast; mostly error paths. |
+| `[B-RunGen]`      | `PhaseB-RunGen`      | Run generation: external-sort run-file creation from `.paseg` scans. |
+| `[B-ShardMerge]`  | `PhaseB-ShardMerge`  | Merging sorted runs into per-shard sorted files. |
+| `[B-BulkIngest]`  | `PhaseB-BulkIngest`  | Ingesting shard files into the RocksDB meta CF. |
+| `[B-TxhashIndex]` | `PhaseB-TxhashIndex` | Umbrella sub-tag for prep / transition / checkpoint housekeeping between sub-steps. Rare; most lines use one of the specific sub-tags above. |
+
+#### Phase C paths
 
 Phase C has two paths: a single-loop **strict replay** and a multi-step **snapshot fast-sync**.
 
