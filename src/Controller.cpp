@@ -4175,9 +4175,27 @@ void Controller::startup()
     }
 
 
-    if (! options->dumpScriptHashes.isEmpty())
-        // this may take a long time but normally this branch is not taken
-        dumpScriptHashes(options->dumpScriptHashes);
+    if (!options->dumpScriptHashes.isEmpty()) {
+        // `--dump-sh` iterates the shist CF; in progressive mode that CF is only fully
+        // populated AFTER PHASE_C_READY. Running the dump pre-Phase-C would emit a partial
+        // or empty file. Defer until the first upToDate signal — by commit "abandon early
+        // serving", upToDate only fires at PHASE_C_READY in progressive mode, so this
+        // guarantees a fully-indexed dump.
+        if (storage->isPhaseCReady()) {
+            // Already indexed (e.g., re-launch on an up-to-date DB). Dump synchronously.
+            dumpScriptHashes(options->dumpScriptHashes);
+        } else {
+            Log() << "Dump: deferring --dump-sh output to \"" << options->dumpScriptHashes
+                  << "\" until PHASE_C_READY — scripthash index is incomplete during "
+                  << "progressive Phase A/B/C build-out.";
+            auto connPtrDump = std::make_shared<QMetaObject::Connection>();
+            *connPtrDump = connect(this, &Controller::upToDate, this, [this, connPtrDump] {
+                if (connPtrDump) disconnect(*connPtrDump);
+                if (!options->dumpScriptHashes.isEmpty())
+                    dumpScriptHashes(options->dumpScriptHashes);
+            }, Qt::QueuedConnection);
+        }
+    }
 
     bitcoindmgr = std::make_shared<BitcoinDMgr>(options->bdNClients, options->bdRPCInfo);
     {
