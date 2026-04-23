@@ -345,6 +345,12 @@ int Reader::nextEntry(Entry *out, QString *errorOut) {
                 if (errorOut) *errorOut = QStringLiteral("malformed snapshot: txid group with zero coins");
                 return -1;
             }
+            // Core's dumptxoutset writes uint256 txids in "internal" byte order (byte[0] is the
+            // least-significant byte of the display hex). Fulcrum's TxHash / utxoset CF / txhash2txnum
+            // all use "display" byte order (cf. BTC::Hash2ByteArrayRev in the traditional addBlock
+            // path). Reverse here so fast-sync-produced keys collide with the traditional path's
+            // keys — otherwise tip-catch-up after PHASE_C_READY will fail every UTXO lookup.
+            std::reverse(txid.begin(), txid.end());
             p->currentTxid = std::move(txid);
             p->remainingInGroup = groupSize;
         }

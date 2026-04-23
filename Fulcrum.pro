@@ -550,10 +550,13 @@ HEADERS += \
     bitcoin/utilvector.h \
     bitcoin/version.h
 
-# Enable secp256k1 compilation on x86_64 only -- we don't actually use this lib
-# yet in Fulcrum, so on platforms that aren't x86_64 it's ok to exclude it; it
-# was included in case we wish to someday verify signatures in Fulcrum, etc.
-contains(QT_ARCH, x86_64):!win32-msvc {
+# Enable secp256k1 compilation on x86_64 and arm64 (aka aarch64).
+# The embedded libsecp256k1 config uses portable C (no x86 asm, USE_FIELD_5X52
+# with __int128) so it builds fine on 64-bit ARM. This is now required for the
+# snapshot fast-sync feature (Phase C UTXO bulk-load), which must decompress
+# P2PK uncompressed-pubkey outputs from Core's `dumptxoutset` compressed-script
+# format via CPubKey::Decompress() -> secp256k1_ec_pubkey_parse.
+contains(QT_ARCH, x86_64)|contains(QT_ARCH, arm64)|contains(QT_ARCH, aarch64):!win32-msvc {
     message("Including embedded secp256k1")
 
     SOURCES += bitcoin/secp256k1/secp256k1.c

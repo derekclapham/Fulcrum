@@ -142,6 +142,16 @@ QByteArray fixedTxid(uint8_t seed) {
     return r;
 }
 
+// The reader writes txids to the stream in Core's "internal" byte order, but emits them in
+// Fulcrum's "display" byte order (reversed) — this alignment is load-bearing; see the
+// nextEntry() comment for why. `expectedTxHash(seed)` gives what the reader should emit for a
+// stream-written `fixedTxid(seed)`.
+QByteArray expectedTxHash(uint8_t seed) {
+    QByteArray r = fixedTxid(seed);
+    std::reverse(r.begin(), r.end());
+    return r;
+}
+
 QByteArray fixedBlockHash() {
     QByteArray r(32, Qt::Uninitialized);
     for (int i = 0; i < 32; ++i) r[i] = static_cast<char>(0xAB ^ i);
@@ -206,7 +216,7 @@ TEST_SUITE(core_utxo_set_reader) {
         CoreUtxoSetReader::Entry e;
         TEST_CHECK_EQUAL(reader.nextEntry(&e, &err), 1);
         TEST_CHECK(err.isEmpty());
-        TEST_CHECK(e.txHash == fixedTxid(0x01));
+        TEST_CHECK(e.txHash == expectedTxHash(0x01));
         TEST_CHECK_EQUAL(e.outN, 2u);
         TEST_CHECK_EQUAL(e.blockHeight, 100u);
         TEST_CHECK(!e.coinbase);
@@ -393,17 +403,17 @@ TEST_SUITE(core_utxo_set_reader) {
         CoreUtxoSetReader::Entry e;
 
         TEST_CHECK_EQUAL(reader.nextEntry(&e, &err), 1);
-        TEST_CHECK(e.txHash == fixedTxid(0x10));
+        TEST_CHECK(e.txHash == expectedTxHash(0x10));
         TEST_CHECK_EQUAL(e.outN, 0u);
         TEST_CHECK(e.coinbase);
 
         TEST_CHECK_EQUAL(reader.nextEntry(&e, &err), 1);
-        TEST_CHECK(e.txHash == fixedTxid(0x10));
+        TEST_CHECK(e.txHash == expectedTxHash(0x10));
         TEST_CHECK_EQUAL(e.outN, 5u);
         TEST_CHECK_EQUAL(e.amount, static_cast<int64_t>(12345));
 
         TEST_CHECK_EQUAL(reader.nextEntry(&e, &err), 1);
-        TEST_CHECK(e.txHash == fixedTxid(0x20));
+        TEST_CHECK(e.txHash == expectedTxHash(0x20));
         TEST_CHECK_EQUAL(e.outN, 0u);
         TEST_CHECK(!e.coinbase);
 

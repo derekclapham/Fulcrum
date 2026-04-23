@@ -138,7 +138,15 @@ bool reconstructHeader(const QVariantMap &resp, QByteArray *headerOut, QString *
 /// Returns false on schema mismatch or invalid values; *err populated on return false.
 bool parseTx(const QVariantMap &txMap, size_t txIdx, ParsedTx *out, QString *err) {
     const QString txidHex = txMap.value(QStringLiteral("txid")).toString();
-    out->txid = hexDisplayTo32ByteInternal(txidHex);
+    // Fulcrum's TxHash convention is "display" byte order — the same bytes you get by fromHex()'ing
+    // the RPC's hex string directly, no reversal. This matches BTC::Hash2ByteArrayRev output used
+    // throughout the traditional addBlock path. Do NOT call hexDisplayTo32ByteInternal here (that
+    // helper is correct for the 80-byte header's prevHash/merkleRoot, which are in internal order).
+    if (txidHex.size() != 64) {
+        if (err) *err = QStringLiteral("tx[%1]: bad txid hex").arg(txIdx);
+        return false;
+    }
+    out->txid = QByteArray::fromHex(txidHex.toLatin1());
     if (out->txid.size() != 32) {
         if (err) *err = QStringLiteral("tx[%1]: bad txid hex").arg(txIdx);
         return false;

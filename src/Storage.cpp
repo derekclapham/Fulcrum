@@ -4801,6 +4801,37 @@ bool Storage::bulkLoadUtxosFromSnapshot(::CoreUtxoSetReader::Reader &reader,
                                           .arg(mismatched).arg(checked).arg(firstMismatch);
             return false;
         }
+
+        // Byte-order orientation cross-check. The validator above reads each sampled UTXO back
+        // using the same TXO key it wrote — which passes regardless of whether we wrote display
+        // or internal byte order. That ambiguity caused a real shipping bug (tip catch-up FATAL
+        // on the first post-snapshot block that tried to spend a pre-snapshot UTXO). To catch
+        // a regression here in the future, pick one sampled entry, REVERSE its txhash, and
+        // expect the reversed key to MISS — a hit would mean we somehow wrote both orientations,
+        // and a non-reversed-form miss above plus a reversed-form hit would mean the loader is
+        // again writing in Core's internal byte order instead of Fulcrum's display order.
+        if (!sampledEntries.empty()) {
+            const auto &[sampleTxo, _] = sampledEntries.front();
+            TXO reversedTxo = sampleTxo;
+            std::reverse(reversedTxo.txHash.begin(), reversedTxo.txHash.end());
+            if (reversedTxo.txHash == sampleTxo.txHash) {
+                // Palindromic txhash (astronomically unlikely) — nothing useful to assert, skip.
+            } else {
+                static const QString revErrCtx("bulkLoadUtxosFromSnapshot: orientation cross-check");
+                const auto revReadback = GenericDBGet<TXOInfo>(p->db, p->db.utxoset, ToSlice(Serialize(reversedTxo)),
+                                                                /*missingOk=*/true, revErrCtx,
+                                                                /*acceptExtraBytesAtEnd=*/false,
+                                                                p->db.defReadOpts);
+                if (revReadback.has_value()) {
+                    if (errorOut) *errorOut = QStringLiteral(
+                        "orientation cross-check: reversed-txhash key hit for %1:%2 — bulk-loader is writing "
+                        "both byte orders, which means block-processor collisions are guaranteed")
+                            .arg(QString(sampleTxo.txHash.toHex())).arg(sampleTxo.outN);
+                    return false;
+                }
+            }
+        }
+
         Log() << "Snapshot bulk-load: sampled validator passed " << checked << "/" << checked
               << " spot-checks in " << tValidate.msecStr() << " msec";
     }

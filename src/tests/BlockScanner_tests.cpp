@@ -317,9 +317,11 @@ TEST_SUITE(block_scanner) {
         QString err;
         TEST_CHECK(BlockScanner::parseGetBlockV3(resp, &out, &err));
         TEST_CHECK_EQUAL(out.txs.size(), size_t(1));
-        // In internal order, byte[0] should be 0x20 (last pair of display), byte[31] should be 0x01.
-        TEST_CHECK_EQUAL(uint8_t(out.txs[0].txid[0]),  0x20u);
-        TEST_CHECK_EQUAL(uint8_t(out.txs[0].txid[31]), 0x01u);
+        // Fulcrum's TxHash convention is display byte order (matches BTC::Hash2ByteArrayRev
+        // output on the traditional path). byte[0] is the first pair of the display hex (0x01)
+        // and byte[31] is the last pair (0x20).
+        TEST_CHECK_EQUAL(uint8_t(out.txs[0].txid[0]),  0x01u);
+        TEST_CHECK_EQUAL(uint8_t(out.txs[0].txid[31]), 0x20u);
     };
 
     // ==============================================
