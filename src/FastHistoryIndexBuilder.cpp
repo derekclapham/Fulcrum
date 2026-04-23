@@ -26,6 +26,8 @@
 #include "Storage.h"
 #include "Util.h"
 
+#include "bitcoin/crypto/common.h"  // ReadLE32 — extracting block time field from header
+
 #include <rocksdb/write_batch.h>
 
 #include <QByteArray>
@@ -278,7 +280,15 @@ bool FastHistoryIndexBuilder::drainCompletedBlocks(QString *errorOut)
         cumulativeTxsWritten += static_cast<quint64>(pb.txs.size());
 
         if (h % 1000u == 0u) {
-            emit progress(h, endHeight - startHeight + 1u, cumulativeTxsWritten);
+            // Pull the block-time field out of the header BEFORE the batch commits (the header
+            // is in-flight in *batch right now; storage->headerForHeight(h) would return nullopt
+            // until commitBatch flushes). Time is at offset 68 of the 80-byte header.
+            quint32 blockTimeUnix = 0u;
+            if (pb.header.size() >= 80) {
+                const auto *bytes = reinterpret_cast<const uint8_t *>(pb.header.constData());
+                blockTimeUnix = bitcoin::ReadLE32(bytes + 68);
+            }
+            emit progress(h, endHeight - startHeight + 1u, cumulativeTxsWritten, blockTimeUnix);
         }
 
         if (blocksInBatch >= kBatchBlockThreshold || bytesInBatch >= kBatchByteThreshold) {

@@ -539,6 +539,28 @@ public:
     /// method — the caller should `batch.Clear()` on success before reusing it.
     bool commitFastSyncBatch(rocksdb::WriteBatch &batch, QString *errorOut);
 
+    /// Switch the hot CFs that FAST-C.3 + FAST-C.2 write into a write-heavy tuning profile:
+    ///   - write_buffer_size      bumped to 256 MiB per CF (was ~64 MiB default)
+    ///   - max_write_buffer_number bumped to 6 (more parallel memtable flushes)
+    ///   - level0_slowdown_writes_trigger bumped to 40 (from default ~20)
+    ///   - level0_stop_writes_trigger     bumped to 80 (from default ~36)
+    ///   - disable_auto_compactions       true (compactions run only at end)
+    ///
+    /// All options are RocksDB-mutable via SetOptions at runtime, no DB reopen required.
+    /// Called once at the start of FAST-C.3 (`launchFastC3Builder` success path); paired
+    /// with `disableFastSyncWriteMode` which restores defaults AND triggers a catch-up
+    /// compaction on every affected CF before the commit window.
+    ///
+    /// Affected CFs (where fast-sync concentrates writes):
+    ///   [C-HistoryIndexBuild]: headers (DRA), txhash2txnum, txnum2txhash (DRA), blkinfo, shist
+    ///   [C-UtxoBulkLoad]:      utxoset, shunspent, meta (utxoCount)
+    ///
+    /// Returns false on any CF-level SetOptions failure; `*errorOut` set. A partial failure
+    /// leaves whichever CFs did change in write-heavy mode; caller should treat this as a
+    /// hard error and not proceed with fast-sync.
+    bool enableFastSyncWriteMode(QString *errorOut);
+    bool disableFastSyncWriteMode(QString *errorOut);
+
     /// Reload the in-memory caches (`blkInfos`, `blkInfosByTxNum`, `txNumNext`) from disk after
     /// FAST-C.3 has finished writing all per-block CF data. Call exactly once at the end of the
     /// fast-sync pipeline, before publishing any state that reads those caches.

@@ -375,8 +375,17 @@ public:
     QString fastsyncSnapshotPath;
 
     // config: fastsync_shist_workers
-    // Number of parallel workers for the FAST-C.3 main scan. 0 = auto.
-    static constexpr unsigned defaultFastsyncShistWorkers = 4, fastsyncShistWorkersMin = 0, fastsyncShistWorkersMax = 64;
+    // Number of parallel `getblock verbosity=3` RPC chains in-flight for the
+    // [C-HistoryIndexBuild] main scan. 0 = auto.
+    //
+    // Default bumped from 4 → 8 after observing bitcoind-RPC-bound scaling on late-chain
+    // blocks: with verbosity=3 JSON responses growing 10-50 KiB each for mainnet-sized
+    // blocks, 4 in-flight chains leave bitcoind's 16-thread RPC pool under-utilised and
+    // Fulcrum's batch-writer idle between responses. 8 is a safer default that still stays
+    // well under bitcoind's default `rpcthreads=16`. Operators with a busy bitcoind (lots
+    // of wallet/mempool subscribers) can dial back; operators with a dedicated bitcoind can
+    // push higher.
+    static constexpr unsigned defaultFastsyncShistWorkers = 8, fastsyncShistWorkersMin = 0, fastsyncShistWorkersMax = 64;
     static constexpr bool isFastsyncShistWorkersInRange(unsigned n) {
         return n >= fastsyncShistWorkersMin && n <= fastsyncShistWorkersMax;
     }

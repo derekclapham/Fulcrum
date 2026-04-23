@@ -2509,8 +2509,9 @@ bool Controller::launchFastC3Builder(quint32 endHeight, const QString &trigger,
         std::move(supplementalNTx), this);
 
     connect(fastC3Builder.get(), &FastHistoryIndexBuilder::progress, this,
-            [this, lastTs = Util::getTimeSecs(), lastTxs = quint64(0), lastHeight = quint32(0)]
-            (uint32_t currentHeight, uint32_t totalBlocks, quint64 cumulativeTxs) mutable {
+            [lastTs = Util::getTimeSecs(), lastTxs = quint64(0), lastHeight = quint32(0)]
+            (uint32_t currentHeight, uint32_t totalBlocks, quint64 cumulativeTxs,
+             quint32 blockTimeUnix) mutable {
         // Match the traditional-replay [C-Strict] / Phase A progress-ping format: height,
         // percent, blocks/sec, txs/sec, [Blk: date]. Deltas computed since last ping; rate
         // auto-scales to per-min / per-hour on slow disks.
@@ -2536,19 +2537,15 @@ bool Controller::launchFastC3Builder(quint32 endHeight, const QString &trigger,
                         .arg(QLatin1String(thing))
                         .arg(unit);
         };
-        // Block date from stored header time.
+        // Block date: take the time straight from the signal (the builder pulled it out of the
+        // header before the write batch went out, so it's valid even though headerForHeight()
+        // can't see the row yet).
         QString blockDate;
-        if (storage) {
-            const auto hdr = storage->headerForHeight(currentHeight);
-            if (hdr.has_value() && hdr->size() >= 80) {
-                constexpr int kTimeOffset = 68;
-                const auto *bytes = reinterpret_cast<const uint8_t *>(hdr->constData());
-                const auto blockTimeUnix = bitcoin::ReadLE32(bytes + kTimeOffset);
-                const auto ts = QDateTime::fromSecsSinceEpoch(qint64(blockTimeUnix), QTimeZone::UTC);
-                if (ts.isValid())
-                    blockDate = QStringLiteral(" [Blk: %1]")
-                                    .arg(ts.toString(QStringLiteral("yyyy-MM-dd HH:mm:ss")));
-            }
+        if (blockTimeUnix != 0u) {
+            const auto ts = QDateTime::fromSecsSinceEpoch(qint64(blockTimeUnix), QTimeZone::UTC);
+            if (ts.isValid())
+                blockDate = QStringLiteral(" [Blk: %1]")
+                                .arg(ts.toString(QStringLiteral("yyyy-MM-dd HH:mm:ss")));
         }
         Log() << "[C-HistoryIndexBuild] height " << currentHeight
               << ", " << QString::number(pct, 'f', 1) << "%"
@@ -2577,6 +2574,16 @@ bool Controller::launchFastC3Builder(quint32 endHeight, const QString &trigger,
     // the operator to wipe before retrying. This is the only guardrail against silently
     // combining partial fast-sync writes with a subsequent fresh attempt.
     storage->setFastSyncInProgress(true);
+
+    // Switch the hot CFs into write-heavy tuning for the fast-sync window. Paired with
+    // `storage->disableFastSyncWriteMode()` called from every onFastC3Finished exit path
+    // (success OR fallback) — the restore triggers a manual compaction to flush the L0
+    // backlog before tip-catch-up or progressive replay starts hitting reads.
+    if (QString wmErr; !storage->enableFastSyncWriteMode(&wmErr)) {
+        // Non-fatal: fast-sync can proceed at default tunings; just log the degradation.
+        Warning() << "[C] could not enable fast-sync write-heavy tuning: " << wmErr
+                  << ". Proceeding at default CF options; performance may be lower.";
+    }
     return true;
 }
 
@@ -2770,8 +2777,18 @@ void Controller::onFastC3Finished(bool ok, const QString &message, const QString
 
     // Any fallback exit must release the orchestration interlock — otherwise the progressive
     // pipeline's state machine stays deferred forever.
-    auto fallbackToProgressive = [this, trigger](const QString &why) {
+    // Restore normal CF tunings and kick off a catch-up compaction on the hot CFs. Called
+    // from every exit path below (success + fallback). Safe to call even if enable failed
+    // earlier — it just restores defaults and compacts, both idempotent.
+    auto restoreNormalWriteMode = [this] {
+        if (QString wmErr; !storage->disableFastSyncWriteMode(&wmErr))
+            Warning() << "[C] could not restore normal CF tuning: " << wmErr
+                      << ". The auto-compactor will catch up eventually.";
+    };
+
+    auto fallbackToProgressive = [this, trigger, restoreNormalWriteMode](const QString &why) {
         Warning() << why << ". Falling back to traditional Phase C replay.";
+        restoreNormalWriteMode();
         fastSyncPipelineActive = false;
         runPhaseCProgressivePipeline(trigger);
         AGAIN();
@@ -2822,18 +2839,19 @@ void Controller::onFastC3Finished(bool ok, const QString &message, const QString
     Log() << "[C-ValidateAndCommit] pre-commit: verifying snapshot base block " << baseHashHex
           << " is still in the main chain ...";
 
-    auto onReorgResult = [this, trigger](const RPC::Message &resp) {
-        // Every terminal branch in this callback releases the orchestration interlock. The
-        // happy path (PHASE_C_READY set) transitions control of block downloads back to the
-        // state machine's regular flow (tip catch-up via addBlock). The abort branches leave
-        // the DB in its current state; the server never serves until a later attempt or a
-        // manual operator intervention.
+    auto onReorgResult = [this, trigger, restoreNormalWriteMode](const RPC::Message &resp) {
+        // Every terminal branch in this callback releases the orchestration interlock AND
+        // restores normal CF tuning (compaction catch-up). The happy path (PHASE_C_READY set)
+        // transitions control of block downloads back to the state machine's regular flow
+        // (tip catch-up via addBlock). The abort branches leave the DB in its current state;
+        // the server never serves until a later attempt or a manual operator intervention.
         const QVariantMap m = resp.result().toMap();
         bool ok = false;
         const auto confirmations = m.value(QStringLiteral("confirmations")).toLongLong(&ok);
         if (!ok) {
             Warning() << "[C-ValidateAndCommit] pre-commit: bitcoind returned unparseable 'confirmations' "
                       << "on the base-block getblockheader; aborting fast-sync commit.";
+            restoreNormalWriteMode();
             fastSyncPipelineActive = false;
             return;
         }
@@ -2843,6 +2861,7 @@ void Controller::onFastC3Finished(bool ok, const QString &message, const QString
                       << "Refusing to flip PHASE_C_READY. Wipe datadir and retry with a fresh "
                       << "snapshot, or fall back to traditional Phase C on next boot.";
             // PHASE_C_READY stays unset; partial DB state is recoverable via wipe or retry.
+            restoreNormalWriteMode();
             fastSyncPipelineActive = false;
             return;
         }
@@ -2850,9 +2869,14 @@ void Controller::onFastC3Finished(bool ok, const QString &message, const QString
         if (!storage->commitFastSyncReady(&err)) {
             Warning() << "[C-ValidateAndCommit] commit failed: " << err
                       << ". DB is in an ambiguous state — investigate before retrying.";
+            restoreNormalWriteMode();
             fastSyncPipelineActive = false;
             return;
         }
+        // Happy path — restore normal CF tuning BEFORE announcing PHASE_C_READY so that the
+        // post-commit compaction runs with the fast-sync snapshot's data on disk in a shape
+        // the tip-catch-up reads don't have to fight.
+        restoreNormalWriteMode();
         Log() << "[C] snapshot fast-sync complete: PHASE_C_READY set at height "
               << fastSyncState.snapshotHeight
               << " (base block confirmed with " << confirmations << " confirmations).";
@@ -2868,17 +2892,19 @@ void Controller::onFastC3Finished(bool ok, const QString &message, const QString
         Q_UNUSED(trigger);
         AGAIN();
     };
-    auto onReorgError = [this, baseHashHex](const RPC::Message &resp) {
+    auto onReorgError = [this, baseHashHex, restoreNormalWriteMode](const RPC::Message &resp) {
         Warning() << "[C-ValidateAndCommit] pre-commit: getblockheader " << baseHashHex
                   << " returned error (snapshot base may have been orphaned): "
                   << resp.errorMessage()
                   << ". Refusing to flip PHASE_C_READY.";
+        restoreNormalWriteMode();
         fastSyncPipelineActive = false;
     };
-    auto onReorgFail = [this, baseHashHex](const RPC::Message::Id &, const QString &msg) {
+    auto onReorgFail = [this, baseHashHex, restoreNormalWriteMode](const RPC::Message::Id &, const QString &msg) {
         Warning() << "[C-ValidateAndCommit] pre-commit: getblockheader " << baseHashHex
                   << " transport failure: " << msg
                   << ". Refusing to flip PHASE_C_READY (conservative — bitcoind may be down).";
+        restoreNormalWriteMode();
         fastSyncPipelineActive = false;
     };
 

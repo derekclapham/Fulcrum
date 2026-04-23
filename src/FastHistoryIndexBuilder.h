@@ -102,11 +102,18 @@ public:
     bool start(QString *errorOut);
 
 signals:
-    /// Emitted periodically during the main scan. `currentHeight` is the last
-    /// height successfully written; `totalBlocks` is `endHeight - startHeight + 1`;
-    /// `cumulativeTxs` is the total transaction count written across [startHeight,
-    /// currentHeight] so far (suitable for computing txs/sec via delta between pings).
-    void progress(uint32_t currentHeight, uint32_t totalBlocks, quint64 cumulativeTxs);
+    /// Emitted periodically during the main scan. `currentHeight` is the last height
+    /// successfully written; `totalBlocks` is `endHeight - startHeight + 1`; `cumulativeTxs`
+    /// is the total transaction count written across [startHeight, currentHeight] so far
+    /// (suitable for computing txs/sec via delta between pings); `blockTimeUnix` is the
+    /// time field from the block header, 0 if unavailable.
+    ///
+    /// Why `blockTimeUnix` is in the signal (not looked up from storage): at the moment the
+    /// signal fires, the block's header write is still buffered in the builder's
+    /// RocksDB::WriteBatch — `Storage::headerForHeight(currentHeight)` would return nullopt
+    /// until the next `commitBatch` flushes. Passing the time here avoids that race.
+    void progress(uint32_t currentHeight, uint32_t totalBlocks, quint64 cumulativeTxs,
+                  quint32 blockTimeUnix);
 
     /// Emitted exactly once when the pipeline terminates.
     ///   @param ok       true on success (finalizeFastSync returned OK)

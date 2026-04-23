@@ -5012,6 +5012,105 @@ bool Storage::commitFastSyncBatch(rocksdb::WriteBatch &batch, QString *errorOut)
     return true;
 }
 
+bool Storage::enableFastSyncWriteMode(QString *errorOut)
+{
+    if (!p->db.get()) {
+        if (errorOut) *errorOut = QStringLiteral("enableFastSyncWriteMode: DB not open");
+        return false;
+    }
+    // Hot CFs for FAST-C.3 + FAST-C.2 writes. See Storage.h for why these specifically.
+    struct { const char *name; rocksdb::ColumnFamilyHandle *handle; } hotCFs[] = {
+        { "headers",            p->db.headers },
+        { "txhash2txnum",       p->db.txhash2txnum },
+        { "txnum2txhash",       p->db.txnum2txhash },
+        { "blkinfo",            p->db.blkinfo },
+        { "scripthash_history", p->db.shist },
+        { "utxoset",            p->db.utxoset },
+        { "scripthash_unspent", p->db.shunspent },
+        { "meta",               p->db.meta },
+    };
+    // Mutable CF options we bump. Values chosen to move the write-path bottleneck off
+    // memtable flushes and L0 compactions during the ~1-2h fast-sync window; auto-compact
+    // resumes on disableFastSyncWriteMode. All values are safe per RocksDB SetOptions.
+    const std::unordered_map<std::string, std::string> newCfOpts = {
+        { "write_buffer_size",              "268435456" },  // 256 MiB
+        { "max_write_buffer_number",        "6" },
+        { "level0_slowdown_writes_trigger", "40" },
+        { "level0_stop_writes_trigger",     "80" },
+        { "disable_auto_compactions",       "true" },
+    };
+    Log() << "[C] enabling fast-sync write-heavy tuning on hot CFs "
+             "(write_buffer_size=256MiB, L0 slowdown=40 / stop=80, auto-compactions OFF).";
+    for (const auto &cf : hotCFs) {
+        if (!cf.handle) continue; // shouldn't happen once DB is open, but defensive
+        const auto st = p->db->SetOptions(cf.handle, newCfOpts);
+        if (!st.ok()) {
+            if (errorOut)
+                *errorOut = QStringLiteral("enableFastSyncWriteMode: SetOptions on CF '%1' failed: %2")
+                                .arg(QString::fromLatin1(cf.name)).arg(StatusString(st));
+            return false;
+        }
+    }
+    return true;
+}
+
+bool Storage::disableFastSyncWriteMode(QString *errorOut)
+{
+    if (!p->db.get()) {
+        if (errorOut) *errorOut = QStringLiteral("disableFastSyncWriteMode: DB not open");
+        return false;
+    }
+    struct { const char *name; rocksdb::ColumnFamilyHandle *handle; } hotCFs[] = {
+        { "headers",            p->db.headers },
+        { "txhash2txnum",       p->db.txhash2txnum },
+        { "txnum2txhash",       p->db.txnum2txhash },
+        { "blkinfo",            p->db.blkinfo },
+        { "scripthash_history", p->db.shist },
+        { "utxoset",            p->db.utxoset },
+        { "scripthash_unspent", p->db.shunspent },
+        { "meta",               p->db.meta },
+    };
+    // Restore RocksDB's built-in defaults for OptimizeLevelStyleCompaction:
+    //   write_buffer_size = 64 MiB (per default)
+    //   max_write_buffer_number = 2
+    //   level0_slowdown_writes_trigger = 20
+    //   level0_stop_writes_trigger = 36
+    //   disable_auto_compactions = false
+    const std::unordered_map<std::string, std::string> defaultCfOpts = {
+        { "write_buffer_size",              "67108864" },   // 64 MiB
+        { "max_write_buffer_number",        "2" },
+        { "level0_slowdown_writes_trigger", "20" },
+        { "level0_stop_writes_trigger",     "36" },
+        { "disable_auto_compactions",       "false" },
+    };
+    Log() << "[C] restoring normal CF tuning + kicking off manual compaction on hot CFs.";
+    for (const auto &cf : hotCFs) {
+        if (!cf.handle) continue;
+        if (const auto st = p->db->SetOptions(cf.handle, defaultCfOpts); !st.ok()) {
+            if (errorOut)
+                *errorOut = QStringLiteral("disableFastSyncWriteMode: SetOptions on CF '%1' failed: %2")
+                                .arg(QString::fromLatin1(cf.name)).arg(StatusString(st));
+            return false;
+        }
+        // Trigger a manual compaction so the backlog accumulated during fast-sync doesn't
+        // quietly punish tip-catch-up reads/writes. allow_write_stall=true lets the
+        // compactor run flat out; exclusive_manual_compaction=true serializes with any
+        // auto-compactions that re-enabled above. Both choices make the compaction finish
+        // faster at the cost of higher IO during the compaction window (seconds-to-minutes
+        // per CF on mainnet), which is exactly what we want before serving starts.
+        rocksdb::CompactRangeOptions copts;
+        copts.exclusive_manual_compaction = true;
+        copts.allow_write_stall = true;
+        if (const auto st = p->db->CompactRange(copts, cf.handle, nullptr, nullptr); !st.ok()) {
+            // Non-fatal — the auto-compactor will catch up eventually; just surface a Warning.
+            Warning() << "disableFastSyncWriteMode: manual CompactRange on CF '"
+                      << cf.name << "' returned: " << StatusString(st)
+                      << " — continuing (auto-compaction will catch up).";
+        }
+    }
+    return true;
+}
+
 bool Storage::finalizeFastSync(QString *errorOut)
 {
     // Called once by the FAST-C.3 orchestrator after the last block's WriteBatch has been
