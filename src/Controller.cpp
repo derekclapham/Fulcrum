@@ -798,57 +798,86 @@ bool Controller::performFastSyncCrashWipe()
 //
 // Both helpers are idempotent and log-only on per-file failure (don't throw / abort the run).
 
+// Clear all files matching the given name-filter patterns in `absDirPath`, then try rmdir.
+// Uses explicit per-file QFile::remove + QDir::rmdir in preference to QDir::removeRecursively
+// because the latter's iterator is unreliable under Docker Desktop's fakeowner FS and similar
+// bind-mount translation layers — on a 700+-entry directory we observed it bailing mid-iterate
+// and leaving most files in place. Explicit iteration is slower but deterministic.
+//
+// Returns true iff every entry in the dir matched ONE of the patterns AND every remove
+// succeeded AND the dir itself was rmdir'd (or was already absent).
+static bool removeDirByPattern(const QString &absDirPath, const QStringList &namePatterns,
+                               const QString &logTag)
+{
+    QDir d(absDirPath);
+    if (!d.exists()) return true;
+
+    const auto all = d.entryInfoList(QDir::Files | QDir::NoDotAndDotDot | QDir::System | QDir::Hidden);
+    const auto matching = d.entryInfoList(namePatterns, QDir::Files | QDir::NoDotAndDotDot);
+
+    bool ok = true;
+    size_t removed = 0;
+    for (const auto &fi : matching) {
+        if (QFile::remove(fi.absoluteFilePath())) ++removed;
+        else {
+            Warning() << logTag << " cleanup: could not remove " << fi.absoluteFilePath();
+            ok = false;
+        }
+    }
+    // If there are non-matching entries, don't try to rmdir (would fail anyway) and log them
+    // so the operator can investigate.
+    if (all.size() != matching.size()) {
+        Warning() << logTag << " cleanup: " << absDirPath << " has "
+                  << qlonglong(all.size() - matching.size())
+                  << " entries outside the expected pattern(s) — leaving directory in place.";
+        return false;
+    }
+    if (!QDir().rmdir(absDirPath)) {
+        Warning() << logTag << " cleanup: could not rmdir " << absDirPath
+                  << " (files removed: " << qlonglong(removed) << ")";
+        ok = false;
+    } else {
+        Log() << logTag << " cleanup: removed " << absDirPath
+              << " (" << qlonglong(removed) << " " << Util::Pluralize("file", removed) << ")";
+    }
+    return ok;
+}
+
+static void removeFileAbs(const QString &absPath, const QString &logTag)
+{
+    if (!QFile::exists(absPath)) return;
+    if (QFile::remove(absPath))
+        Log() << logTag << " cleanup: removed " << absPath;
+    else
+        Warning() << logTag << " cleanup: could not remove " << absPath;
+}
+
 void Controller::cleanupAfterPhaseBReady()
 {
+    static const QString kTag = QStringLiteral("[B-TxhashIndex]");
     if (options->keepPhaseBuildArtifacts) {
-        Log() << "[B-TxhashIndex] cleanup skipped (keep_phase_build_artifacts=true).";
+        Log() << kTag << " cleanup skipped (keep_phase_build_artifacts=true).";
         return;
     }
 
-    auto removeTree = [](const QString &absPath) {
-        QDir d(absPath);
-        if (!d.exists()) return;
-        if (d.removeRecursively())
-            Log() << "[B-TxhashIndex] cleanup: removed " << absPath;
-        else
-            Warning() << "[B-TxhashIndex] cleanup: could not fully remove " << absPath;
-    };
-    auto removeFile = [](const QString &absPath) {
-        if (!QFile::exists(absPath)) return;
-        if (QFile::remove(absPath))
-            Log() << "[B-TxhashIndex] cleanup: removed " << absPath;
-        else
-            Warning() << "[B-TxhashIndex] cleanup: could not remove " << absPath;
-    };
-
-    removeTree(phaseBRunDirPath());
-    removeTree(phaseBMergedDirPath());
-    removeFile(options->datadir + QDir::separator() + kPhaseBRunManifestFileName);
-    removeFile(options->datadir + QDir::separator() + kPhaseBMergeManifestFileName);
+    // phase_b_runs/: populated with `run-shard-*-*.pbrun` files by runPhaseBRunGeneration.
+    // phase_b_merged/: populated with `merged-shard-*.pbmrun` files by runPhaseBShardMerge.
+    removeDirByPattern(phaseBRunDirPath(), {kPhaseBRunFilePattern}, kTag);
+    removeDirByPattern(phaseBMergedDirPath(), {QStringLiteral("merged-shard-*.pbmrun")}, kTag);
+    removeFileAbs(options->datadir + QDir::separator() + kPhaseBRunManifestFileName, kTag);
+    removeFileAbs(options->datadir + QDir::separator() + kPhaseBMergeManifestFileName, kTag);
 }
 
 void Controller::cleanupAfterPhaseCReady()
 {
-    auto removeTree = [](const QString &absPath) {
-        QDir d(absPath);
-        if (!d.exists()) return;
-        if (d.removeRecursively())
-            Log() << "[C-ValidateAndCommit] cleanup: removed " << absPath;
-        else
-            Warning() << "[C-ValidateAndCommit] cleanup: could not fully remove " << absPath;
-    };
-    auto removeFile = [](const QString &absPath) {
-        if (!QFile::exists(absPath)) return;
-        if (QFile::remove(absPath))
-            Log() << "[C-ValidateAndCommit] cleanup: removed " << absPath;
-        else
-            Warning() << "[C-ValidateAndCommit] cleanup: could not remove " << absPath;
-    };
+    static const QString kTag = QStringLiteral("[C-ValidateAndCommit]");
 
     if (!options->keepPhaseBuildArtifacts) {
-        removeTree(phaseASegmentDirPath());
+        // phase_a_segments/: `segment-*.paseg` (legacy) and `segment-shard-*.paseg` (current).
+        removeDirByPattern(phaseASegmentDirPath(),
+                           {kPhaseASegmentFilePattern, kPhaseAShardFilePattern}, kTag);
     } else {
-        Log() << "[C-ValidateAndCommit] cleanup: phase_a_segments preserved "
+        Log() << kTag << " cleanup: phase_a_segments preserved "
                  "(keep_phase_build_artifacts=true).";
     }
 
@@ -856,13 +885,13 @@ void Controller::cleanupAfterPhaseCReady()
         // Only meaningful if auto-dump was used (or the operator wrote into the same path).
         // If fastsync_snapshot_path points elsewhere, leave the operator's file alone.
         if (!options->fastsyncDumpDir.isEmpty()) {
-            removeFile(options->fastsyncDumpDir + QDir::separator() + QStringLiteral("utxo.dat"));
+            removeFileAbs(options->fastsyncDumpDir + QDir::separator() + QStringLiteral("utxo.dat"), kTag);
             // Partial is normally gone by now (renamed to utxo.dat on dump success), but be
             // defensive in case a failed cleanup in an earlier attempt left one behind.
-            removeFile(options->fastsyncDumpDir + QDir::separator() + QStringLiteral("utxo.dat.partial"));
+            removeFileAbs(options->fastsyncDumpDir + QDir::separator() + QStringLiteral("utxo.dat.partial"), kTag);
         }
     } else {
-        Log() << "[C-ValidateAndCommit] cleanup: fast-sync snapshot preserved "
+        Log() << kTag << " cleanup: fast-sync snapshot preserved "
                  "(keep_fastsync_snapshot=true).";
     }
 }
