@@ -275,9 +275,10 @@ bool FastHistoryIndexBuilder::drainCompletedBlocks(QString *errorOut)
         bytesInBatch = static_cast<uint64_t>(batch->GetDataSize());
         ++blocksInBatch;
         ++nextWriteHeight;
+        cumulativeTxsWritten += static_cast<quint64>(pb.txs.size());
 
         if (h % 1000u == 0u) {
-            emit progress(h, endHeight - startHeight + 1u);
+            emit progress(h, endHeight - startHeight + 1u, cumulativeTxsWritten);
         }
 
         if (blocksInBatch >= kBatchBlockThreshold || bytesInBatch >= kBatchByteThreshold) {

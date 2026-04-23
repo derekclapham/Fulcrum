@@ -2509,8 +2509,55 @@ bool Controller::launchFastC3Builder(quint32 endHeight, const QString &trigger,
         std::move(supplementalNTx), this);
 
     connect(fastC3Builder.get(), &FastHistoryIndexBuilder::progress, this,
-            [](uint32_t currentHeight, uint32_t totalBlocks) {
-        Log() << "[C-HistoryIndexBuild] progress: block " << currentHeight << " / " << totalBlocks;
+            [this, lastTs = Util::getTimeSecs(), lastTxs = quint64(0), lastHeight = quint32(0)]
+            (uint32_t currentHeight, uint32_t totalBlocks, quint64 cumulativeTxs) mutable {
+        // Match the traditional-replay [C-Strict] / Phase A progress-ping format: height,
+        // percent, blocks/sec, txs/sec, [Blk: date]. Deltas computed since last ping; rate
+        // auto-scales to per-min / per-hour on slow disks.
+        const double now = Util::getTimeSecs();
+        const double elapsed = std::max(now - lastTs, 0.00001);
+        const quint64 blocksDelta = currentHeight > lastHeight ? quint64(currentHeight - lastHeight)
+                                                               : quint64(currentHeight + 1u);
+        const quint64 txsDelta = cumulativeTxs > lastTxs ? (cumulativeTxs - lastTxs) : cumulativeTxs;
+        const double rateBlocks = double(blocksDelta) / elapsed;
+        const double rateTx     = double(txsDelta)    / elapsed;
+        const double pct = totalBlocks > 0u
+                               ? (double(currentHeight + 1u) * 100.0 / double(totalBlocks))
+                               : 0.0;
+        // Small local formatRate — scales /sec → /min → /hour with an auto-chosen precision.
+        auto formatRate = [](double rate, const char *thing) -> QString {
+            if (rate <= 0.0) return {};
+            QString unit = QStringLiteral("sec");
+            if (rate < 1.0) { rate *= 60.0; unit = QStringLiteral("min"); }
+            if (rate < 1.0) { rate *= 60.0; unit = QStringLiteral("hour"); }
+            const int prec = rate < 10.0 ? (rate < 1.0 ? 3 : 2) : 1;
+            return QStringLiteral(", %1 %2/%3")
+                        .arg(QString::number(rate, 'f', prec))
+                        .arg(QLatin1String(thing))
+                        .arg(unit);
+        };
+        // Block date from stored header time.
+        QString blockDate;
+        if (storage) {
+            const auto hdr = storage->headerForHeight(currentHeight);
+            if (hdr.has_value() && hdr->size() >= 80) {
+                constexpr int kTimeOffset = 68;
+                const auto *bytes = reinterpret_cast<const uint8_t *>(hdr->constData());
+                const auto blockTimeUnix = bitcoin::ReadLE32(bytes + kTimeOffset);
+                const auto ts = QDateTime::fromSecsSinceEpoch(qint64(blockTimeUnix), QTimeZone::UTC);
+                if (ts.isValid())
+                    blockDate = QStringLiteral(" [Blk: %1]")
+                                    .arg(ts.toString(QStringLiteral("yyyy-MM-dd HH:mm:ss")));
+            }
+        }
+        Log() << "[C-HistoryIndexBuild] height " << currentHeight
+              << ", " << QString::number(pct, 'f', 1) << "%"
+              << formatRate(rateBlocks, "blocks")
+              << formatRate(rateTx, "txs")
+              << blockDate;
+        lastTs = now;
+        lastTxs = cumulativeTxs;
+        lastHeight = currentHeight;
     });
     connect(fastC3Builder.get(), &FastHistoryIndexBuilder::finished, this,
             [this, trigger](bool ok, const QString &msg) {
@@ -2661,16 +2708,46 @@ bool Controller::runFastC2UtxoBulkLoad(QString *errorOut)
         return optTxNum;
     };
 
-    // Progress callback: a few log lines per run is sufficient; the bulk loader will throttle to
-    // ~1 report per 1% of entries, so on mainnet that's 100 logs over ~15-30 minutes.
-    auto progress = [](quint64 loaded, quint64 total) {
-        if (total > 0) {
+    // Progress callback: match the spec 03 §5.5 format for UTXO-iterating phases —
+    // `N / total coins, P%, R kUTXOs/sec, R MB/sec`. Rates are deltas since last ping so a
+    // slow disk shows decreasing throughput clearly; formatRate auto-scales to /min /hour.
+    auto progress = [lastTs = Util::getTimeSecs(), lastLoaded = quint64(0)]
+                    (quint64 loaded, quint64 total) mutable {
+        const double now = Util::getTimeSecs();
+        const double elapsed = std::max(now - lastTs, 0.00001);
+        const quint64 utxoDelta = loaded > lastLoaded ? (loaded - lastLoaded) : loaded;
+        const double rateUtxos = double(utxoDelta) / elapsed;
+        // Bytes rate: assumed 20-ish bytes per UTXO entry on average in the dumptxoutset
+        // stream (txid32 + varint coin metadata + compressed script). Close enough for the
+        // operator-facing ping; exact byte tracking would require threading file-pos through
+        // bulkLoadUtxosFromSnapshot which isn't worth the invasive API change for a cosmetic
+        // rate. Label it MB/sec all the same.
+        constexpr double kBytesPerUtxo = 20.0;
+        const double rateBytes = rateUtxos * kBytesPerUtxo;
+        auto formatRate = [](double rate, const char *thing) -> QString {
+            if (rate <= 0.0) return {};
+            QString unit = QStringLiteral("sec");
+            if (rate < 1.0) { rate *= 60.0; unit = QStringLiteral("min"); }
+            if (rate < 1.0) { rate *= 60.0; unit = QStringLiteral("hour"); }
+            const int prec = rate < 10.0 ? (rate < 1.0 ? 3 : 2) : 1;
+            return QStringLiteral(", %1 %2/%3")
+                        .arg(QString::number(rate, 'f', prec))
+                        .arg(QLatin1String(thing))
+                        .arg(unit);
+        };
+        // UTXOs in k (thousands) — mainnet snapshot is ~92M coins; raw numbers are unwieldy.
+        const QString kUtxosRate = formatRate(rateUtxos / 1000.0, "kUTXOs");
+        // Bytes in MB.
+        const QString mbRate = formatRate(rateBytes / (1024.0 * 1024.0), "MB");
+        if (total > 0u) {
             const double pct = (100.0 * double(loaded)) / double(total);
-            Log() << "[C-UtxoBulkLoad] progress: " << loaded << " / " << total
-                  << " UTXOs (" << QString::number(pct, 'f', 1) << "%)";
+            Log() << "[C-UtxoBulkLoad] " << loaded << " / " << total << " coins, "
+                  << QString::number(pct, 'f', 1) << "%" << kUtxosRate << mbRate;
         } else {
-            Log() << "[C-UtxoBulkLoad] progress: " << loaded << " UTXOs loaded";
+            Log() << "[C-UtxoBulkLoad] " << loaded << " coins loaded" << kUtxosRate << mbRate;
         }
+        lastTs = now;
+        lastLoaded = loaded;
     };
 
     const Tic t0;
@@ -2778,9 +2855,15 @@ void Controller::onFastC3Finished(bool ok, const QString &message, const QString
         }
         Log() << "[C] snapshot fast-sync complete: PHASE_C_READY set at height "
               << fastSyncState.snapshotHeight
-              << " (base block confirmed with " << confirmations << " confirmations). "
-              << "Tip catch-up for [" << (fastSyncState.snapshotHeight + 1)
-              << ", bitcoind tip] will proceed via traditional addBlock on the next poll.";
+              << " (base block confirmed with " << confirmations << " confirmations).";
+        // Explicit tip-catch-up handoff banner. The state machine will pick this up on its
+        // next poll and dispatch traditional addBlock() downloads for [snapshot+1, tip]; each
+        // of those lines is tagged [C-Strict] by the state machine's existing progress path
+        // (the tag conflates "strict mode" with "tip catch-up under fast-sync" because they
+        // share the same addBlock code; we accept that conflation in the logs since the
+        // preceding [C-TipCatchup] banner anchors the context).
+        Log() << "[C-TipCatchup] starting: snapshot at " << fastSyncState.snapshotHeight
+              << "; tip catch-up via traditional addBlock() will fire on the next state-machine poll.";
         fastSyncPipelineActive = false; // hand off to state machine for tip catch-up
         Q_UNUSED(trigger);
         AGAIN();

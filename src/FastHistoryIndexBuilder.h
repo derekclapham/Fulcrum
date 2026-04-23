@@ -103,8 +103,10 @@ public:
 
 signals:
     /// Emitted periodically during the main scan. `currentHeight` is the last
-    /// height successfully written; `totalBlocks` is `endHeight - startHeight + 1`.
-    void progress(uint32_t currentHeight, uint32_t totalBlocks);
+    /// height successfully written; `totalBlocks` is `endHeight - startHeight + 1`;
+    /// `cumulativeTxs` is the total transaction count written across [startHeight,
+    /// currentHeight] so far (suitable for computing txs/sec via delta between pings).
+    void progress(uint32_t currentHeight, uint32_t totalBlocks, quint64 cumulativeTxs);
 
     /// Emitted exactly once when the pipeline terminates.
     ///   @param ok       true on success (finalizeFastSync returned OK)
@@ -153,6 +155,10 @@ private:
     std::unique_ptr<rocksdb::WriteBatch> batch;
     unsigned blocksInBatch = 0;
     uint64_t bytesInBatch = 0;
+
+    /// Cumulative transactions written across all blocks in [startHeight, nextWriteHeight).
+    /// Emitted in the `progress` signal so Controller can compute txs/sec between pings.
+    quint64 cumulativeTxsWritten = 0;
 
     /// Latches on first error. Subsequent callbacks become no-ops so we don't double-emit
     /// `finished` or attempt further writes on a corrupt batch.
