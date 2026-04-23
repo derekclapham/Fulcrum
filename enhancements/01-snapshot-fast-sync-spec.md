@@ -1,6 +1,8 @@
 # Snapshot Fast-Sync Spec
 
-**Status:** foundational pivot landed; FAST-C.3 design decision made (Option δ — `getblock verbosity=3`); FAST-C.3 implementation beginning.
+**Status:** foundational pivot landed. All five sub-steps implemented (`PhaseC-SnapshotAcquisition` including auto-dump + race gap-fill; `PhaseC-HistoryIndexBuild` via Option δ `getblock verbosity=3`; `PhaseC-UtxoBulkLoad`; `PhaseC-TipCatchup` via traditional `addBlock` hand-off; `PhaseC-ValidateAndCommit` via reorg recheck + atomic commit). Validated end-to-end on regtest, testnet4, and signet smoke stacks.
+
+**Naming note:** this spec originally used non-sequential `FAST-C.1..6` tags (no `FAST-C.4`; `FAST-C.3` ran before `FAST-C.2`). Spec `03-phase-logging-and-naming.md` renames sub-steps to execution-order name-based form (`PhaseC-SnapshotAcquisition`, `PhaseC-HistoryIndexBuild`, `PhaseC-UtxoBulkLoad`, `PhaseC-TipCatchup`, `PhaseC-ValidateAndCommit`). This doc uses the new names throughout; git history retains the old names for context.
 
 ## Goal
 
@@ -8,7 +10,7 @@ Replace the sequential Phase C UTXO replay with a snapshot-based fast-load, redu
 
 ## Context (from existing pipeline spec)
 
-- Phase A: captures blocks to `phase_a_segments/*.paseg` files. **Lightweight format**: only `(height, hash, header, coarse block counters, tx hash list)`. Script data NOT captured. This is the single most important constraint on what FAST-C.3 can do.
+- Phase A: captures blocks to `phase_a_segments/*.paseg` files. **Lightweight format**: only `(height, hash, header, coarse block counters, tx hash list)`. Script data NOT captured. This is the single most important constraint on what PhaseC-HistoryIndexBuild can do.
 - Phase B: builds `txhash → height` index in meta CF from Phase A artifacts. Does NOT build scripthash history.
 - Phase C: sequential block replay via `addBlock()`. Builds everything: utxoset, shunspent, shist, txhash2txnum, txnum2txhash, blkinfo, undo.
 
@@ -67,7 +69,7 @@ Two supported paths today:
 
 A third path is planned (see §Open items below): Fulcrum creates the FIFO itself and drives the `dumptxoutset` RPC automatically. This removes the operator's two-terminal dance but adds orchestration complexity (RPC coordination, crash recovery around an in-flight FIFO).
 
-### Phase C-Fast pipeline (replaces traditional Phase C)
+### Phase C snapshot fast-sync pipeline (replaces traditional Phase C)
 
 ```
   ┌──────────────────────────┐
@@ -78,7 +80,7 @@ A third path is planned (see §Open items below): Fulcrum creates the FIFO itsel
               │
               ▼
   ┌─────────────────────────────────┐
-  │ FAST-C.1: Snapshot acquisition  │  ← Reader implemented; auto-RPC trigger pending
+  │ PhaseC-SnapshotAcquisition      │  ← Reader implemented; auto-RPC trigger landed
   │ - Open fastsync_snapshot_path   │
   │ - Validate header (magic/ver)   │
   │ - Identify base block + network │
@@ -86,7 +88,7 @@ A third path is planned (see §Open items below): Fulcrum creates the FIFO itsel
               │
               ▼
   ┌─────────────────────────────────┐
-  │ FAST-C.3: History index build   │  ← implementation in progress (Option δ)
+  │ PhaseC-HistoryIndexBuild        │  ← landed (Option δ: getblock verbosity=3)
   │ pre-pass: read nTx/block from   │
   │   .paseg → build (height→txNum0)│
   │ main scan (parallel workers):   │
@@ -100,20 +102,20 @@ A third path is planned (see §Open items below): Fulcrum creates the FIFO itsel
               │
               ▼
   ┌─────────────────────────────────┐
-  │ FAST-C.2: UTXO bulk load        │  ← bulkLoadUtxosFromSnapshot implemented;
+  │ PhaseC-UtxoBulkLoad             │  ← bulkLoadUtxosFromSnapshot implemented;
   │ - Stream entries from reader    │    wired into Controller scaffold (no-op until
-  │ - Resolve txNum via txhash2txnum│    FAST-C.3 provides the resolver).
+  │ - Resolve txNum via txhash2txnum│    PhaseC-HistoryIndexBuild provides the resolver).
   │ - Build TXOInfo                 │
   │ - Write utxoset + shunspent     │
   │ - Persist utxoCount             │
   └─────────────────────────────────┘
               │
               ▼
-  (FAST-C.4 eliminated — shist is written directly by FAST-C.3 workers)
+  (the originally-planned shist-drain step eliminated — shist is written directly by PhaseC-HistoryIndexBuild workers)
               │
               ▼
   ┌─────────────────────────────────┐
-  │ FAST-C.5: Thin tip catch-up     │  ← NOT implemented.
+  │ PhaseC-TipCatchup               │  ← delegates to traditional addBlock hand-off.
   │ - Traditional addBlock() for    │
   │   blocks (H, current_tip]       │
   │ - Produces undo info for these  │
@@ -121,7 +123,7 @@ A third path is planned (see §Open items below): Fulcrum creates the FIFO itsel
               │
               ▼
   ┌─────────────────────────────────┐
-  │ FAST-C.6: Validation            │  ← NOT implemented.
+  │ PhaseC-ValidateAndCommit        │  ← landed (reorg recheck + atomic PHASE_C_READY).
   │ - utxoCount matches snapshot    │
   │ - Sampled hashX parity checks   │
   │ - All Phase C invariants pass   │
@@ -129,11 +131,11 @@ A third path is planned (see §Open items below): Fulcrum creates the FIFO itsel
   └─────────────────────────────────┘
 ```
 
-Note the pipeline order: **FAST-C.3 runs before FAST-C.2**, because FAST-C.2 needs `txhash2txnum` populated to resolve each snapshot entry's `txNum`.
+Note the pipeline order: **PhaseC-HistoryIndexBuild runs before PhaseC-UtxoBulkLoad**, because PhaseC-UtxoBulkLoad needs `txhash2txnum` populated to resolve each snapshot entry's `txNum`.
 
 ## The shist problem (design decision: Option δ)
 
-**Core constraint:** Phase A captures only block headers + txhashes + coarse counters. It does NOT capture scripts. So at the time FAST-C.3 wants to build `shist`, it does not know which hashX each spent input belongs to — that would require knowing the prev-output's scriptPubKey.
+**Core constraint:** Phase A captures only block headers + txhashes + coarse counters. It does NOT capture scripts. So at the time PhaseC-HistoryIndexBuild wants to build `shist`, it does not know which hashX each spent input belongs to — that would require knowing the prev-output's scriptPubKey.
 
 Four candidate solutions evaluated. **Option δ chosen** — it's strictly better than α/β/γ when the operator's bitcoind is v25+ and unpruned (which is the expected deployment).
 
@@ -145,7 +147,7 @@ Walk `[0, H]` via `getblock <hash> 0` (raw hex), parse, maintain an in-memory `(
 
 ### Option β — No pre-H history
 
-Leave `shist` empty for `[0, H]`; populate only from FAST-C.5 onward.
+Leave `shist` empty for `[0, H]`; populate only from PhaseC-TipCatchup onward.
 
 - **Cons:** silently **breaks** `blockchain.scripthash.get_history` for any address with pre-H activity. Wallet recovery for a formerly-active wallet would show "zero balance." Untenable for general deployment.
 
@@ -161,7 +163,7 @@ Bitcoin Core v25+ exposes `getblock <hash> 3`, which returns each block's transa
 
 **Requirements:** bitcoind v25.0+, and blocks not pruned (undo info must be present). Pruning is incompatible with Fulcrum generally — every Fulcrum deployment already meets this.
 
-**Process:** single pre-pass builds the `(height → txNum0)` map, then parallel workers do the main scan. Every FAST-C.3 output comes from bitcoind's `getblock v=3` response — no `.paseg` txHashes list is read during the main scan, no UTXO tracker, no cross-block state.
+**Process:** single pre-pass builds the `(height → txNum0)` map, then parallel workers do the main scan. Every PhaseC-HistoryIndexBuild output comes from bitcoind's `getblock v=3` response — no `.paseg` txHashes list is read during the main scan, no UTXO tracker, no cross-block state.
 
 ```
 Pre-pass (fast, single-threaded):
@@ -198,17 +200,17 @@ Main scan (N parallel workers, non-overlapping height ranges):
     (optional) cross-check: for each tx, assert phase_b_txh[tx.txid] == height
 ```
 
-Wall-time estimate (mainnet H≈900k): dominated by bitcoind's JSON serialization overhead for verbosity=3. With ~4 parallel workers, expected 45–90 min for FAST-C.3 itself; total fast-sync pipeline ~1.5–2.5 hours vs. traditional Phase C's 20–30 hours.
+Wall-time estimate (mainnet H≈900k): dominated by bitcoind's JSON serialization overhead for verbosity=3. With ~4 parallel workers, expected 45–90 min for PhaseC-HistoryIndexBuild itself; total fast-sync pipeline ~1.5–2.5 hours vs. traditional Phase C's 20–30 hours.
 
 **Advantages over α:** zero memory tracker; embarrassingly parallel across block ranges; no cross-block state to preserve.
 
 **Advantages over γ:** server reaches `PHASE_C_READY` only when history is actually complete — no RPC-contract complexity during any backfill window; deterministic completion.
 
-**Fallback:** if bitcoind rejects `getblock <hash> 3` (pre-v25 or pruned), FAST-C.3 surfaces a clear error and falls back to traditional Phase C. No silent degradation to Option β.
+**Fallback:** if bitcoind rejects `getblock <hash> 3` (pre-v25 or pruned), PhaseC-HistoryIndexBuild surfaces a clear error and falls back to traditional Phase C. No silent degradation to Option β.
 
-**`phase_b_txh:*` lifecycle:** Phase B's temp txhash → height index in the `meta` CF (`src/Storage.cpp:4478`) is retained through FAST-C.3 as an optional correctness oracle. At the end of FAST-C.6, once PHASE_C_READY has been set, a single atomic `DeleteRange(phase_b_txh:)` in the same WriteBatch reclaims the ~50 GB (on mainnet) of now-redundant rows. Any crash before PHASE_C_READY leaves the oracle intact, so retry or fallback to traditional Phase C both work without Phase B needing to re-run.
+**`phase_b_txh:*` lifecycle:** Phase B's temp txhash → height index in the `meta` CF (`src/Storage.cpp:4478`) is retained through PhaseC-HistoryIndexBuild as an optional correctness oracle. At the end of PhaseC-ValidateAndCommit, once PHASE_C_READY has been set, a single atomic `DeleteRange(phase_b_txh:)` in the same WriteBatch reclaims the ~50 GB (on mainnet) of now-redundant rows. Any crash before PHASE_C_READY leaves the oracle intact, so retry or fallback to traditional Phase C both work without Phase B needing to re-run.
 
-**Note:** reading the nTx field from `.paseg` for the pre-pass is a workaround for a gap in what Phase B writes to RocksDB today. See `enhancements/02-phase-b-nTx-index-spec.md` for the planned follow-up that puts `(height → nTx)` directly in `meta` CF and lets FAST-C.3 drop the `.paseg` read entirely.
+**Note:** reading the nTx field from `.paseg` for the pre-pass is a workaround for a gap in what Phase B writes to RocksDB today. See `enhancements/02-phase-b-nTx-index-spec.md` for the planned follow-up that puts `(height → nTx)` directly in `meta` CF and lets PhaseC-HistoryIndexBuild drop the `.paseg` read entirely.
 
 ## Component inventory: what's built, what isn't
 
@@ -219,19 +221,19 @@ Wall-time estimate (mainnet H≈900k): dominated by bitcoind's JSON serializatio
 | `ProgressiveFast` boot mode + config | ✅ implemented | `src/Options.{h,cpp}`, `src/App.cpp` |
 | `Controller::runPhaseCFastPipeline` scaffold | ✅ implemented (returns false → traditional Phase C) | `src/Controller.{h,cpp}` |
 | Automatic `dumptxoutset` RPC + FIFO creation | ❌ not implemented | — |
-| FAST-C.3 history-index builder | 🚧 in progress (Option δ: getblock v=3, parallel workers, .paseg nTx pre-pass, direct shist merge) | `src/PhaseASegmentReader.{h,cpp}` (pre-pass, landed); BlockScanner + orchestrator pending |
-| ~~FAST-C.4 parallel shist drain~~ | ❌ **cut** — shist is written directly by FAST-C.3's workers via `batch.Merge`, matching how traditional `addBlock()` already writes shist at `Storage.cpp:3973`. The bucket-file intermediary would have cost ~540 GB of transient disk on mainnet (13.5B tuples × 40 B each) without buying any correctness or parallelism we don't already get at the block-range level. | — |
-| FAST-C.5 thin tip catch-up | ❌ not implemented (but mostly reuses existing `addBlock`) | — |
-| FAST-C.6 validation | ❌ not implemented | — |
+| PhaseC-HistoryIndexBuild (history-index builder) | ✅ landed (Option δ: getblock v=3, parallel workers, .paseg nTx pre-pass, direct shist merge, pre-pass gap-fill for Stage 2 race) | `src/FastHistoryIndexBuilder.{h,cpp}`, `src/PhaseASegmentReader.{h,cpp}` |
+| ~~shist-drain intermediary~~ | ❌ **cut** — shist is written directly by PhaseC-HistoryIndexBuild's workers via `batch.Merge`, matching how traditional `addBlock()` already writes shist at `Storage.cpp:3973`. The bucket-file intermediary would have cost ~540 GB of transient disk on mainnet (13.5B tuples × 40 B each) without buying any correctness or parallelism we don't already get at the block-range level. | — |
+| PhaseC-TipCatchup (tip catch-up) | ✅ via traditional `addBlock()` hand-off once PHASE_C_READY fires | existing state-machine path |
+| PhaseC-ValidateAndCommit (validate + commit) | ✅ landed (reorg recheck on snapshot base hash; atomic commit) | `Controller::onFastC3Finished` + `Storage::commitFastSyncReady` |
 | End-to-end integration test | ❌ not run | — |
 
 ## Configuration surface
 
 - `progressive_boot_mode=progressive-fast` — activates the fast-sync pipeline. If the pipeline returns false (because snapshot is missing, invalid, or not-yet-implemented stages fall back), traditional Phase C runs transparently.
 - `fastsync_snapshot_path` — absolute path to read from. May be a regular file or a named pipe. Empty = no fast-sync attempted.
-- `fastsync_shist_workers` — **repurposed** as parallelism for FAST-C.3's main scan (was FAST-C.4's drain before the bucket-file cut). Default 4, range [0, 64]; 0 = auto.
+- `fastsync_shist_workers` — **repurposed** as parallelism for PhaseC-HistoryIndexBuild's main scan (was the originally-planned shist-drain step before the bucket-file cut). Default 4, range [0, 64]; 0 = auto.
 
-## Correctness validation (FAST-C.6, when implemented)
+## Correctness validation (PhaseC-ValidateAndCommit, when implemented)
 
 Must pass before flipping `PHASE_C_READY`:
 - `storage->utxoSetSize() == snapshot.coinsCount`
@@ -243,13 +245,13 @@ Must pass before flipping `PHASE_C_READY`:
 
 - **Auto RPC trigger.** Fulcrum drives the `dumptxoutset` RPC itself (worker thread, blocking FIFO read, event-loop-pumped callback correlation). Eliminates the operator's two-terminal workflow. Non-trivial because submitRequest is async + FIFO reads block cooperatively.
 - **Snapshot-height validation against bitcoind.** Cross-check that the block at `header.baseBlockHash` hasn't been reorged between snapshot capture and Fulcrum ingestion.
-- **Resumable fast-sync.** If FAST-C.2 or FAST-C.3 is interrupted, the partial writes leave the DB in an inconsistent state. Today the caller must drop the DB and restart. A manifest-driven checkpoint system (as sketched in spec 00) should cover this.
+- **Resumable fast-sync.** If PhaseC-UtxoBulkLoad or PhaseC-HistoryIndexBuild is interrupted, the partial writes leave the DB in an inconsistent state. Today the caller must drop the DB and restart. A manifest-driven checkpoint system (as sketched in spec 00) should cover this.
 - **Network magic enforcement.** Reader parses network magic but doesn't enforce a match against Fulcrum's configured network. Trivial to add once we know where the network name lives in options.
-- **Memory pressure during FAST-C.3 (Option α or γ).** Not applicable under the chosen Option δ — bitcoind does prevout resolution, no tracker required.
+- **Memory pressure during PhaseC-HistoryIndexBuild (Option α or γ).** Not applicable under the chosen Option δ — bitcoind does prevout resolution, no tracker required.
 
 ## Relationship to existing spec `00-progressive-pipeline-spec.md`
 
 - Phase A and Phase B: unchanged, preserved
-- Phase C: a new mode (`progressive-fast`) adds FAST-C.1 through FAST-C.6 as alternative to existing sequential replay
+- Phase C: a new mode (`progressive-fast`) adds PhaseC-SnapshotAcquisition through PhaseC-ValidateAndCommit as alternative to existing sequential replay
 - Phase D: unchanged (pending work in original spec)
 - No removals from existing spec; this is purely additive

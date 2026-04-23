@@ -6,7 +6,7 @@
 
 At `PHASE_B_READY`, RocksDB contains the `phase_b_txh:<txhash>` → `height` index (built by `Storage::ingestPhaseBTxHashHeightBatch`, see `src/Storage.cpp:4478`) plus the state flags. It does **not** contain per-block metadata like transaction counts.
 
-Any downstream consumer that needs a `height → nTx` mapping — for example the FAST-C.3 history-index builder in the snapshot fast-sync pipeline — has to source that data from the `.paseg` segment files on disk, because `nTx` is only captured in Phase A's per-block frame (see `Controller.cpp:588` range — the payload format includes `nTx` as a `u32`).
+Any downstream consumer that needs a `height → nTx` mapping — for example the PhaseC-HistoryIndexBuild history-index builder in the snapshot fast-sync pipeline — has to source that data from the `.paseg` segment files on disk, because `nTx` is only captured in Phase A's per-block frame (see `Controller.cpp:588` range — the payload format includes `nTx` as a `u32`).
 
 This forces the fast-sync pipeline to do a pre-pass over all `.paseg` files just to build a small `(height → txNum0)` prefix-sum map. The data volume is tiny (~4 MB on BTC mainnet at H≈900k), but the extra file-I/O + segment-parsing code path is real maintenance cost for something Phase B already has in hand.
 
@@ -25,7 +25,7 @@ The write can piggyback on whichever batch Phase B already commits at the same c
 
 ## Downstream consumer simplification
 
-Once this lands, FAST-C.3 (see `enhancements/01-snapshot-fast-sync-spec.md`) drops its `.paseg` pre-pass entirely:
+Once this lands, PhaseC-HistoryIndexBuild (see `enhancements/01-snapshot-fast-sync-spec.md`) drops its `.paseg` pre-pass entirely:
 
 ```diff
 - Pre-pass (tiny, local-disk):
@@ -40,7 +40,7 @@ Same result, no file-I/O dependency, one fewer code path to maintain in the snap
 
 - Rows are written during Phase B ingest.
 - Rows are **retained through Phase C** (in both traditional and fast-sync modes). Even though the canonical `blkinfo` CF contains `(height → {txNum0, nTx})` after Phase C replay, keeping `phase_b_nTx:*` around is cheap insurance: any future rebuild scenario that starts from Phase-B-only state (e.g. DB corruption of `blkinfo`) can use it.
-- Alternatively, rows can be deleted alongside `phase_b_txh:*` in the same atomic `DeleteRange` in FAST-C.6 (or in traditional Phase C's end-of-replay cleanup) if the ~18 MB matters. Probably not worth the lifecycle complexity.
+- Alternatively, rows can be deleted alongside `phase_b_txh:*` in the same atomic `DeleteRange` in PhaseC-ValidateAndCommit (or in traditional Phase C's end-of-replay cleanup) if the ~18 MB matters. Probably not worth the lifecycle complexity.
 
 ## Implementation sketch
 
@@ -61,4 +61,4 @@ mirroring the existing `ingestPhaseBTxHashHeightBatch` shape and exclusivity-loc
 
 ## When to do this
 
-After the snapshot fast-sync pipeline (spec 01) is landed and working. This change is small and strictly additive, but until there's a consumer that cares (FAST-C.3), it's just overhead. Land 01's `.paseg` pre-pass first, observe it working, then come back and simplify by landing this.
+After the snapshot fast-sync pipeline (spec 01) is landed and working. This change is small and strictly additive, but until there's a consumer that cares (PhaseC-HistoryIndexBuild), it's just overhead. Land 01's `.paseg` pre-pass first, observe it working, then come back and simplify by landing this.
