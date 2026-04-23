@@ -222,13 +222,22 @@ pins down **human-visible** names (log tags, doc references, commit-message subj
 
 ## 4. Proposal — Log levels
 
-Fulcrum's existing level hierarchy:
+Fulcrum's existing level model (from `src/App.cpp` arg parsing and `src/Logger.h`):
 
-| Level | How to enable | Typical volume at mainnet |
+| Level class | How to enable | Typical volume at mainnet |
 |---|---|---|
-| **Info** (default) | always on unless `--quiet` | low — phase banners + one progress ping per interval |
-| **Debug** | `debug=true` or `-d` / `--debug` | medium — sub-step diagnostics, batch summaries |
-| **Trace** | `trace=true` | high — per-block / per-record detail |
+| **Info + Warning/Alert/Critical/Fatal** | **DEFAULT** on release builds — no flags needed. These severity classes always print. | low — phase banners + one progress ping per `log_progress_interval` |
+| **Debug** | `-d` / `--debug` once on the CLI, or `debug=true` once in the config file | medium — sub-step diagnostics, batch summaries |
+| **Trace** | `-d -d` (double `--debug`), or `debug=true` appearing twice in the config | high — per-block / per-record detail |
+
+Notes:
+- **"Default" is not "quiet".** The `-q` / `--quiet` flag only forces Debug output off; it does
+  not suppress Info. On release builds it's a no-op (Debug is already off). On debug builds
+  (where `verboseDebug=true` by default) `--quiet` does suppress Debug.
+- There is no standalone `trace=true` config key. Trace is the second-tier Debug level,
+  enabled by the "debug twice" idiom above.
+- Per-severity levels (Warning, Alert, Critical, Fatal) are always printed regardless of
+  flags — they're output for operator-facing problems, not verbosity tiers.
 
 ### 4.1 Level assignment rule
 
