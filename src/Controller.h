@@ -324,6 +324,18 @@ private:
     /// persist and increment that themselves). Returns false if any unlink fails.
     bool performFastSyncCrashWipe();
 
+    /// Progressive-mode artifact cleanup (see `keep_phase_build_artifacts` /
+    /// `keep_fastsync_snapshot` config options):
+    ///   - `cleanupAfterPhaseBReady`: deletes `phase_b_runs/`, `phase_b_merged/`, and their
+    ///     manifests. Called once right after PHASE_B_READY flips true.
+    ///   - `cleanupAfterPhaseCReady`: deletes `phase_a_segments/` and the `utxo.dat` fast-sync
+    ///     snapshot under `fastsync_dump_dir`. Called once right after PHASE_C_READY flips true
+    ///     (both the fast-sync commit path and the strict-fallback path).
+    /// Both are no-ops if the corresponding `keep_*` option is true, or if the paths are
+    /// already absent (e.g., pre-existing deletion, or never created).
+    void cleanupAfterPhaseBReady();
+    void cleanupAfterPhaseCReady();
+
     /// Progressive Phase A manifest/checkpoint helpers. The manifest lives in datadir/phase_manifest.json
     QString phaseAManifestPath() const;
     void loadPhaseAManifestFromDisk();

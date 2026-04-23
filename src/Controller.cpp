@@ -777,6 +777,96 @@ bool Controller::performFastSyncCrashWipe()
     return ok;
 }
 
+// ---- Progressive-mode artifact cleanup ----------------------------------------------------
+//
+// Progressive boot generates a few GiB of intermediate build artifacts under the datadir:
+//   - phase_a_segments/   (shard-written raw-block frames)
+//   - phase_b_runs/       (intermediate txhash runs pre-merge)
+//   - phase_b_merged/     (merged per-shard run files, pre-bulk-ingest)
+//   - {fastsync_dump_dir}/utxo.dat  (the dumptxoutset snapshot)
+// These are consumed at specific pipeline boundaries. Past those boundaries nothing reads
+// them, and on mainnet they can be tens of GiB — so we delete by default. Operators who want
+// to retain them (for forensics, debugging, or sharing the snapshot) can set the `keep_*`
+// options in config.
+//
+// Deletion boundaries:
+//   - AFTER PHASE_B_READY: phase_b_runs/, phase_b_merged/, + Phase B run/merge manifests.
+//     Bulk-ingest has already consumed these. Preserving them buys nothing for either
+//     correctness or recovery (crash recovery full-wipes everything anyway).
+//   - AFTER PHASE_C_READY: phase_a_segments/, utxo.dat. FAST-C.3's pre-pass needed segments
+//     during Phase C; utxo.dat was consumed by FAST-C.2's bulk UTXO load.
+//
+// Both helpers are idempotent and log-only on per-file failure (don't throw / abort the run).
+
+void Controller::cleanupAfterPhaseBReady()
+{
+    if (options->keepPhaseBuildArtifacts) {
+        Log() << "[B-TxhashIndex] cleanup skipped (keep_phase_build_artifacts=true).";
+        return;
+    }
+
+    auto removeTree = [](const QString &absPath) {
+        QDir d(absPath);
+        if (!d.exists()) return;
+        if (d.removeRecursively())
+            Log() << "[B-TxhashIndex] cleanup: removed " << absPath;
+        else
+            Warning() << "[B-TxhashIndex] cleanup: could not fully remove " << absPath;
+    };
+    auto removeFile = [](const QString &absPath) {
+        if (!QFile::exists(absPath)) return;
+        if (QFile::remove(absPath))
+            Log() << "[B-TxhashIndex] cleanup: removed " << absPath;
+        else
+            Warning() << "[B-TxhashIndex] cleanup: could not remove " << absPath;
+    };
+
+    removeTree(phaseBRunDirPath());
+    removeTree(phaseBMergedDirPath());
+    removeFile(options->datadir + QDir::separator() + kPhaseBRunManifestFileName);
+    removeFile(options->datadir + QDir::separator() + kPhaseBMergeManifestFileName);
+}
+
+void Controller::cleanupAfterPhaseCReady()
+{
+    auto removeTree = [](const QString &absPath) {
+        QDir d(absPath);
+        if (!d.exists()) return;
+        if (d.removeRecursively())
+            Log() << "[C-ValidateAndCommit] cleanup: removed " << absPath;
+        else
+            Warning() << "[C-ValidateAndCommit] cleanup: could not fully remove " << absPath;
+    };
+    auto removeFile = [](const QString &absPath) {
+        if (!QFile::exists(absPath)) return;
+        if (QFile::remove(absPath))
+            Log() << "[C-ValidateAndCommit] cleanup: removed " << absPath;
+        else
+            Warning() << "[C-ValidateAndCommit] cleanup: could not remove " << absPath;
+    };
+
+    if (!options->keepPhaseBuildArtifacts) {
+        removeTree(phaseASegmentDirPath());
+    } else {
+        Log() << "[C-ValidateAndCommit] cleanup: phase_a_segments preserved "
+                 "(keep_phase_build_artifacts=true).";
+    }
+
+    if (!options->keepFastsyncSnapshot) {
+        // Only meaningful if auto-dump was used (or the operator wrote into the same path).
+        // If fastsync_snapshot_path points elsewhere, leave the operator's file alone.
+        if (!options->fastsyncDumpDir.isEmpty()) {
+            removeFile(options->fastsyncDumpDir + QDir::separator() + QStringLiteral("utxo.dat"));
+            // Partial is normally gone by now (renamed to utxo.dat on dump success), but be
+            // defensive in case a failed cleanup in an earlier attempt left one behind.
+            removeFile(options->fastsyncDumpDir + QDir::separator() + QStringLiteral("utxo.dat.partial"));
+        }
+    } else {
+        Log() << "[C-ValidateAndCommit] cleanup: fast-sync snapshot preserved "
+                 "(keep_fastsync_snapshot=true).";
+    }
+}
+
 QString Controller::phaseAManifestPath() const
 {
     return options->datadir + QDir::separator() + kPhaseManifestFileName;
@@ -2066,7 +2156,8 @@ bool Controller::runPhaseBProgressivePipeline(const QString &trigger, const bool
         persistPhaseCManifest(kPhaseManifestStateCBootstrap, phaseBCp, false, true);
         Log() << "[C] reset: cleared PHASE_C_READY because Phase B rebuilt indexing inputs.";
     }
-    if (phaseBReadyNow && !storage->isPhaseBReady()) {
+    const bool justSetPhaseBReady = phaseBReadyNow && !storage->isPhaseBReady();
+    if (justSetPhaseBReady) {
         storage->setPhaseBReady(true);
         Log() << "[B-TxhashIndex] transition: " << kPhaseManifestStateBReady;
     } else if (phaseBPartial) {
@@ -2084,6 +2175,12 @@ bool Controller::runPhaseBProgressivePipeline(const QString &trigger, const bool
                           runRecords, runFiles, mergedRecords, mergedFiles,
                           ingestedRecords, ingestedFiles,
                           segFileCount, segTotalBytes, segMaxMtimeUtc, true);
+    // Clean up Phase B build artifacts now that the manifest reflects PHASE_B_READY. Runs /
+    // merged / their manifests are only consumed by bulk-ingest, which is done. Segments stay
+    // (FAST-C.3's pre-pass still needs them); they're cleaned after PHASE_C_READY.
+    if (justSetPhaseBReady) {
+        cleanupAfterPhaseBReady();
+    }
     if (phaseBReadyNow) {
         // Progressive mode always dispatches Phase C through the snapshot fast-sync pipeline.
         // If fast-sync cannot start (preconditions unmet — wrong bitcoind version, snapshot dir
@@ -2975,6 +3072,9 @@ void Controller::onFastC3Finished(bool ok, const QString &message, const QString
         // Successful commit — clear the retry sidecar counter so a future crash starts
         // fresh at retry 0. Harmless if the sidecar doesn't exist.
         clearFastSyncRetryCount();
+        // Delete progressive-mode build artifacts (phase_a_segments, utxo.dat) unless the
+        // operator set keep_phase_build_artifacts / keep_fastsync_snapshot. See Options.h.
+        cleanupAfterPhaseCReady();
         Log() << "[C] snapshot fast-sync complete: PHASE_C_READY set at height "
               << fastSyncState.snapshotHeight
               << " (base block confirmed with " << confirmations << " confirmations).";
@@ -3035,6 +3135,9 @@ bool Controller::maybeTransitionToPhaseCReady(const unsigned checkpointHeight, c
     if (storage->isFastSyncInProgress())
         storage->setFastSyncInProgress(false);
     clearFastSyncRetryCount();
+    // Delete progressive-mode build artifacts (phase_a_segments, utxo.dat if still present)
+    // unless operator opted to keep them.
+    cleanupAfterPhaseCReady();
     if (!phaseCProgress.active)
         phaseCProgress.active = true;
     phaseCProgress.checkpointHeight = checkpointHeight;

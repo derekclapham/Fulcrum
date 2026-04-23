@@ -1775,6 +1775,30 @@ void App::parseArgs()
         });
     }
 
+    // conf: keep_phase_build_artifacts
+    if (conf.hasValue("keep_phase_build_artifacts")) {
+        bool ok = false;
+        const bool v = conf.boolValue("keep_phase_build_artifacts",
+                                      Options::defaultKeepPhaseBuildArtifacts, &ok);
+        if (!ok)
+            throw BadArgs(QString("keep_phase_build_artifacts: bad value \"%1\" (expected boolean)")
+                          .arg(conf.value("keep_phase_build_artifacts")));
+        options->keepPhaseBuildArtifacts = v;
+        Util::AsyncOnObject(this, [v] { DebugM("config: keep_phase_build_artifacts = ", v); });
+    }
+
+    // conf: keep_fastsync_snapshot
+    if (conf.hasValue("keep_fastsync_snapshot")) {
+        bool ok = false;
+        const bool v = conf.boolValue("keep_fastsync_snapshot",
+                                      Options::defaultKeepFastsyncSnapshot, &ok);
+        if (!ok)
+            throw BadArgs(QString("keep_fastsync_snapshot: bad value \"%1\" (expected boolean)")
+                          .arg(conf.value("keep_fastsync_snapshot")));
+        options->keepFastsyncSnapshot = v;
+        Util::AsyncOnObject(this, [v] { DebugM("config: keep_fastsync_snapshot = ", v); });
+    }
+
     // conf: log_progress_interval
     if (conf.hasValue("log_progress_interval")) {
         bool ok = false;

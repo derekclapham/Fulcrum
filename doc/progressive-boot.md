@@ -84,6 +84,12 @@ stats = 127.0.0.1:8080
 # Progress log cadence: one line per N blocks for [A-BlockCapture],
 # [B-TxhashIndex], [C-HistoryIndexBuild], [C-TipCatchup]. 0 disables.
 log_progress_interval = 1000
+
+# Cleanup of progressive-mode build artifacts. Both default to false (delete).
+# Set to true ONLY if you need the intermediates for forensics, debugging, or
+# sharing the snapshot with another Fulcrum instance.
+# keep_phase_build_artifacts = false   # preserves phase_a_segments/, phase_b_runs/, phase_b_merged/
+# keep_fastsync_snapshot     = false   # preserves {fastsync_dump_dir}/utxo.dat after PHASE_C_READY
 ```
 
 For strict mode, omit all `fastsync_*` keys and set:
@@ -91,6 +97,43 @@ For strict mode, omit all `fastsync_*` keys and set:
 ```conf
 progressive_boot_mode = strict
 ```
+
+---
+
+## 3b. Build-artifact cleanup
+
+Progressive-mode boots generate a few GiB of intermediate build artifacts under the
+datadir:
+
+| Path                                   | Producer       | Consumer                              | Cleanup boundary |
+|----------------------------------------|----------------|---------------------------------------|------------------|
+| `phase_a_segments/`                    | Phase A        | Phase B run-gen + FAST-C.3 pre-pass   | PHASE_C_READY    |
+| `phase_b_runs/`                        | Phase B        | Phase B shard-merge                   | PHASE_B_READY    |
+| `phase_b_merged/`                      | Phase B        | Phase B bulk-ingest                   | PHASE_B_READY    |
+| `phase_b_run_manifest.json`            | Phase B        | Phase B                               | PHASE_B_READY    |
+| `phase_b_merge_manifest.json`          | Phase B        | Phase B                               | PHASE_B_READY    |
+| `{fastsync_dump_dir}/utxo.dat`         | dumptxoutset   | FAST-C.2 (UTXO bulk-load)             | PHASE_C_READY    |
+
+On mainnet these can total tens of GiB. Fulcrum **deletes them by default** once each
+phase marker is set. Two config options let operators preserve them:
+
+- `keep_phase_build_artifacts = true` preserves `phase_a_segments/`, `phase_b_runs/`,
+  `phase_b_merged/`, and their manifests. Default `false`.
+- `keep_fastsync_snapshot = true` preserves `utxo.dat` after PHASE_C_READY (the `.partial`
+  intermediate is always deleted). Default `false`.
+
+Typical reasons to opt in:
+
+- **Debugging a failed sync** — keep the segments around so you can re-run Phase B
+  manually or inspect the shard files.
+- **Sharing the snapshot** — set `keep_fastsync_snapshot = true`, point other Fulcrum
+  instances at that `utxo.dat` via `fastsync_snapshot_path`, skip their auto-dump
+  entirely.
+- **Forensics** — a production incident wants a frozen copy of the build intermediates.
+
+Note that setting these flags post-facto (after PHASE_B_READY / PHASE_C_READY has already
+been flipped and the corresponding cleanup fired) does **not** resurrect already-deleted
+files. The flags must be set before the relevant phase completes.
 
 ---
 

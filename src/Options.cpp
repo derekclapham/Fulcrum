@@ -210,6 +210,9 @@ QVariantMap Options::toMap() const
     m["upnp"] = upnp;
     // progressive boot mode
     m["progressive_boot_mode"] = progressiveBootModeString();
+    // progressive-mode cleanup
+    m["keep_phase_build_artifacts"] = keepPhaseBuildArtifacts;
+    m["keep_fastsync_snapshot"] = keepFastsyncSnapshot;
     // phase_a_shards
     m["phase_a_shards"] = phaseAShards;
     // phase_a_inflight

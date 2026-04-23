@@ -444,6 +444,38 @@ public:
     // Fulcrum's CWD at startup.
     QString fastsyncDumpDir;
 
+    // config: keep_phase_build_artifacts
+    // When false (default), Fulcrum deletes progressive-mode build intermediates once the
+    // corresponding phase marker is set:
+    //   - After PHASE_B_READY: deletes `phase_b_runs/` and `phase_b_merged/` (bulk-ingest has
+    //     already consumed these; nothing else reads them).
+    //   - After PHASE_C_READY: deletes `phase_a_segments/` (FAST-C.3's pre-pass has already
+    //     consumed these; Phase A/B would be re-run from scratch on crash-recovery wipe
+    //     anyway, so preserving them buys nothing).
+    // These files can be tens-of-GB on mainnet, so cleanup is on by default.
+    //
+    // Set to true to preserve everything. Useful for:
+    //   - Debugging / forensics on a failed sync.
+    //   - Re-running parts of Phase B during development.
+    // Operators who want only the snapshot preserved (not the segments / runs / merged)
+    // should leave this at false and flip `keep_fastsync_snapshot = true` instead.
+    static constexpr bool defaultKeepPhaseBuildArtifacts = false;
+    bool keepPhaseBuildArtifacts = defaultKeepPhaseBuildArtifacts;
+
+    // config: keep_fastsync_snapshot
+    // When false (default), Fulcrum deletes the fast-sync snapshot file (`utxo.dat` under
+    // `fastsync_dump_dir`) once PHASE_C_READY is set. The snapshot is only an input to
+    // FAST-C.2's bulk UTXO load; once that's committed atomically with PHASE_C_READY, the
+    // file is no longer consumed by anything. A stale utxo.dat lying around would also
+    // collide with any future auto-dump's stale-file cleanup check.
+    //
+    // Set to true to preserve the snapshot. Useful for:
+    //   - Sharing the snapshot with other Fulcrum instances (pre-staged via
+    //     `fastsync_snapshot_path`).
+    //   - Debugging a failed Phase C commit.
+    static constexpr bool defaultKeepFastsyncSnapshot = false;
+    bool keepFastsyncSnapshot = defaultKeepFastsyncSnapshot;
+
     // config: log_progress_interval
     // Number of blocks between progress-ping log lines during long replay / capture / index
     // phases ([A-BlockCapture], [B-TxhashIndex], [C-Strict], [C-HistoryIndexBuild],
