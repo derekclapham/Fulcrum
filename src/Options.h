@@ -442,29 +442,36 @@ public:
     QString fastsyncDumpDir;
 
     // config: fastsync_tip_offset
-    // How many blocks BELOW bitcoind's current tip to anchor the UTXO snapshot. The rest of the
-    // pipeline (Phase A capture, Phase B, FAST-C.3) targets this anchor instead of the live tip.
-    // After PHASE_C_READY, the state machine's regular tip catch-up replays the last N blocks
-    // via `addBlock()` — which has full reorg-detection machinery built in.
+    // How many blocks BELOW bitcoind's current tip to anchor the UTXO snapshot (via
+    // `dumptxoutset rollback`). When > 0, the rest of the pipeline (Phase A capture, Phase B,
+    // FAST-C.3) targets this anchor instead of the live tip. After PHASE_C_READY the state
+    // machine's regular tip catch-up replays the last N blocks via `addBlock()` — which has
+    // full reorg-detection machinery built in.
     //
-    // Why this matters: at the tip, reorgs are common (every few hours on mainnet, much more
-    // frequent on testnet4/signet). If the anchor block gets orphaned between Phase A capture
-    // and FAST-C.3 commit, the snapshot's txhashes no longer match bitcoind's canonical chain
-    // and UtxoBulkLoad fails with "unresolved txNum" errors. Anchoring N blocks deep pushes the
-    // anchor into the deeply-confirmed zone where reorgs are essentially nonexistent (Bitcoin
-    // mainnet's deepest historical reorg post-2014 is 6 blocks; mainnet never exceeds ~20).
+    // **Defaults to 0 (anchor at live tip)**. Why not 100 by default: empirical testing on
+    // bitcoin-core v30 testnet4 shows `dumptxoutset rollback <explicit-target>` consistently
+    // returns "Could not roll back to requested height" even for a 1-block rollback on a
+    // fully-healthy chainstate. The RPC documentation suggests any target should work, but the
+    // implementation either has a bug or a restriction we haven't identified (likely tied to
+    // chainparams-declared snapshot heights — arbitrary targets may be rejected and only
+    // chainparams-blessed heights accepted). Until we verify the rollback path works on
+    // mainnet with the target bitcoin-core version, we keep the default at 0 so operators
+    // aren't silently soft-fallen-back to `latest` every run. Set this explicitly to opt in.
     //
-    // Tradeoff: bitcoind's `dumptxoutset rollback` takes slightly longer than `latest` because
-    // bitcoind must reverse-apply N blocks of UTXO deltas before dumping. For N=100 on mainnet
-    // that's ~10–30s of extra bitcoind work. The node's RPCs are blocked during rollback.
+    // Soft-fallback: when `dumptxoutset rollback` is refused by bitcoind, Fulcrum logs a loud
+    // warning and retries with `dumptxoutset latest` automatically. The fast-sync proceeds
+    // with snapshot anchored at the live tip instead — i.e., degrades gracefully to the
+    // pre-tip-offset behavior. So setting this > 0 is never hazardous; it's just often a
+    // no-op in practice right now.
     //
-    // Range: 0 = anchor at live tip (old "latest" behavior). Max = 1000. Default = 100 blocks,
-    // which gives ~17 hours of safety on mainnet / ~7 hours on 6-min-block testnets. Strict
-    // replay of the buffer tail costs ~5–30 min on mainnet, seconds on testnets — negligible
-    // next to the ~hours saved by fast-sync.
+    // When (if) the feature works on your chain:
+    //   - 100 blocks gives ~17 hours of safety on 10-min-block chains.
+    //   - Tradeoff: rollback mode takes slightly longer and blocks bitcoind's other RPCs during
+    //     the rollback window (~10–30s for depth=100 on mainnet).
+    //   - Strict replay catches up the buffered tail after PHASE_C_READY (~5–30 min on mainnet).
     //
-    // Requires Bitcoin Core v25+ for the `dumptxoutset <path> rollback ...` form.
-    static constexpr quint32 defaultFastsyncTipOffset = 100;
+    // Range: 0..1000. Requires Bitcoin Core v25+ for the `dumptxoutset ... rollback ...` form.
+    static constexpr quint32 defaultFastsyncTipOffset = 0;
     static constexpr quint32 fastsyncTipOffsetMax = 1000;
     static constexpr bool isFastsyncTipOffsetInRange(quint32 n) { return n <= fastsyncTipOffsetMax; }
     quint32 fastsyncTipOffset = defaultFastsyncTipOffset;
