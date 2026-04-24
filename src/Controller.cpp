@@ -2759,8 +2759,14 @@ bool Controller::beginAutoDumpForFastPipeline(const QString &trigger)
                             (std::optional<quint32> rollbackHeight) {
         QVariantList args;
         if (rollbackHeight.has_value()) {
-            // Positional form: dumptxoutset "path" "rollback" {"rollback": N}. See bitcoin-cli
-            // `help dumptxoutset` in bitcoin-core v25+.
+            // Canonical 3-arg form per bitcoin-core's own functional test
+            // (`test/functional/rpc_dumptxoutset.py`), which calls:
+            //   node.dumptxoutset("txoutset_fork.dat", "rollback", {"rollback": target_height})
+            // Equivalent RPC params: [path, "rollback", {"rollback": N}]. When this fails with
+            // "Could not roll back to requested height", it's NOT an invocation issue — it's
+            // bitcoind's `DisconnectTip` refusing due to missing/unreadable undo data (see
+            // bitcoin-core PR #30808 for the RAII-based failure handling added around this).
+            // Our soft-fallback path retries with "latest" on such failures.
             QVariantMap opts;
             opts.insert(QStringLiteral("rollback"), qulonglong(*rollbackHeight));
             args = QVariantList{absPartial, QStringLiteral("rollback"), opts};
