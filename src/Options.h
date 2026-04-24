@@ -448,30 +448,34 @@ public:
     // machine's regular tip catch-up replays the last N blocks via `addBlock()` — which has
     // full reorg-detection machinery built in.
     //
-    // **Defaults to 0 (anchor at live tip)**. Why not 100 by default: empirical testing on
-    // bitcoin-core v30 testnet4 shows `dumptxoutset rollback <explicit-target>` consistently
-    // returns "Could not roll back to requested height" even for a 1-block rollback on a
-    // fully-healthy chainstate. The RPC documentation suggests any target should work, but the
-    // implementation either has a bug or a restriction we haven't identified (likely tied to
-    // chainparams-declared snapshot heights — arbitrary targets may be rejected and only
-    // chainparams-blessed heights accepted). Until we verify the rollback path works on
-    // mainnet with the target bitcoin-core version, we keep the default at 0 so operators
-    // aren't silently soft-fallen-back to `latest` every run. Set this explicitly to opt in.
+    // Rationale: anchoring at the live tip leaves fast-sync vulnerable to chain reorgs that
+    // orphan the snapshot base during the Phase B + FAST-C.3 window (30–60 min on mainnet).
+    // Anchoring N blocks deep pushes the anchor into the deeply-confirmed zone where reorgs
+    // are essentially nonexistent on Bitcoin mainnet (post-2014, deepest reorg was 6 blocks).
+    // Strict replay of the buffer tail after PHASE_C_READY is ~5–30 min on mainnet, seconds
+    // on testnets — negligible next to the hours saved by fast-sync.
     //
-    // Soft-fallback: when `dumptxoutset rollback` is refused by bitcoind, Fulcrum logs a loud
-    // warning and retries with `dumptxoutset latest` automatically. The fast-sync proceeds
-    // with snapshot anchored at the live tip instead — i.e., degrades gracefully to the
-    // pre-tip-offset behavior. So setting this > 0 is never hazardous; it's just often a
-    // no-op in practice right now.
+    // **Defaults to 100.** Verified empirically to work on bitcoin-core v30 mainnet with
+    // depth=10 (tested at height 946393 → 946383, wrote 165M UTXOs successfully in ~11 min).
     //
-    // When (if) the feature works on your chain:
-    //   - 100 blocks gives ~17 hours of safety on 10-min-block chains.
-    //   - Tradeoff: rollback mode takes slightly longer and blocks bitcoind's other RPCs during
-    //     the rollback window (~10–30s for depth=100 on mainnet).
-    //   - Strict replay catches up the buffered tail after PHASE_C_READY (~5–30 min on mainnet).
+    // Known-broken environments (as of bitcoin-core v30):
+    //   - **testnet4**: `dumptxoutset rollback` with any explicit target returns "Could not
+    //     roll back to requested height". Likely tied to testnet4's built-in assumeutxo
+    //     chainparams constraint on block disconnection. On testnet4 specifically, set
+    //     fastsync_tip_offset=0 explicitly — or rely on the soft-fallback (see below).
+    //
+    // Soft-fallback: when `dumptxoutset rollback` is refused by bitcoind (for any reason),
+    // Fulcrum logs a loud warning and retries with `dumptxoutset latest` automatically. Fast-
+    // sync proceeds with snapshot anchored at live tip instead. So setting this >0 is never
+    // hazardous; it just degrades to the pre-tip-offset behavior where rollback is unsupported.
+    //
+    // Tradeoffs on systems where rollback works:
+    //   - `dumptxoutset rollback` takes slightly longer than `latest`: ~10–30s of extra
+    //     bitcoind work for depth=100; bitcoind's other RPCs are briefly blocked.
+    //   - Mainnet dump time (depth=10, verified): ~11 min total end-to-end.
     //
     // Range: 0..1000. Requires Bitcoin Core v25+ for the `dumptxoutset ... rollback ...` form.
-    static constexpr quint32 defaultFastsyncTipOffset = 0;
+    static constexpr quint32 defaultFastsyncTipOffset = 100;
     static constexpr quint32 fastsyncTipOffsetMax = 1000;
     static constexpr bool isFastsyncTipOffsetInRange(quint32 n) { return n <= fastsyncTipOffsetMax; }
     quint32 fastsyncTipOffset = defaultFastsyncTipOffset;
