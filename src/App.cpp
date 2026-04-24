@@ -1766,6 +1766,20 @@ void App::parseArgs()
         });
     }
 
+    // conf: fastsync_tip_offset
+    if (conf.hasValue("fastsync_tip_offset")) {
+        bool ok = false;
+        const auto raw = conf.intValue("fastsync_tip_offset", int(Options::defaultFastsyncTipOffset), &ok);
+        if (!ok || raw < 0 || !Options::isFastsyncTipOffsetInRange(quint32(raw)))
+            throw BadArgs(QString("fastsync_tip_offset: bad value \"%1\" (expected 0..%2 blocks)")
+                          .arg(conf.value("fastsync_tip_offset"))
+                          .arg(Options::fastsyncTipOffsetMax));
+        options->fastsyncTipOffset = quint32(raw);
+        Util::AsyncOnObject(this, [n = options->fastsyncTipOffset] {
+            DebugM("config: fastsync_tip_offset = ", n);
+        });
+    }
+
     // conf: keep_phase_build_artifacts
     if (conf.hasValue("keep_phase_build_artifacts")) {
         bool ok = false;

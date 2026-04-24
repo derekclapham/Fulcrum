@@ -441,6 +441,34 @@ public:
     // Fulcrum's CWD at startup.
     QString fastsyncDumpDir;
 
+    // config: fastsync_tip_offset
+    // How many blocks BELOW bitcoind's current tip to anchor the UTXO snapshot. The rest of the
+    // pipeline (Phase A capture, Phase B, FAST-C.3) targets this anchor instead of the live tip.
+    // After PHASE_C_READY, the state machine's regular tip catch-up replays the last N blocks
+    // via `addBlock()` — which has full reorg-detection machinery built in.
+    //
+    // Why this matters: at the tip, reorgs are common (every few hours on mainnet, much more
+    // frequent on testnet4/signet). If the anchor block gets orphaned between Phase A capture
+    // and FAST-C.3 commit, the snapshot's txhashes no longer match bitcoind's canonical chain
+    // and UtxoBulkLoad fails with "unresolved txNum" errors. Anchoring N blocks deep pushes the
+    // anchor into the deeply-confirmed zone where reorgs are essentially nonexistent (Bitcoin
+    // mainnet's deepest historical reorg post-2014 is 6 blocks; mainnet never exceeds ~20).
+    //
+    // Tradeoff: bitcoind's `dumptxoutset rollback` takes slightly longer than `latest` because
+    // bitcoind must reverse-apply N blocks of UTXO deltas before dumping. For N=100 on mainnet
+    // that's ~10–30s of extra bitcoind work. The node's RPCs are blocked during rollback.
+    //
+    // Range: 0 = anchor at live tip (old "latest" behavior). Max = 1000. Default = 100 blocks,
+    // which gives ~17 hours of safety on mainnet / ~7 hours on 6-min-block testnets. Strict
+    // replay of the buffer tail costs ~5–30 min on mainnet, seconds on testnets — negligible
+    // next to the ~hours saved by fast-sync.
+    //
+    // Requires Bitcoin Core v25+ for the `dumptxoutset <path> rollback ...` form.
+    static constexpr quint32 defaultFastsyncTipOffset = 100;
+    static constexpr quint32 fastsyncTipOffsetMax = 1000;
+    static constexpr bool isFastsyncTipOffsetInRange(quint32 n) { return n <= fastsyncTipOffsetMax; }
+    quint32 fastsyncTipOffset = defaultFastsyncTipOffset;
+
     // config: keep_phase_build_artifacts
     // When false (default), Fulcrum deletes progressive-mode build intermediates once the
     // corresponding phase marker is set:

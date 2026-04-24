@@ -2603,10 +2603,17 @@ bool Controller::beginAutoDumpForFastPipeline(const QString &trigger)
 
     const QString absPartial = QFileInfo(partialPath).absoluteFilePath();
     const int timeoutMs = options->fastsyncDumpTimeoutSecs * 1000;
+    const quint32 tipOffset = options->fastsyncTipOffset;
 
     Log() << "[C-SnapshotAcquisition] auto-dump — asking bitcoind to write UTXO snapshot to "
           << absPartial << " (timeout " << options->fastsyncDumpTimeoutSecs << "s). This typically "
              "takes 15–45 minutes on mainnet.";
+    if (tipOffset > 0) {
+        Log() << "[C-SnapshotAcquisition] fastsync_tip_offset=" << tipOffset
+              << " — snapshot will be anchored " << tipOffset << " block(s) below current tip via "
+                 "`dumptxoutset rollback`. Strict replay will catch up the tail after PHASE_C_READY. "
+                 "This avoids reorg-race failures by anchoring in the deeply-confirmed zone.";
+    }
 
     // Suppress stale-connection reconnect while the long silent RPC is in flight. The dumptxoutset
     // call holds one client in the BitcoinDMgr pool for its entire duration; pings + other RPCs
@@ -2664,16 +2671,19 @@ bool Controller::beginAutoDumpForFastPipeline(const QString &trigger)
     // event-loop tick. We do not need to unwind fastSyncState etc. because we haven't seeded it
     // yet on this path (that's done inside runPhaseCFastPipelineWithPath, which we never reach on
     // the failure branches).
-    auto onDumpError = [this, absPartial](const RPC::Message &resp) {
+    auto onDumpError = [this, absPartial, tipOffset](const RPC::Message &resp) {
         emit downloadingBlocks(false);
         // Release the orchestration interlock before Fatal() schedules qApp->quit(). Fatal's
         // quit runs on the next event-loop tick, and we don't want any state-machine tick in
         // between blocked on a stale flag.
         fastSyncPipelineActive = false;
         const QString errMsg = resp.errorMessage();
-        // The two most common failure modes and the exact fix-it the operator needs.
+        const QString modeDesc = tipOffset > 0
+            ? QStringLiteral("rollback (depth=%1)").arg(tipOffset)
+            : QStringLiteral("latest");
+        // The three most common failure modes and the exact fix-it the operator needs.
         Fatal() << "[C-SnapshotAcquisition] auto-dump FAILED. bitcoind refused `dumptxoutset " << absPartial
-                << " latest` with: \"" << errMsg << "\".\n"
+                << " " << modeDesc << "` with: \"" << errMsg << "\".\n"
                 << "  This typically means one of:\n"
                 << "    * bitcoind cannot see the path " << absPartial << " on its own filesystem.\n"
                 << "      If bitcoind runs in a separate container/host from Fulcrum, share the\n"
@@ -2685,6 +2695,10 @@ bool Controller::beginAutoDumpForFastPipeline(const QString &trigger)
                 << "      with `type` arg and for the [C-HistoryIndexBuild] `getblock verbosity=3` path.\n"
                 << "      Upgrade bitcoind, or set `progressive_boot_mode = strict` for a fully\n"
                 << "      dependency-free block-by-block resync.\n"
+                << "    * For `rollback` mode specifically: bitcoind needs the blocks in its block\n"
+                << "      index to reverse-apply. If you're on a pruned node with pruning depth less\n"
+                << "      than fastsync_tip_offset, set fastsync_tip_offset=0 (or lower than the\n"
+                << "      prune horizon) and accept the reorg-race risk.\n"
                 << "  Refusing to silently fall back to traditional Phase C - that would hide this\n"
                 << "  setup error under a 20-hour sync.";
     };
@@ -2703,10 +2717,75 @@ bool Controller::beginAutoDumpForFastPipeline(const QString &trigger)
                 << "  Phase C.";
     };
 
-    bitcoindmgr->submitRequest(this, IdMixin::newId(), QStringLiteral("dumptxoutset"),
-                               QVariantList{absPartial, QStringLiteral("latest")},
-                               onDumpResult, onDumpError, onDumpFail, timeoutMs);
+    // Helper: submit the actual dumptxoutset RPC. If rollbackHeight has a value we pass
+    // `type="rollback"` + named `rollback=<height>`. Otherwise we use `type="latest"` (the
+    // original behavior).
+    auto submitDumpTxOutSet = [this, absPartial, onDumpResult, onDumpError, onDumpFail, timeoutMs]
+                              (std::optional<quint32> rollbackHeight) {
+        QVariantList args;
+        if (rollbackHeight.has_value()) {
+            // Positional form: dumptxoutset "path" "rollback" {"rollback": N}. See bitcoin-cli
+            // `help dumptxoutset` in bitcoin-core v25+.
+            QVariantMap opts;
+            opts.insert(QStringLiteral("rollback"), qulonglong(*rollbackHeight));
+            args = QVariantList{absPartial, QStringLiteral("rollback"), opts};
+        } else {
+            args = QVariantList{absPartial, QStringLiteral("latest")};
+        }
+        bitcoindmgr->submitRequest(this, IdMixin::newId(), QStringLiteral("dumptxoutset"),
+                                   args, onDumpResult, onDumpError, onDumpFail, timeoutMs);
+    };
 
+    if (tipOffset == 0) {
+        // No tip offset requested — original fast path (anchor at current tip).
+        submitDumpTxOutSet(std::nullopt);
+        return true;
+    }
+
+    // Offset path: query bitcoind's current tip height first, then compute the rollback target
+    // and issue the rollback-mode dump. Two-RPC dance but the first RPC is cheap (<10ms).
+    auto onHeightResult = [this, submitDumpTxOutSet, tipOffset](const RPC::Message &resp) {
+        bool ok = false;
+        const auto tipHeight = resp.result().toULongLong(&ok);
+        if (!ok) {
+            emit downloadingBlocks(false);
+            fastSyncPipelineActive = false;
+            Fatal() << "[C-SnapshotAcquisition] getblockcount returned unparseable result while "
+                       "computing fastsync_tip_offset target. Refusing to proceed.";
+            return;
+        }
+        if (tipHeight < tipOffset) {
+            // Chain is shorter than the requested offset — fall back to "latest". Typical only
+            // on fresh regtest or very early testnet4 runs; not a real concern on mainnet.
+            Warning() << "[C-SnapshotAcquisition] chain tip=" << tipHeight
+                      << " is below fastsync_tip_offset=" << tipOffset
+                      << ". Falling back to `dumptxoutset latest` (no rollback).";
+            submitDumpTxOutSet(std::nullopt);
+            return;
+        }
+        const quint32 target = quint32(tipHeight - tipOffset);
+        Log() << "[C-SnapshotAcquisition] tip=" << tipHeight << ", target=" << target
+              << " (rollback depth=" << tipOffset << " block(s)). Issuing "
+              << "`dumptxoutset rollback " << target << "` — bitcoind's chainstate will be "
+                 "temporarily rolled back during the dump; RPCs may be slow until it completes.";
+        submitDumpTxOutSet(target);
+    };
+    auto onHeightError = [this](const RPC::Message &resp) {
+        emit downloadingBlocks(false);
+        fastSyncPipelineActive = false;
+        Fatal() << "[C-SnapshotAcquisition] getblockcount failed while computing fastsync_tip_offset "
+                << "target: " << resp.errorMessage() << ". Refusing to proceed (the snapshot's "
+                   "anchor height cannot be determined).";
+    };
+    auto onHeightFail = [this](const RPC::Message::Id &, const QString &msg) {
+        emit downloadingBlocks(false);
+        fastSyncPipelineActive = false;
+        Fatal() << "[C-SnapshotAcquisition] getblockcount transport failure while computing "
+                << "fastsync_tip_offset target: " << msg;
+    };
+
+    bitcoindmgr->submitRequest(this, IdMixin::newId(), QStringLiteral("getblockcount"),
+                               QVariantList{}, onHeightResult, onHeightError, onHeightFail);
     return true;
 }
 
@@ -3088,36 +3167,45 @@ void Controller::onFastC3Finished(bool ok, const QString &message, const QString
     }
 
     // Full pipeline: chain FAST-C.2 (UTXO bulk-load) synchronously after FAST-C.3. The reader
-    // streams from disk; on regtest this is milliseconds, on mainnet 15-30 minutes. We run it on
-    // the Controller thread because it's I/O-bound against the local RocksDB and doesn't need
-    // bitcoind RPCs.
-    QString err;
-    if (!runFastC2UtxoBulkLoad(&err)) {
-        fallbackToProgressive(QStringLiteral("%1 (the DB may be in an inconsistent state; "
-                                             "operator may need to wipe and resync)").arg(err));
-        return;
-    }
-
-    // Reorg safety re-check — FAST-C.1-extended: between the initial snapshot header resolve
-    // (where we locked in `fastSyncState.snapshotHeight`) and now, a mainnet reorg could have
-    // orphaned the snapshot's base block. If that happened, FAST-C.3's indexes and FAST-C.2's
-    // utxoset reflect a dead chain, and flipping PHASE_C_READY would leave the server serving
-    // stale data.
+    // streams from disk; on regtest this is milliseconds, on mainnet 15-30 minutes.
     //
-    // Re-query `getblockheader` on the base block hash. If bitcoind reports confirmations < 0,
-    // the hash is not in the main chain — abort FAST-C.6, leave PHASE_C_READY unset. A subsequent
-    // boot can retry or fall back to traditional Phase C.
-    //
-    // The commit itself is deferred to the RPC callback (finishFastSyncAfterReorgCheck).
+    // Before starting that 5-min+ burn of writes we pre-flight-check that the snapshot base
+    // block is still in bitcoind's canonical chain. If it was orphaned by a reorg during
+    // FAST-C.3's main scan (the common cause of "unresolved txNum for txhash ... not present
+    // in txhash2txnum" failures from UtxoBulkLoad), we abort cleanly and let the restart
+    // crash-wipe path auto-rebuild. This saves the UtxoBulkLoad time and avoids the ghost-
+    // entry risk that strict-replay fallback wouldn't clean up.
     QByteArray baseHashDisplay(fastSyncState.snapshotBaseBlockHash.size(), Qt::Uninitialized);
     for (int i = 0; i < fastSyncState.snapshotBaseBlockHash.size(); ++i)
         baseHashDisplay[i] = fastSyncState.snapshotBaseBlockHash[fastSyncState.snapshotBaseBlockHash.size() - 1 - i];
     const QString baseHashHex = QString::fromLatin1(baseHashDisplay.toHex());
 
-    Log() << "[C-ValidateAndCommit] pre-commit: verifying snapshot base block " << baseHashHex
-          << " is still in the main chain ...";
+    Log() << "[C-UtxoBulkLoad] pre-flight: verifying snapshot base block " << baseHashHex
+          << " is still canonical before starting bulk load ...";
 
-    auto onReorgResult = [this, trigger, restoreNormalWriteMode](const RPC::Message &resp) {
+    // Continuation: runs UtxoBulkLoad + post-check + commit. Called from the pre-check success
+    // branch. Kept as a lambda rather than a private method so it can share the already-built
+    // helper closures (`restoreNormalWriteMode`, `abortAndExitForCrashWipe`) without plumbing.
+    auto proceedToBulkLoadAndCommit = [this, trigger, restoreNormalWriteMode, abortAndExitForCrashWipe, baseHashHex]() {
+        QString err;
+        if (!runFastC2UtxoBulkLoad(&err)) {
+            // Almost always a reorg-during-main-scan symptom: the snapshot references tx hashes
+            // that FAST-C.3's `insertForBlock` overwrote with different canonical hashes before
+            // the chain was verified stable. Route through the crash-wipe escape hatch — strict-
+            // replay fallback would leave Phase B's orphan-chain entries stranded and the DB in
+            // an inconsistent state that the operator can't easily detect.
+            abortAndExitForCrashWipe(QStringLiteral("[C-UtxoBulkLoad] failed: %1 "
+                                                    "(this typically indicates a chain reorg during "
+                                                    "the FAST-C.3 main scan — the snapshot references "
+                                                    "tx hashes that are no longer in txhash2txnum)")
+                                         .arg(err));
+            return;
+        }
+
+        Log() << "[C-ValidateAndCommit] post-check: verifying snapshot base block " << baseHashHex
+              << " is still in the main chain ...";
+
+    auto onReorgResult = [this, trigger, restoreNormalWriteMode, abortAndExitForCrashWipe, baseHashHex](const RPC::Message &resp) {
         // Every terminal branch in this callback releases the orchestration interlock AND
         // restores normal CF tuning (compaction catch-up). The happy path (PHASE_C_READY set)
         // transitions control of block downloads back to the state machine's regular flow
@@ -3134,13 +3222,15 @@ void Controller::onFastC3Finished(bool ok, const QString &message, const QString
             return;
         }
         if (confirmations < 0) {
-            Warning() << "[C-ValidateAndCommit] pre-commit: snapshot base block was orphaned during fast-sync "
-                      << "(confirmations=" << confirmations << "). "
-                      << "Refusing to flip PHASE_C_READY. Wipe datadir and retry with a fresh "
-                      << "snapshot, or fall back to traditional Phase C on next boot.";
-            // PHASE_C_READY stays unset; partial DB state is recoverable via wipe or retry.
-            restoreNormalWriteMode();
-            fastSyncPipelineActive = false;
+            // Reorg race DURING UtxoBulkLoad — rare given the new pre-check catches most of
+            // this earlier, but possible if bitcoind reorged during the 5-min bulk-load burn.
+            // Route through the crash-wipe escape hatch rather than leaving the DB in a half-
+            // committed state that strict replay wouldn't unwind.
+            abortAndExitForCrashWipe(QStringLiteral("[C-ValidateAndCommit] post-check: snapshot base "
+                                                    "block was orphaned during UtxoBulkLoad window "
+                                                    "(confirmations=%1). The FAST-C.3 indexes and "
+                                                    "FAST-C.2 utxoset reflect a dead chain")
+                                         .arg(confirmations));
             return;
         }
         QString err;
@@ -3176,25 +3266,66 @@ void Controller::onFastC3Finished(bool ok, const QString &message, const QString
         Q_UNUSED(trigger);
         AGAIN();
     };
-    auto onReorgError = [this, baseHashHex, restoreNormalWriteMode](const RPC::Message &resp) {
-        Warning() << "[C-ValidateAndCommit] pre-commit: getblockheader " << baseHashHex
-                  << " returned error (snapshot base may have been orphaned): "
-                  << resp.errorMessage()
-                  << ". Refusing to flip PHASE_C_READY.";
-        restoreNormalWriteMode();
-        fastSyncPipelineActive = false;
+        auto onReorgError = [baseHashHex, abortAndExitForCrashWipe](const RPC::Message &resp) {
+            abortAndExitForCrashWipe(QStringLiteral("[C-ValidateAndCommit] post-check: getblockheader %1 "
+                                                    "returned error: %2 — snapshot base likely orphaned "
+                                                    "during UtxoBulkLoad window")
+                                         .arg(baseHashHex).arg(resp.errorMessage()));
+        };
+        auto onReorgFail = [baseHashHex, abortAndExitForCrashWipe](const RPC::Message::Id &, const QString &msg) {
+            abortAndExitForCrashWipe(QStringLiteral("[C-ValidateAndCommit] post-check: getblockheader %1 "
+                                                    "transport failure: %2 — conservative abort since "
+                                                    "we cannot confirm chain canonicity")
+                                         .arg(baseHashHex).arg(msg));
+        };
+
+        bitcoindmgr->submitRequest(this, IdMixin::newId(), QStringLiteral("getblockheader"),
+                                   QVariantList{baseHashHex, true},
+                                   onReorgResult, onReorgError, onReorgFail);
     };
-    auto onReorgFail = [this, baseHashHex, restoreNormalWriteMode](const RPC::Message::Id &, const QString &msg) {
-        Warning() << "[C-ValidateAndCommit] pre-commit: getblockheader " << baseHashHex
-                  << " transport failure: " << msg
-                  << ". Refusing to flip PHASE_C_READY (conservative — bitcoind may be down).";
-        restoreNormalWriteMode();
-        fastSyncPipelineActive = false;
+    // End of proceedToBulkLoadAndCommit continuation lambda.
+
+    // Pre-UtxoBulkLoad reorg check — the NEW code. Probes bitcoind for the snapshot base
+    // block's current canonicity BEFORE burning the UtxoBulkLoad time. This catches the vast
+    // majority of reorg-race cases that would otherwise surface as opaque "unresolved txNum"
+    // errors inside UtxoBulkLoad's 5-minute run.
+    auto onPreCheckResult = [this, abortAndExitForCrashWipe, proceedToBulkLoadAndCommit, baseHashHex](const RPC::Message &resp) {
+        const QVariantMap m = resp.result().toMap();
+        bool ok = false;
+        const auto confirmations = m.value(QStringLiteral("confirmations")).toLongLong(&ok);
+        if (!ok) {
+            abortAndExitForCrashWipe(QStringLiteral("[C-UtxoBulkLoad] pre-flight: bitcoind returned "
+                                                    "unparseable 'confirmations' on getblockheader(%1) — "
+                                                    "cannot verify snapshot base canonicity")
+                                         .arg(baseHashHex));
+            return;
+        }
+        if (confirmations < 0) {
+            abortAndExitForCrashWipe(QStringLiteral("[C-UtxoBulkLoad] pre-flight: snapshot base block %1 "
+                                                    "was orphaned during FAST-C.3 main scan "
+                                                    "(confirmations=%2) — UtxoBulkLoad would fail with "
+                                                    "\"unresolved txNum\" errors")
+                                         .arg(baseHashHex).arg(confirmations));
+            return;
+        }
+        Log() << "[C-UtxoBulkLoad] pre-flight OK (" << confirmations
+              << " confirmations); starting bulk load ...";
+        proceedToBulkLoadAndCommit();
+    };
+    auto onPreCheckError = [baseHashHex, abortAndExitForCrashWipe](const RPC::Message &resp) {
+        abortAndExitForCrashWipe(QStringLiteral("[C-UtxoBulkLoad] pre-flight: getblockheader %1 returned "
+                                                "error: %2 — treating as reorg, falling back via crash-wipe")
+                                     .arg(baseHashHex).arg(resp.errorMessage()));
+    };
+    auto onPreCheckFail = [baseHashHex, abortAndExitForCrashWipe](const RPC::Message::Id &, const QString &msg) {
+        abortAndExitForCrashWipe(QStringLiteral("[C-UtxoBulkLoad] pre-flight: getblockheader %1 transport "
+                                                "failure: %2 — conservative abort")
+                                     .arg(baseHashHex).arg(msg));
     };
 
     bitcoindmgr->submitRequest(this, IdMixin::newId(), QStringLiteral("getblockheader"),
                                QVariantList{baseHashHex, true},
-                               onReorgResult, onReorgError, onReorgFail);
+                               onPreCheckResult, onPreCheckError, onPreCheckFail);
 }
 
 bool Controller::maybeTransitionToPhaseCReady(const unsigned checkpointHeight, const QStringView trigger)
