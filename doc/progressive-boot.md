@@ -28,10 +28,9 @@ A cold progressive boot moves through five named phases:
 
 **Server binding gate**: in progressive mode, Fulcrum does **not bind the RPC
 port** until `PHASE_C_READY` is set. Pre-bind connections are refused at the
-TCP layer (not answered with a `METHOD_NOT_READY` JSON-RPC error — that surface
-was removed). Configure client retry logic to tolerate connection-refused
-during a cold boot. The HTTP stats/progress endpoint (`stats = <host:port>`)
-is unaffected and is the canonical pre-Phase-C monitoring surface.
+TCP layer. Configure client retry logic to tolerate connection-refused during
+a cold boot. The HTTP stats/progress endpoint (`stats = <host:port>`) is
+unaffected and is the canonical pre-Phase-C monitoring surface.
 
 ---
 
@@ -267,26 +266,6 @@ unbound. Wait for `phase: UpToDate` (or at least `phase_complete: true`).
 ### `--dump-sh` produces an empty file
 
 `--dump-sh` iterates the scripthash index, which is only fully populated
-after `PHASE_C_READY`. Fulcrum now defers the dump until the first
+after `PHASE_C_READY`. `--dump-sh` defers the dump until the first
 `upToDate` signal — if you don't see the `Dump:` log line yet, Phase C
 hasn't completed. Check `/progress`.
-
----
-
-## 7. What changed from earlier versions
-
-If you're migrating from a pre-binary-option Fulcrum:
-
-- `progressive_boot_mode = progressive-fast` was **renamed** to
-  `progressive`. The old `progressive` (sequential-replay Phase C) is
-  gone — the new `progressive` IS the snapshot-fast-sync pipeline.
-- `progressive_boot_mode = dual` was **removed**. No replacement.
-- Default changed from `strict` to `progressive`.
-- RPC port no longer accepts connections pre-`PHASE_C_READY`. Early
-  serving (with `METHOD_NOT_READY` errors) was removed.
-- Crash recovery is automatic (one retry); the previous "wipe the datadir
-  and restart" operator instruction is no longer the first line of
-  defense.
-
-Config files using the removed values will throw a targeted `BadArgs`
-error with migration guidance on startup.

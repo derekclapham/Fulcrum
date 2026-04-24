@@ -2,7 +2,7 @@
 
 **Status:** foundational pivot landed. All five sub-steps implemented (`PhaseC-SnapshotAcquisition` including auto-dump + race gap-fill; `PhaseC-HistoryIndexBuild` via Option δ `getblock verbosity=3`; `PhaseC-UtxoBulkLoad`; `PhaseC-TipCatchup` via traditional `addBlock` hand-off; `PhaseC-ValidateAndCommit` via reorg recheck + atomic commit). Validated end-to-end on regtest, testnet4, and signet smoke stacks.
 
-**Naming note:** this spec originally used non-sequential `FAST-C.1..6` tags (no `FAST-C.4`; `FAST-C.3` ran before `FAST-C.2`). Spec `03-phase-logging-and-naming.md` renames sub-steps to execution-order name-based form (`PhaseC-SnapshotAcquisition`, `PhaseC-HistoryIndexBuild`, `PhaseC-UtxoBulkLoad`, `PhaseC-TipCatchup`, `PhaseC-ValidateAndCommit`). This doc uses the new names throughout; git history retains the old names for context.
+**Naming:** sub-steps use execution-order name-based form (`PhaseC-SnapshotAcquisition`, `PhaseC-HistoryIndexBuild`, `PhaseC-UtxoBulkLoad`, `PhaseC-TipCatchup`, `PhaseC-ValidateAndCommit`). See `03-phase-logging-and-naming.md` for the canonical log-tag conventions.
 
 ## Goal
 
@@ -20,7 +20,7 @@ Current Phase C is O(chain_size) sequential work. Bitcoin Core already maintains
 
 ## Architecture
 
-A new progressive boot mode `progressive_boot_mode=progressive` enabling snapshot-based fast sync. Legacy `progressive` mode continues to work as today (traditional Phase C).
+Progressive boot mode (`progressive_boot_mode=progressive`, the default) drives snapshot-based fast sync. The `strict` mode remains available for dependency-free full-replay.
 
 ### Wire format: Bitcoin Core native `dumptxoutset` (v2)
 
@@ -218,7 +218,7 @@ Wall-time estimate (mainnet H≈900k): dominated by bitcoind's JSON serializatio
 |---|---|---|
 | `CoreUtxoSetReader` (format parser) | ✅ implemented + tests | `src/CoreUtxoSetReader.{h,cpp}`, `src/tests/CoreUtxoSetReader_tests.cpp` |
 | `Storage::bulkLoadUtxosFromSnapshot` | ✅ implemented | `src/Storage.cpp` (~180 LOC) |
-| `ProgressiveFast` boot mode + config | ✅ implemented | `src/Options.{h,cpp}`, `src/App.cpp` |
+| `Progressive` boot mode + config | ✅ implemented | `src/Options.{h,cpp}`, `src/App.cpp` |
 | `Controller::runPhaseCFastPipeline` scaffold | ✅ implemented (returns false → traditional Phase C) | `src/Controller.{h,cpp}` |
 | Automatic `dumptxoutset` RPC + FIFO creation | ❌ not implemented | — |
 | PhaseC-HistoryIndexBuild (history-index builder) | ✅ landed (Option δ: getblock v=3, parallel workers, .paseg nTx pre-pass, direct shist merge, pre-pass gap-fill for Stage 2 race) | `src/FastHistoryIndexBuilder.{h,cpp}`, `src/PhaseASegmentReader.{h,cpp}` |
@@ -252,6 +252,5 @@ Must pass before flipping `PHASE_C_READY`:
 ## Relationship to existing spec `00-progressive-pipeline-spec.md`
 
 - Phase A and Phase B: unchanged, preserved
-- Phase C: a new mode (`progressive-fast`) adds PhaseC-SnapshotAcquisition through PhaseC-ValidateAndCommit as alternative to existing sequential replay
+- Phase C: snapshot-driven — PhaseC-SnapshotAcquisition through PhaseC-ValidateAndCommit
 - Phase D: unchanged (pending work in original spec)
-- No removals from existing spec; this is purely additive

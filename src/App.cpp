@@ -1683,9 +1683,7 @@ void App::parseArgs()
 
     // conf: progressive_boot_mode
     //
-    // Binary option: "progressive" (default) or "strict". Historical values `progressive-fast`
-    // and `dual` were removed — `progressive-fast` was renamed to `progressive` (new semantics =
-    // old ProgressiveFast), and `dual` was dropped entirely.
+    // Binary option: "progressive" (default) or "strict".
     if (conf.hasValue("progressive_boot_mode")) {
         const QString mode = conf.value("progressive_boot_mode").trimmed().toLower();
         using PBM = Options::ProgressiveBootMode;
@@ -1693,13 +1691,6 @@ void App::parseArgs()
             options->progressiveBootMode = PBM::Progressive;
         } else if (mode == "strict") {
             options->progressiveBootMode = PBM::Strict;
-        } else if (mode == "progressive-fast" || mode == "progressive_fast" || mode == "progressivefast") {
-            throw BadArgs(QString("progressive_boot_mode: \"%1\" was renamed to \"progressive\". "
-                                  "Please update your config: `progressive_boot_mode = progressive`.")
-                          .arg(mode));
-        } else if (mode == "dual") {
-            throw BadArgs(QString("progressive_boot_mode: \"dual\" was removed. "
-                                  "Valid values are: progressive, strict."));
         } else {
             throw BadArgs(QString("progressive_boot_mode: bad value \"%1\". Valid values are: progressive, strict.")
                           .arg(mode));
@@ -2054,9 +2045,9 @@ void App::start_httpServer(const Options::Interface &iface)
     });
     // /progress — concise phase/progress blob for monitoring. Stable shape (no churn from
     // internal metrics). Available immediately when the stats server starts, independent of
-    // the RPC-server gate (which binds only at PHASE_C_READY — see "abandon early serving"
-    // commit). Operators can poll this to watch a cold progressive boot progress through
-    // Phase A -> B -> C -> TipCatchup -> UpToDate.
+    // the RPC-server gate (which binds only at PHASE_C_READY in progressive mode). Operators
+    // can poll this to watch a cold progressive boot progress through Phase A -> B -> C ->
+    // TipCatchup -> UpToDate.
     server->addEndpoint("/progress",[this](SimpleHttpServer::Request &req){
         req.response.contentType = "application/json; charset=utf-8";
         auto blob = QVariant(controller->progressStatusSafe());

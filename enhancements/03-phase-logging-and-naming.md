@@ -54,7 +54,7 @@ elsewhere.
 
 ### 2.2 What logs the *wrong* way
 
-All three of these run during a healthy progressive-fast sync and were noticed while
+All three of these run during a healthy progressive boot and were noticed while
 operationally watching testnet4 and signet smoke runs:
 
 **FAST-C.3 progress ping** (`Controller.cpp` around 2513):
@@ -97,15 +97,15 @@ We've accumulated a lot of names for related things and they show up inconsisten
 
 | Concept | Current names in code + docs |
 |---|---|
-| Phase A capture | "Phase A", "phase_a", "sharded capture", "progressive Phase A fast-path" |
+| Phase A capture | "Phase A", "phase_a", "sharded capture" |
 | Phase B index | "Phase B", "phase_b", "txhash -> height", "phase_b_txh" |
-| Traditional Phase C | "Phase C", "Phase C strict replay", "progressive Phase C", "runPhaseCProgressivePipeline" |
-| Fast-sync Phase C | "Phase C fast-sync", "snapshot fast-sync", "progressive-fast", "FAST-C.x" |
-| Fast-sync snapshot acquisition | "FAST-C.1", "auto-dump", "Stage 2", "dumptxoutset RPC orchestration" |
-| Fast-sync UTXO load | "FAST-C.2", "bulk-load", "UTXO bulk-load" |
-| Fast-sync history build | "FAST-C.3", "history-index build", "Option δ builder" |
-| Fast-sync validate + commit | "FAST-C.6", "validation", "PHASE_C_READY commit" |
-| Tip catch-up | "FAST-C.5" (not impl), "tip catch-up", "traditional addBlock hand-off" |
+| Phase C snapshot fast-sync | "Phase C", "snapshot fast-sync", "FAST-C.x" |
+| Phase C snapshot acquisition | "FAST-C.1", "auto-dump", "Stage 2", "dumptxoutset RPC orchestration" |
+| Phase C UTXO load | "FAST-C.2", "bulk-load", "UTXO bulk-load" |
+| Phase C history build | "FAST-C.3", "history-index build", "Option δ builder" |
+| Phase C validate + commit | "FAST-C.6", "validation", "PHASE_C_READY commit" |
+| Tip catch-up | "tip catch-up", "traditional addBlock hand-off" |
+| Strict replay | "strict mode", "PhaseC-Strict" |
 
 That's ~20 distinct names for ~5 distinct things. Logs and commits use these interchangeably.
 
@@ -227,7 +227,6 @@ Other renames:
 |---|---|
 | "Stage 2" / "auto-dump" | sub-concern of `PhaseC-SnapshotAcquisition`, not a separate phase |
 | "Phase C fast-sync" (prose) | "Phase C snapshot fast-sync" or just "snapshot fast-sync" |
-| "progressive-fast" | **kept** — it's the user-facing config value |
 | "progressive Phase A fast-path" | "PhaseA-BlockCapture progressive mode" |
 | "strict replay" | "PhaseC-Strict" |
 
@@ -434,7 +433,7 @@ overrides in this PR; operators can decide that's worth doing later if use cases
 
 ## 6. Reference — concrete format examples
 
-Mainnet progressive-fast, auto-dump enabled, `log_progress_interval=1000` (default), default
+Mainnet progressive boot, auto-dump enabled, `log_progress_interval=1000` (default), default
 level. Chain tip 899803 at the moment bitcoind writes the snapshot.
 
 ```

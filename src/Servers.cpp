@@ -697,8 +697,7 @@ void ServerBase::onMessage(IdMixin::Id clientId, RPC::BatchId batchId, const RPC
         if (!member)
             Error() << "Unknown method: \"" << m.method << "\". This shouldn't happen. FIXME! Json: " << m.toJsonUtf8();
         else {
-            // Early-serving abandoned: the server doesn't bind until PHASE_C_READY, so method-readiness
-            // gating (which used to return METHOD_NOT_READY during A/B) is no longer needed.
+            // The server doesn't bind until PHASE_C_READY, so no per-method readiness gate is needed.
             // indicate a good request, accepted request
             ++c->info.nRequestsRcv;
             try {

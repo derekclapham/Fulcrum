@@ -69,11 +69,7 @@ namespace RPC {
         Code_App_ExcessiveFlood = 3,
         /// Limit exceeded
         Code_App_LimitExceeded = 4,
-        // NOTE: Code_App_MethodNotReady (5) was removed when early-serving was abandoned — the server no longer
-        // binds until PHASE_C_READY, so pre-Phase-C connections are refused at the socket layer instead of
-        // being accepted and answered with METHOD_NOT_READY. The numeric slot (5) is left vacant to avoid
-        // renumbering other codes. Clients that had retry logic keyed on METHOD_NOT_READY must update to
-        // tolerate TCP connection-refused during a cold progressive boot.
+        // Numeric slot 5 is intentionally unused.
         /// Method/query range is not yet indexed for the requested height window.
         Code_App_RangeNotReady = 6,
     };

@@ -349,13 +349,10 @@ public:
     //   - Progressive (default): phased pipeline A → B → C with snapshot-driven Phase C
     //     (see enhancements/01-snapshot-fast-sync-spec.md). Phase A captures headers + txhash
     //     runs append-only; Phase B ingests the txhash index; Phase C drives bitcoind's
-    //     `dumptxoutset` RPC, bulk-loads the UTXO set, and builds spend-state indexes. This is
-    //     the supported fast-boot path and requires bitcoind v25+.
-    //   - Strict: legacy behaviour — full sequential block-by-block replay from genesis. Slow
-    //     but dependency-free; does not require `dumptxoutset`.
-    //
-    // Historical names `progressive-fast` and `dual` were removed. `progressive-fast` was
-    // renamed to `progressive`; `dual` was removed entirely.
+    //     `dumptxoutset` RPC, bulk-loads the UTXO set, and builds spend-state indexes.
+    //     Requires bitcoind v25+.
+    //   - Strict: full sequential block-by-block replay from genesis. Slow but
+    //     dependency-free; does not require `dumptxoutset`.
     enum class ProgressiveBootMode : uint8_t {
         Progressive = 0,
         Strict,

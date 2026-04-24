@@ -31,15 +31,15 @@ We want a phased pipeline that:
 ## 4. Operator UX
 
 Introduce one config key:
-- `progressive_boot_mode = progressive | strict | dual`
+- `progressive_boot_mode = progressive | strict`
 
 Behavior:
-- `progressive`: phased serving with explicit readiness gating.
-- `strict`: legacy semantics; serve only when full correctness is available.
-- `dual`: expose strict and progressive endpoints simultaneously for testing/migration.
+- `progressive` (default): phased boot with snapshot-driven Phase C. Server binds only once
+  PHASE_C_READY is set.
+- `strict`: legacy semantics; full sequential replay from genesis.
 
 Expected operator flow (fresh boot):
-1. Set `progressive_boot_mode=progressive`.
+1. `progressive_boot_mode=progressive` (default).
 2. Start Fulcrum against empty data dir.
 3. Fulcrum executes Phase A -> B -> C -> D automatically.
 4. If restarted, Fulcrum resumes from latest committed phase checkpoint.
@@ -526,92 +526,39 @@ Exit condition:
 
 ## 6. Readiness Contract
 
-Expose explicit readiness state machine:
-- `BOOTSTRAP`
+Internal readiness state is tracked via three durable markers in the meta CF:
+
 - `PHASE_A_READY`
 - `PHASE_B_READY`
-- `PHASE_C_READY` (alias `FULL_READY`)
+- `PHASE_C_READY`
 
-In `progressive` mode:
-- methods requiring unavailable layers return deterministic errors:
-  - `INDEX_NOT_READY`
-  - `METHOD_NOT_READY`
-  - `RANGE_NOT_READY`
-- error payload includes:
-  - current readiness,
-  - required readiness,
-  - optional ETA hint if known.
+Server binding is gated on `PHASE_C_READY` (in progressive mode) or tip-match (in strict
+mode). Pre-bind connections are refused at the TCP layer. There is no per-method readiness
+gate on the RPC server — by the time clients can connect, the server is fully ready.
 
-In `strict` mode:
-- server denies standard query serving until `FULL_READY`.
+### 6.1 Operator-facing progress surface
 
-In `dual` mode:
-- strict port enforces strict semantics,
-- progressive port exposes staged semantics.
+While the RPC server is not yet bound, operators poll the HTTP `/progress` endpoint on the
+stats interface (`stats = <host:port>` in the Fulcrum config). The endpoint returns a concise
+JSON blob:
 
-
-### 6.1 Electrum Method Readiness Matrix (Initial Contract)
-
-This matrix defines the required readiness on the progressive endpoint. If a method is called before the required readiness, Fulcrum must return `METHOD_NOT_READY` with `current_readiness`, `required_readiness`, and `method`.
-
-| Method family | Required readiness | Before ready |
-|---|---|---|
-| `server.version`, `server.ping`, `server.features`, `server.banner`, `server.donation_address`, `server.peers.subscribe` | `BOOTSTRAP` | Always available. |
-| `blockchain.headers.get_tip`, `blockchain.headers.subscribe`, `blockchain.headers.unsubscribe`, `blockchain.block.header`, `blockchain.block.headers`, `blockchain.header.get` | `PHASE_A_READY` | `METHOD_NOT_READY` |
-| `blockchain.relayfee`, `blockchain.estimatefee` | `PHASE_A_READY` | `METHOD_NOT_READY` |
-| `blockchain.transaction.get`, `blockchain.transaction.get_height`, `blockchain.transaction.get_confirmed_blockhash`, `blockchain.transaction.get_merkle`, `blockchain.transaction.id_from_pos` | `PHASE_A_READY` | `METHOD_NOT_READY` |
-| `blockchain.transaction.broadcast`, `blockchain.transaction.broadcast_package` | `PHASE_A_READY` | `METHOD_NOT_READY` |
-| `mempool.get_fee_histogram`, `mempool.get_info` | `PHASE_A_READY` | `METHOD_NOT_READY` |
-| `blockchain.scripthash.get_history`, `blockchain.scripthash.get_status`, `blockchain.scripthash.subscribe`, `blockchain.scripthash.unsubscribe` | `PHASE_B_READY` | `METHOD_NOT_READY` |
-| `blockchain.address.get_history`, `blockchain.address.get_status`, `blockchain.address.subscribe`, `blockchain.address.unsubscribe`, `blockchain.address.get_first_use`, `blockchain.scripthash.get_first_use` | `PHASE_B_READY` | `METHOD_NOT_READY` |
-| `blockchain.scripthash.get_mempool`, `blockchain.address.get_mempool` | `PHASE_B_READY` | `METHOD_NOT_READY` |
-| `blockchain.scripthash.get_balance`, `blockchain.scripthash.listunspent` | `PHASE_C_READY` | `METHOD_NOT_READY` |
-| `blockchain.address.get_balance`, `blockchain.address.listunspent` | `PHASE_C_READY` | `METHOD_NOT_READY` |
-| `blockchain.utxo.get_info` | `PHASE_C_READY` | `METHOD_NOT_READY` |
-| `blockchain.transaction.dsproof.*` | `PHASE_A_READY` | `METHOD_NOT_READY` |
-| `blockchain.rpa.*`, `blockchain.reusable.*` | `PHASE_C_READY` | `METHOD_NOT_READY` |
-
-Notes:
-1. `PHASE_C_READY` is the first readiness that guarantees strict wallet correctness for balance and UTXO semantics.
-2. `PHASE_B_READY` intentionally enables history/status flows before spend-state completion.
-3. Any method depending on a partial height range must return `RANGE_NOT_READY` when the query crosses the indexed boundary.
-
-### 6.2 Readiness API Contract
-
-Status output MUST include:
-1. `readiness`: `BOOTSTRAP | PHASE_A_READY | PHASE_B_READY | PHASE_C_READY`
-2. `phase`: `A | B | C | D`
-3. `phase_tip_height`: last committed height for active phase
-4. `fully_indexed_height`: highest height satisfying `FULL_READY` semantics
-5. `required_readiness_by_method`: compact map for clients that want to preflight calls
-
-Error payload for pre-ready call:
 ```json
 {
-  "code": "METHOD_NOT_READY",
-  "message": "Method requires PHASE_C_READY",
-  "data": {
-    "method": "blockchain.scripthash.get_balance",
-    "current_readiness": "PHASE_B_READY",
-    "required_readiness": "PHASE_C_READY"
+  "mode": "progressive",
+  "phase": "PhaseC-HistoryIndexBuild",
+  "phase_complete": false,
+  "current_height": 170000,
+  "daemon_height": 870000,
+  "pct": 19.54,
+  "phase_markers": {
+    "PHASE_A_READY": true,
+    "PHASE_B_READY": true,
+    "PHASE_C_READY": false
   }
 }
 ```
 
-
-### 6.3 Client Compatibility and Wallet Behavior
-
-Progressive mode must be predictable for existing Electrum clients and integrators.
-
-Compatibility guarantees:
-1. Handshake/protocol framing stays Electrum-compatible; no wire-format break.
-2. Methods that are not ready fail explicitly with deterministic codes, never silent partial success.
-3. `strict` endpoint behavior remains equivalent to legacy Fulcrum semantics.
-
-Client guidance:
-1. Treat `METHOD_NOT_READY` and `RANGE_NOT_READY` as retryable readiness conditions, not fatal node errors.
-2. Back off with jitter (for example 5-30 seconds) before retrying deferred methods.
-3. Use readiness/status info to gate UI features (history first, balances later).
+See `doc/progressive-boot.md` for the full operator guide.
 4. For subscriptions requested before readiness, clients should retry after readiness transition events.
 
 Dual-mode migration guidance:
@@ -730,27 +677,16 @@ Metrics (counters/gauges):
 
 ## 14. Acceptance Criteria
 
-1. Fresh boot with `progressive` reaches `PHASE_A_READY` significantly earlier than legacy FULL_READY.
+1. Fresh boot with `progressive` reaches `PHASE_C_READY` significantly earlier than a strict full-replay baseline.
 2. Restart at any point resumes without losing completed phase work.
-3. `strict` behavior remains backward-compatible.
-4. `dual` mode exposes both semantics concurrently without data divergence.
-5. On completion, `FULL_READY` query results match strict baseline.
-6. Phase D keeps maintenance work within configured resource caps while preserving foreground latency targets.
+3. `strict` behavior produces a functionally equivalent DB to progressive at `PHASE_C_READY`.
+4. On completion, progressive query results match the strict baseline.
+5. Phase D keeps maintenance work within configured resource caps while preserving foreground latency targets.
 
 ## 15. Open Decisions (Need Team Agreement)
 
-1. Whether any method should have a best-effort mode before its required readiness.
-2. Whether progressive mode should be default in future releases.
-3. Whether dual mode uses separate ports or logical namespaces.
-4. Minimum retained segment history for safe rewind handling.
-5. Whether any wallet-facing method should be downgraded to PHASE_A for aggressive fast-start profiles.
-
-## 16. Initial Recommendation
-
-1. Implement `progressive` first.
-2. Keep `strict` default for first release.
-3. Add `dual` once progressive correctness and telemetry are proven.
-4. Publish an operator guide with explicit readiness expectations.
+1. Minimum retained segment history for safe rewind handling.
+2. Phase D maintenance policy and resource caps.
 
 ## 17. Implementation Checklist (Execution Order)
 
@@ -779,10 +715,8 @@ This checklist is the build order for the first production implementation.
 
 ### B. Readiness Contract Finalization
 
-- [ ] Add explicit `PHASE_B_PARTIAL` readiness state for earliest wallet usability.
-- [ ] Define exact indexed-range semantics for partial history responses.
-- [ ] Finalize method-by-method readiness matrix including partial-range behavior.
-- [ ] Freeze error code contract (`METHOD_NOT_READY`, `RANGE_NOT_READY`, payload schema).
+- [x] Server binds only at `PHASE_C_READY` in progressive mode; no per-method readiness gate.
+- [ ] Define exact indexed-range semantics for partial history responses (Phase D territory).
 
 ### C. Persistent Schema and Recovery
 
@@ -954,7 +888,7 @@ This checklist is the build order for the first production implementation.
 
 ### I. API and Operator Surface
 
-- [x] Implement `progressive_boot_mode` (`progressive|strict|dual`) config parsing.
+- [x] Implement `progressive_boot_mode` (`progressive|strict`) config parsing.
 - [x] Implement Phase A shard-count config parsing (`phase_a_shards` with `0=auto`, bounded positive override).
 - [x] Implement Phase A inflight-window config parsing (`phase_a_inflight`, bounded positive integer).
 - [ ] Implement all `progressive_b_*`, `progressive_c_*`, `progressive_d_*` config parsing.
@@ -975,20 +909,10 @@ This checklist is the build order for the first production implementation.
   - startup log includes effective worker-thread selection and bitcoind RPC client count
   - startup capture log includes effective `shards` + `inflight` selections
   - `Controller.Progressive Boot` now includes `phase_b_checkpoint_height` and `phase_c_checkpoint_height`
-- [x] Implement progressive-mode RPC readiness gate for the main Electrum server:
-  - pre-ready calls now return `METHOD_NOT_READY` (`Code_App_MethodNotReady`)
-  - payload includes `method`, `current_readiness`, `required_readiness` (JSON string in error message)
-  - current implementation now enforces a staged readiness contract:
-    - `server.*` available at `BOOTSTRAP`
-    - core chain/tx/header/mempool and broadcast methods require `PHASE_A_READY`
-    - history/status/subscription/mempool-per-script methods require `PHASE_B_READY`
-    - balance/listunspent/utxo/rpa/reusable methods require `PHASE_C_READY`
-- [ ] Implement full status API fields for readiness, phase, indexed coverage, and required readiness map.
-  - [x] `Server` stats now expose `progressiveReadiness.current` and `progressiveReadiness.required_by_method`.
-  - [x] `Server` stats now expose explicit `phase`, `phase_tip_height`, and `fully_indexed_height`.
-- [ ] Implement strict/progressive/dual endpoint behavior exactly as specified.
-  - [x] progressive startup no longer requires strict indexed tip parity before exposing the server
-  - [ ] full strict/progressive/dual endpoint matrix still pending
+- [x] Gate RPC-server bind on `PHASE_C_READY` in progressive mode (no per-method gate; connections are TCP-refused until the server binds).
+- [x] Expose operator progress via HTTP `/progress` endpoint on the stats interface:
+  - `mode`, `phase`, `phase_complete`, `current_height`, `daemon_height`, `pct`, `phase_markers`.
+  - Available immediately, independent of the RPC-server bind gate.
 - [ ] Enforce readiness-safe internal call paths during startup.
   - [ ] no method path may issue txnum-dependent reads before the corresponding readiness/index guarantees are satisfied.
   - [ ] readiness failures must surface as deterministic contract errors, not backend DB-range errors.
