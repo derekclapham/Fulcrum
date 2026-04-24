@@ -75,3 +75,6 @@ Fulcrum
 
 # Local tooling state (Claude Code / Aider / etc.)
 .claude/
+
+# Local-only: RFC draft for upstream discussion (not part of the repo's spec set)
+enhancements/UPSTREAM_RFC.md

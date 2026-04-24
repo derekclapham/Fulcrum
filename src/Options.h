@@ -390,20 +390,6 @@ public:
     }
     unsigned fastsyncShistWorkers = defaultFastsyncShistWorkers;
 
-    // config: fastsync_smoke_end_height
-    // EXPERIMENTAL / debug: when > 0, Progressive boot mode will run PhaseC-HistoryIndexBuild
-    // for heights [0, fastsync_smoke_end_height] against bitcoind's `getblock v=3` RPC, then
-    // stop and fall back to traditional Phase C replay for everything else. Lets operators
-    // smoke-test the HistoryIndexBuild orchestrator against a real bitcoind without running
-    // the downstream PhaseC-UtxoBulkLoad + PhaseC-TipCatchup + PhaseC-ValidateAndCommit steps.
-    // Default 0 = feature disabled.
-    //
-    // TODO(pre-release): this knob was added before the rest of the Phase C snapshot fast-sync
-    // pipeline landed. Now that UtxoBulkLoad / TipCatchup / ValidateAndCommit are all
-    // implemented, the smoke-end-height escape hatch is redundant with running the full
-    // pipeline on regtest. Candidate for removal before the upstream PR.
-    quint32 fastsyncSmokeEndHeight = 0;
-
     // config: fastsync_auto_dump
     // When true AND fastsync_snapshot_path is empty, Progressive boot mode drives the
     // `dumptxoutset` RPC itself: Fulcrum picks a target path under {datadir}/fastsync/, asks

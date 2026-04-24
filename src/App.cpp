@@ -1721,18 +1721,6 @@ void App::parseArgs()
         options->fastsyncShistWorkers = n;
     }
 
-    // conf: fastsync_smoke_end_height (EXPERIMENTAL — see Options.h; candidate for removal)
-    if (conf.hasValue("fastsync_smoke_end_height")) {
-        bool ok = false;
-        const quint32 n = conf.value("fastsync_smoke_end_height").toUInt(&ok);
-        if (!ok) {
-            throw BadArgs(QString("fastsync_smoke_end_height: bad value \"%1\" (expected a non-negative integer)")
-                          .arg(conf.value("fastsync_smoke_end_height")));
-        }
-        options->fastsyncSmokeEndHeight = n;
-        Util::AsyncOnObject(this, [n] { DebugM("config: fastsync_smoke_end_height = ", n); });
-    }
-
     // conf: fastsync_auto_dump
     if (conf.hasValue("fastsync_auto_dump")) {
         bool ok = false;

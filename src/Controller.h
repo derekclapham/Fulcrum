@@ -267,10 +267,6 @@ private:
         QString snapshotPath;     ///< cached from options at launch time
         quint32 snapshotHeight{}; ///< resolved snapshot base-block height
         QByteArray snapshotBaseBlockHash; ///< 32 bytes, internal byte order — from snapshot header
-        bool smokeMode = false;   ///< true when endHeight was overridden via fastsync_smoke_end_height;
-                                  ///< suppresses PhaseC-UtxoBulkLoad + PhaseC-ValidateAndCommit so the
-                                  ///< partial-range path doesn't produce an inconsistent DB (utxoset at
-                                  ///< snapshotHeight vs indexes only up to endHeight)
     };
     FastSyncState fastSyncState;
 
@@ -392,13 +388,6 @@ private:
     /// PhaseC-UtxoBulkLoad → PhaseC-ValidateAndCommit → PhaseC-TipCatchup. On success PHASE_C_READY
     /// is set atomically and the server binds. On failure the path falls back to traditional
     /// Phase C (strict replay) via the fallback routing in `onFastC3Finished`.
-    ///
-    /// Smoke-test escape hatch: when `fastsync_smoke_end_height` is non-zero, only the
-    /// PhaseC-HistoryIndexBuild step runs (for [0, smoke_end_height]) and the downstream steps
-    /// are suppressed — the path falls back to traditional Phase C replay once the partial
-    /// HistoryIndexBuild completes. Historically used to validate the builder against a real
-    /// bitcoind before the rest of the pipeline landed; now redundant with running the full
-    /// pipeline on regtest.
     ///
     /// Returns true if an async fast-sync task was launched (caller must NOT fall back immediately
     /// — the async completion handler will trigger fallback as appropriate). Returns false if

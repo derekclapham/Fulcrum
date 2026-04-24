@@ -2430,33 +2430,13 @@ bool Controller::runPhaseCFastPipelineWithPath(const QString &snapshotPath, cons
     }
 
     // Stash per-run state so the async chain below can find snapshotPath etc. without
-    // recomputing it. Reset smokeMode/snapshotHeight; they'll be set below.
+    // recomputing it.
     fastSyncState = FastSyncState{};
     fastSyncState.trigger = trigger;
     fastSyncState.snapshotPath = snapshotPath;
     fastSyncState.snapshotBaseBlockHash = hdr.baseBlockHash;
 
-    // ---- Branch A: operator override via fastsync_smoke_end_height ----
-    // When set > 0, PhaseC-HistoryIndexBuild runs ONLY for [0, smoke_end_height]. PhaseC-UtxoBulkLoad / PhaseC-ValidateAndCommit are
-    // suppressed because the snapshot's UTXO set is at snapshotHeight, not at smoke_end_height,
-    // and loading it would produce an inconsistent DB. This path is for isolated testing of
-    // PhaseC-HistoryIndexBuild itself; on completion we fall back to traditional Phase C.
-    if (const quint32 smokeEndHeight = options->fastsyncSmokeEndHeight; smokeEndHeight > 0u) {
-        fastSyncState.smokeMode = true;
-        fastSyncState.snapshotHeight = smokeEndHeight; // recorded for logging, not authoritative here
-        Log() << "[C-HistoryIndexBuild] smoke-test mode active (fastsync_smoke_end_height="
-              << smokeEndHeight << ") — PhaseC-UtxoBulkLoad + PhaseC-ValidateAndCommit suppressed, will fall back to traditional after PhaseC-HistoryIndexBuild.";
-        // Smoke mode: always synchronous, no auto-dump race to bridge (the operator drives
-        // everything and supplies a path Phase A has already covered). Empty supplemental map.
-        QString startErr;
-        if (!launchFastC3Builder(smokeEndHeight, trigger, {}, &startErr)) {
-            Warning() << "[C-SnapshotAcquisition] " << startErr;
-            return false;
-        }
-        return true;
-    }
-
-    // ---- Branch B: full pipeline — auto-resolve snapshot height via getblockheader RPC ----
+    // Resolve snapshot height via getblockheader RPC, then launch the full pipeline.
     // The snapshot header carries the base block hash in internal byte order. Bitcoind's RPC
     // takes the hash as DISPLAY-order hex (reversed), so we reverse it here before sending.
     QByteArray baseHashDisplay(hdr.baseBlockHash.size(), Qt::Uninitialized);
@@ -2485,7 +2465,6 @@ bool Controller::runPhaseCFastPipelineWithPath(const QString &snapshotPath, cons
             return;
         }
         const quint32 snapshotHeight = quint32(h);
-        fastSyncState.smokeMode = false;
         fastSyncState.snapshotHeight = snapshotHeight;
         Log() << "[C-SnapshotAcquisition] snapshot height resolved to " << snapshotHeight;
 
@@ -3216,17 +3195,7 @@ void Controller::onFastC3Finished(bool ok, const QString &message, const QString
         return;
     }
 
-    // Smoke-test mode: PhaseC-HistoryIndexBuild ran for a partial range. Loading the snapshot's UTXOs at the
-    // full snapshotHeight would produce an inconsistent DB (UTXOs at H vs indexes only up to
-    // smokeEndHeight). Don't try PhaseC-UtxoBulkLoad + PhaseC-ValidateAndCommit; fall back to traditional Phase C which will take
-    // over from wherever PhaseC-HistoryIndexBuild left off.
-    if (fastSyncState.smokeMode) {
-        fallbackToProgressive(QStringLiteral("[C-HistoryIndexBuild] smoke-test range complete; "
-                                             "[C-UtxoBulkLoad] + [C-ValidateAndCommit] suppressed"));
-        return;
-    }
-
-    // Full pipeline: chain PhaseC-UtxoBulkLoad (UTXO bulk-load) synchronously after PhaseC-HistoryIndexBuild. The reader
+    // Chain PhaseC-UtxoBulkLoad synchronously after PhaseC-HistoryIndexBuild. The reader
     // streams from disk; on regtest this is milliseconds, on mainnet 15-30 minutes.
     //
     // Before starting that 5-min+ burn of writes we pre-flight-check that the snapshot base
