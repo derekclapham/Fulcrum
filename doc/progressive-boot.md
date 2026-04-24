@@ -77,6 +77,15 @@ fastsync_auto_dump = true
 fastsync_dump_dir = /shared         # must be RW in both containers
 fastsync_dump_timeout_secs = 7200   # generous for mainnet
 
+# Snapshot tip offset. Anchors the UTXO snapshot N blocks below bitcoind's live tip
+# so tip-level reorgs can't orphan it during the (30–60 min on mainnet) fast-sync
+# window. Strict replay catches up the buffered tail via addBlock() after
+# PHASE_C_READY — which has full reorg-detection machinery. Default 100 blocks
+# ≈ 17 hours of chain depth on mainnet. Verified working on bitcoin-core v30
+# mainnet; soft-falls-back to `dumptxoutset latest` on chains where rollback is
+# refused (e.g., testnet4). Set 0 to anchor at live tip (not recommended).
+fastsync_tip_offset = 100
+
 # Operator-facing monitoring (HTTP JSON; always available, no bind-gate)
 stats = 127.0.0.1:8080
 
@@ -214,6 +223,24 @@ Phase A or Phase B crashes (no `FAST_SYNC_IN_PROGRESS` marker) are
 resumable without wipe: Phase A segments persist; Phase B rebuilds from
 segments; neither invalidates the other.
 
+### Reorg-caused exit (code 42)
+
+A narrower failure mode that looks scary but recovers automatically with auto-restart configured:
+
+If a chain reorg orphans the snapshot base block mid-pipeline and the in-memory reorg-recovery routine can't patch the prefix-sum (e.g., reorg deeper than 100 blocks, or bitcoind's chainstate temporarily rejects rollback), Fulcrum emits a loud operator-facing warning and exits with code **42**:
+
+```
+[C] Phase B's txhash2txnum entries may contain orphan-chain tx hashes that
+strict replay cannot overwrite... Leaving FAST_SYNC_IN_PROGRESS marker set
+and exiting — on next boot the crash-wipe path will auto-rebuild the
+fast-sync pipeline from canonical data. Restart Fulcrum to proceed (if
+docker-compose/systemd auto-restart is enabled, this happens automatically).
+```
+
+Exit 42 is distinct from both a normal exit (0) and a generic failure: it means "please restart me, I can recover cleanly on next boot." Docker-compose `restart: always` / `restart: unless-stopped`, systemd `Restart=on-failure`, or any other supervisor will auto-restart and the crash-wipe path on boot handles the rest. The retry budget from the first crash still applies — a second reorg-caused exit without an intervening successful PHASE_C_READY triggers the manual-wipe fatal error.
+
+**Probability context:** on mainnet, a reorg that both orphans the `fastsync_tip_offset`-anchored snapshot base AND defeats in-memory recovery is empirically very rare (the offset pushes the anchor ~17 hours deep; mainnet's deepest post-2014 reorg is 6 blocks). Testnet4/signet are much more prone.
+
 ---
 
 ## 6. Troubleshooting
@@ -231,6 +258,33 @@ Fulcrum couldn't fire `dumptxoutset`. Common causes:
    volume, or set `fastsync_auto_dump = false` + pre-produce the snapshot
    manually via `bitcoin-cli dumptxoutset /path/on/shared/vol/utxo.dat
    latest` and point `fastsync_snapshot_path` at it.
+
+### Warning: "`dumptxoutset rollback` failed... Falling back to `dumptxoutset latest`"
+
+Example log:
+
+```
+[C-SnapshotAcquisition] `dumptxoutset rollback` failed: "Could not roll
+back to requested height.". Falling back to `dumptxoutset latest` — snapshot
+will be anchored at current tip instead of the requested tip-offset depth.
+Fast-sync will proceed but with the old reorg-race risk at the tip. To fix
+the root cause: check that bitcoind's chainstate is fully synced
+(`getchainstates`), that no blocks are pruned in the offset range, and
+that no recent `invalidateblock` operation left bitcoind in a
+half-validated state. Then set fastsync_tip_offset back to its configured
+value and retry.
+```
+
+**This is a warning, not a failure** — the sync proceeds. The snapshot is just anchored at bitcoind's live tip (what you'd get with `fastsync_tip_offset = 0`) rather than the deeper anchor you configured. Fast-sync completes normally.
+
+**Known causes:**
+
+- **testnet4**: bitcoin-core v30 testnet4 refuses `dumptxoutset rollback` with arbitrary explicit targets, likely due to the chainparams-declared assumeutxo snapshot height. Verified working on bitcoin-core v30 mainnet; testnet4 users should expect this warning on every run.
+- **bitcoind mid-IBD or background-validation**: bitcoind's active chainstate is below the requested rollback target (e.g., running `getchainstates` shows chainstate `blocks < headers`). Wait for bitcoind to catch up and retry.
+- **Pruned node with pruning depth shallower than `fastsync_tip_offset`**: either reduce the offset, or accept the soft-fallback.
+- **Leftover state from a recent `invalidateblock`/`reconsiderblock`**: restart bitcoind to clear transient internal state.
+
+If you can't root-cause it but the soft-fallback's behaviour is acceptable, set `fastsync_tip_offset = 0` explicitly to silence the warning.
 
 ### "FAST_SYNC_IN_PROGRESS marker is still set after 1 auto-wipe retry attempt(s)"
 
