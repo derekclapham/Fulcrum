@@ -2671,13 +2671,51 @@ bool Controller::beginAutoDumpForFastPipeline(const QString &trigger)
     // event-loop tick. We do not need to unwind fastSyncState etc. because we haven't seeded it
     // yet on this path (that's done inside runPhaseCFastPipelineWithPath, which we never reach on
     // the failure branches).
-    auto onDumpError = [this, absPartial, tipOffset](const RPC::Message &resp) {
+    // Shared-pointer indirection so `onDumpError` can retry via `submitDumpTxOutSet` without a
+    // compile-time circular-capture. We pre-create the shared state, both lambdas capture the
+    // shared_ptr by value, and we assign the actual callable to `*submitDumpTxOutSetFn` once all
+    // lambdas have been defined below.
+    auto submitDumpTxOutSetFn = std::make_shared<std::function<void(std::optional<quint32>)>>();
+
+    auto onDumpError = [this, absPartial, tipOffset, submitDumpTxOutSetFn](const RPC::Message &resp) {
+        const QString errMsg = resp.errorMessage();
+        // Soft fallback: if the operator configured a rollback target but bitcoind's active
+        // chainstate can't accommodate it (e.g., chainstate tip below our target because
+        // bitcoind is mid-IBD, pruned past the target, or has internal state from an earlier
+        // invalidateblock not fully cleaned up), retry with "latest" rather than killing
+        // Fulcrum. Log a prominent warning so the operator knows the snapshot isn't anchored
+        // at the safer depth they asked for — but at least fast-sync proceeds.
+        //
+        // bitcoin-core error fingerprints for rollback-specific failures (v25+):
+        //   - "Could not roll back to requested height"      (chainstate / validity mismatch)
+        //   - "Target block height N after current tip M"    (explicit target above active tip)
+        //   - "Unable to find target block"                  (target not in bitcoind's index)
+        //   - "no valid snapshot block ... can be loaded"    (no-target form, no blessed height)
+        const bool isRollbackSpecificFailure =
+            tipOffset > 0 &&
+            (errMsg.contains(QLatin1String("roll back"), Qt::CaseInsensitive)
+             || errMsg.contains(QLatin1String("after current tip"))
+             || errMsg.contains(QLatin1String("target block"), Qt::CaseInsensitive)
+             || errMsg.contains(QLatin1String("snapshot block"), Qt::CaseInsensitive));
+
+        if (isRollbackSpecificFailure && *submitDumpTxOutSetFn) {
+            Warning() << "[C-SnapshotAcquisition] `dumptxoutset rollback` failed: \"" << errMsg
+                      << "\". Falling back to `dumptxoutset latest` — snapshot will be anchored at "
+                      << "current tip instead of the requested tip-offset depth. Fast-sync will "
+                      << "proceed but with the old reorg-race risk at the tip. To fix the root cause: "
+                      << "check that bitcoind's chainstate is fully synced (`getchainstates`), that "
+                      << "no blocks are pruned in the offset range, and that no recent "
+                      << "`invalidateblock` operation left bitcoind in a half-validated state. "
+                      << "Then set fastsync_tip_offset back to its configured value and retry.";
+            (*submitDumpTxOutSetFn)(std::nullopt);
+            return;
+        }
+
         emit downloadingBlocks(false);
         // Release the orchestration interlock before Fatal() schedules qApp->quit(). Fatal's
         // quit runs on the next event-loop tick, and we don't want any state-machine tick in
         // between blocked on a stale flag.
         fastSyncPipelineActive = false;
-        const QString errMsg = resp.errorMessage();
         const QString modeDesc = tipOffset > 0
             ? QStringLiteral("rollback (depth=%1)").arg(tipOffset)
             : QStringLiteral("latest");
@@ -2695,10 +2733,6 @@ bool Controller::beginAutoDumpForFastPipeline(const QString &trigger)
                 << "      with `type` arg and for the [C-HistoryIndexBuild] `getblock verbosity=3` path.\n"
                 << "      Upgrade bitcoind, or set `progressive_boot_mode = strict` for a fully\n"
                 << "      dependency-free block-by-block resync.\n"
-                << "    * For `rollback` mode specifically: bitcoind needs the blocks in its block\n"
-                << "      index to reverse-apply. If you're on a pruned node with pruning depth less\n"
-                << "      than fastsync_tip_offset, set fastsync_tip_offset=0 (or lower than the\n"
-                << "      prune horizon) and accept the reorg-race risk.\n"
                 << "  Refusing to silently fall back to traditional Phase C - that would hide this\n"
                 << "  setup error under a 20-hour sync.";
     };
@@ -2717,11 +2751,12 @@ bool Controller::beginAutoDumpForFastPipeline(const QString &trigger)
                 << "  Phase C.";
     };
 
-    // Helper: submit the actual dumptxoutset RPC. If rollbackHeight has a value we pass
-    // `type="rollback"` + named `rollback=<height>`. Otherwise we use `type="latest"` (the
-    // original behavior).
-    auto submitDumpTxOutSet = [this, absPartial, onDumpResult, onDumpError, onDumpFail, timeoutMs]
-                              (std::optional<quint32> rollbackHeight) {
+    // Populate the shared-state submit function. Both `onDumpError` (for soft-fallback retry
+    // with "latest") and the getblockcount callback (below) invoke this via `*submitDumpTxOutSetFn`.
+    // If rollbackHeight has a value we pass `type="rollback"` + named `rollback=<height>`;
+    // otherwise we use `type="latest"` (the original behavior).
+    *submitDumpTxOutSetFn = [this, absPartial, onDumpResult, onDumpError, onDumpFail, timeoutMs]
+                            (std::optional<quint32> rollbackHeight) {
         QVariantList args;
         if (rollbackHeight.has_value()) {
             // Positional form: dumptxoutset "path" "rollback" {"rollback": N}. See bitcoin-cli
@@ -2738,13 +2773,13 @@ bool Controller::beginAutoDumpForFastPipeline(const QString &trigger)
 
     if (tipOffset == 0) {
         // No tip offset requested — original fast path (anchor at current tip).
-        submitDumpTxOutSet(std::nullopt);
+        (*submitDumpTxOutSetFn)(std::nullopt);
         return true;
     }
 
     // Offset path: query bitcoind's current tip height first, then compute the rollback target
     // and issue the rollback-mode dump. Two-RPC dance but the first RPC is cheap (<10ms).
-    auto onHeightResult = [this, submitDumpTxOutSet, tipOffset](const RPC::Message &resp) {
+    auto onHeightResult = [this, submitDumpTxOutSetFn, tipOffset](const RPC::Message &resp) {
         bool ok = false;
         const auto tipHeight = resp.result().toULongLong(&ok);
         if (!ok) {
@@ -2760,7 +2795,7 @@ bool Controller::beginAutoDumpForFastPipeline(const QString &trigger)
             Warning() << "[C-SnapshotAcquisition] chain tip=" << tipHeight
                       << " is below fastsync_tip_offset=" << tipOffset
                       << ". Falling back to `dumptxoutset latest` (no rollback).";
-            submitDumpTxOutSet(std::nullopt);
+            (*submitDumpTxOutSetFn)(std::nullopt);
             return;
         }
         const quint32 target = quint32(tipHeight - tipOffset);
@@ -2768,7 +2803,7 @@ bool Controller::beginAutoDumpForFastPipeline(const QString &trigger)
               << " (rollback depth=" << tipOffset << " block(s)). Issuing "
               << "`dumptxoutset rollback " << target << "` — bitcoind's chainstate will be "
                  "temporarily rolled back during the dump; RPCs may be slow until it completes.";
-        submitDumpTxOutSet(target);
+        (*submitDumpTxOutSetFn)(target);
     };
     auto onHeightError = [this](const RPC::Message &resp) {
         emit downloadingBlocks(false);
@@ -2804,9 +2839,26 @@ bool Controller::launchFastC3Builder(quint32 endHeight, const QString &trigger,
     // internal default (currently 4). The builder treats this as a parser-side parallelism
     // knob; the writer path remains sequential.
     const unsigned inFlightDepth = options->fastsyncShistWorkers;
+    // Pass the snapshot base block hash (authoritative endHeight hash from
+    // dumptxoutset) to the builder so its pre-flight reorg check verifies the
+    // snapshot base, not Phase A's captured max. Matters with fastsync_tip_offset
+    // where Phase A captures above endHeight and its tip churns independently of
+    // the deeply-anchored snapshot base.
+    //
+    // fastSyncState.snapshotBaseBlockHash is in internal (little-endian) byte order;
+    // the builder compares it against `blockHashByHeight` entries which are in the
+    // big-endian display form produced by Phase A's `BTC::Hash2ByteArrayRev`. Reverse
+    // here so formats match and `QByteArray::toHex()` yields the display hex bitcoin-
+    // core's `getblockheader` accepts directly.
+    QByteArray snapshotBaseHashBE;
+    if (fastSyncState.snapshotBaseBlockHash.size() == 32) {
+        snapshotBaseHashBE.resize(32);
+        for (int i = 0; i < 32; ++i)
+            snapshotBaseHashBE[i] = fastSyncState.snapshotBaseBlockHash[31 - i];
+    }
     fastC3Builder = std::make_unique<FastHistoryIndexBuilder>(
         bitcoindmgr.get(), storage.get(), segmentDir, 0u, endHeight, inFlightDepth,
-        std::move(supplementalNTx), this);
+        std::move(supplementalNTx), std::move(snapshotBaseHashBE), this);
 
     connect(fastC3Builder.get(), &FastHistoryIndexBuilder::progress, this,
             [lastTs = Util::getTimeSecs(), lastTxs = quint64(0), lastHeight = quint32(0)]

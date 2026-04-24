@@ -83,6 +83,15 @@ public:
     ///                       snapshot is anchored at N > M, the Controller pre-fetches
     ///                       `nTx` for heights (M, N] from bitcoind and passes it here. Map
     ///                       entries outside (Phase A maxHeight, endHeight] are ignored.
+    /// @param snapshotBaseHash Authoritative hash at `endHeight` — the snapshot base block
+    ///                       (from `dumptxoutset`'s result). If non-empty, used instead of
+    ///                       Phase A's captured-max hash for the reorg pre-flight check. This
+    ///                       matters when `fastsync_tip_offset > 0`: Phase A captures up to
+    ///                       bitcoind's live tip, but the snapshot and main scan are anchored
+    ///                       below that. Without this parameter the pre-flight would reject
+    ///                       snapshots whose Phase A maxHeight gets tip-reorged even though
+    ///                       the deeply-anchored snapshot base is fine. Pass as raw 32-byte
+    ///                       big-endian display form (same as `blockHashByHeight` entries).
     /// @param parent         QObject parent — typically the Controller.
     FastHistoryIndexBuilder(BitcoinDMgr *bdmgr,
                             Storage *storage,
@@ -91,6 +100,7 @@ public:
                             uint32_t endHeight,
                             unsigned inFlightDepth,
                             std::map<uint32_t, uint32_t> supplementalNTx = {},
+                            QByteArray snapshotBaseHash = {},
                             QObject *parent = nullptr);
     ~FastHistoryIndexBuilder() override;
 
@@ -199,6 +209,9 @@ private:
     const uint32_t endHeight;
     const unsigned inFlightDepth;
     const std::map<uint32_t, uint32_t> supplementalNTx;
+    /// Authoritative hash at endHeight from dumptxoutset (empty if caller didn't provide).
+    /// Takes precedence over psum.maxHeightHash for the pre-flight check.
+    const QByteArray snapshotBaseHashAtEndHeight;
 
     /// (height → txNum0) prefix sum; index is absolute block height.
     std::vector<quint64> txNum0ByHeight;
