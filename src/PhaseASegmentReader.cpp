@@ -46,9 +46,16 @@ constexpr int kFrameHeaderSize = 16;
 //   offset 4:  u64 height
 //   offset 12: u64 sizeBytes
 //   offset 20: u64 estSizeBytes
-//   offset 28: u32 nTx                         ← all we need
-//   offset 32: ... (ignored)
-constexpr int kPayloadPrefixNeeded = 32;
+//   offset 28: u32 nTx
+//   offset 32: u32 nIns
+//   offset 36: u32 nOuts
+//   offset 40: u32 nSH
+//   offset 44: u32 headerLen
+//   offset 48: 32 bytes blockHash          ← captured for reorg-safety pre-flight check
+//   offset 80: ... (ignored)
+constexpr int kPayloadPrefixNeeded = 80;
+constexpr int kBlockHashSize = 32;
+constexpr int kBlockHashOffsetInPrefix = 48;
 
 // Defensive upper bound: the largest legitimate Phase A payload has ~80 fixed bytes +
 // headerLen (typically 80) + nTx × 32 (maximum ~50k txHashes on BTC mainnet). 100 MiB
@@ -225,6 +232,12 @@ bool scanMinimal(const QString &segmentDir,
             const quint64 height         = decU64LE(payloadPrefixBuf + 4);
             // bytes 12..19 = sizeBytes (ignored), 20..27 = estSizeBytes (ignored)
             const quint32 nTx            = decU32LE(payloadPrefixBuf + 28);
+            // bytes 32..47 = nIns/nOuts/nSH/headerLen (ignored).
+            // bytes 48..79 = 32-byte block hash in big-endian display form (the way
+            // Phase A captured it via BTC::Hash2ByteArrayRev). We capture it here so
+            // FAST-C.3 can pre-flight-verify that bitcoind still has this block in the
+            // canonical chain before trusting the prefix-sum. Safe because we already
+            // require 80 payload bytes up front via kPayloadPrefixNeeded.
 
             if (payloadVersion != kPayloadVersion) {
                 if (errorOut) *errorOut = QStringLiteral("segment '%1' at offset %2: unsupported payload version %3")
@@ -248,6 +261,11 @@ bool scanMinimal(const QString &segmentDir,
             BlockMeta meta;
             meta.height = height;
             meta.nTx = nTx;
+            // The 32 bytes starting at `kBlockHashOffsetInPrefix` within the prefix buffer
+            // are the block hash Phase A captured at block-arrival time. We don't validate
+            // content here — the caller is responsible for deciding whether a zero hash is
+            // acceptable (none of Phase A's real-block paths produce one).
+            meta.blockHash = QByteArray(payloadPrefixBuf + kBlockHashOffsetInPrefix, kBlockHashSize);
 
             if (statsOut) {
                 ++statsOut->framesRead;
@@ -304,6 +322,12 @@ bool buildTxNum0PrefixSum(const QString &segmentDir,
     quint32 maxH = 0;
     bool anyFrame = false;
 
+    // Remember the block hash captured at the current-max height. Since Phase A writes
+    // frames in any order within / across segment files, the hash we associate with
+    // `maxH` must be updated whenever we see a frame at a new higher height OR at the
+    // existing `maxH` (last-writer-wins mirrors how `nTxByHeight[h]` is overwritten).
+    QByteArray maxHash;
+
     ScanStats stats;
     const bool ok = scanMinimal(segmentDir,
         [&](const BlockMeta &m) {
@@ -322,7 +346,10 @@ bool buildTxNum0PrefixSum(const QString &segmentDir,
             ++framesSeen;
             totalTx += m.nTx;
             if (h32 < minH) minH = h32;
-            if (h32 > maxH) maxH = h32;
+            if (h32 >= maxH) {
+                maxH = h32;
+                maxHash = m.blockHash;
+            }
             anyFrame = true;
             return true;
         }, &stats, errorOut);
@@ -356,6 +383,7 @@ bool buildTxNum0PrefixSum(const QString &segmentDir,
     out->minHeight = minH;
     out->maxHeight = maxH;
     out->hasGap = hasGap;
+    out->maxHeightHash = std::move(maxHash);
     return true;
 }
 

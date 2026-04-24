@@ -54,13 +54,18 @@
 ///     u32 payloadSize
 ///     u32 payloadCrc     (IEEE CRC32, over payload only — not validated here)
 ///     u32 frameVersion   = 1
-///   Frame payload (payloadSize bytes, little-endian — first 32 bytes needed):
+///   Frame payload (payloadSize bytes, little-endian — first 80 bytes needed):
 ///     u32 payloadVersion = 1
 ///     u64 height
 ///     u64 sizeBytes
 ///     u64 estSizeBytes
-///     u32 nTx            ← THE ONLY FIELD WE WANT
-///     ... (remaining bytes ignored: nIns, nOuts, nSH, headerLen, blockHash, header, txHashes)
+///     u32 nTx
+///     u32 nIns
+///     u32 nOuts
+///     u32 nSH
+///     u32 headerLen
+///     [32 bytes blockHash]  ← also captured for reorg-safety checks
+///     ... (remaining bytes ignored: header, txHashes)
 namespace PhaseASegmentReader {
 
 struct BlockMeta {
@@ -69,6 +74,10 @@ struct BlockMeta {
     quint64 height = 0;
     /// Number of transactions in this block.
     quint32 nTx = 0;
+    /// Block hash (32 bytes, little-endian internal representation — i.e. the raw bytes
+    /// Phase A wrote via `BTC::Hash2ByteArrayRev(cblock.GetHash())`, which yields the
+    /// big-endian display form when read as hex). Empty for short/test frames.
+    QByteArray blockHash;
 };
 
 struct ScanStats {
@@ -123,6 +132,12 @@ struct PrefixSumResult {
     /// [minHeight, maxHeight] was never seen. The caller must decide whether this is
     /// tolerable. FAST-C.3 treats a gap as fatal and falls back to traditional Phase C.
     bool hasGap = false;
+    /// Block hash at `maxHeight` as captured by Phase A (big-endian display form, 32
+    /// bytes). Used by FAST-C.3 to pre-flight-check that bitcoind's canonical chain
+    /// still contains this hash — if it was orphaned by a reorg between Phase A end
+    /// and FAST-C.3 start, the prefix-sum is stale and the builder must abort cleanly
+    /// before writing anything to the DRAs.
+    QByteArray maxHeightHash;
 };
 
 /// Convenience: scan every segment file and build a (height → txNum0) prefix-sum map

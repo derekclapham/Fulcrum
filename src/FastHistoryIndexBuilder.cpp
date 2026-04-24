@@ -143,12 +143,92 @@ bool FastHistoryIndexBuilder::start(QString *errorOut)
     nextWriteHeight = startHeight;
     inFlightCount = 0;
 
-    Log() << "[C-HistoryIndexBuild] main scan starting [" << startHeight << ", " << endHeight
-          << "] with " << inFlightDepth << " in-flight RPC chain(s)";
+    // --- Reorg-safety pre-flight. Phase A's `.paseg` frames record the block hash at
+    // each captured height; if the hash at our maxHeight was orphaned by a chain reorg
+    // between Phase A end and now, the entire `txNum0ByHeight` prefix-sum is stale and
+    // writing even one block from it would corrupt the DRAs. We ask bitcoind via
+    // `getblockheader <maxHashHex>` — if the returned `confirmations` is ≥ 0 the hash
+    // is still in the canonical chain; if -1 it was orphaned. On reorg we emit
+    // `finished(false, ...)` and the Controller falls back to traditional Phase C.
+    //
+    // The check is skipped only when `maxHeightHash` is empty. That happens in unit
+    // tests that write `buildPhaseATestFrame` payloads (12 bytes, no block hash) —
+    // preserving the test harness's ability to run without a real chain to check
+    // against. Real Phase A frames always carry a 32-byte hash.
+    QByteArray maxHashHex;
+    if (psum.maxHeightHash.size() == 32) {
+        // Hash was captured in big-endian display form (Phase A stores via
+        // `BTC::Hash2ByteArrayRev`). bitcoin-core's `getblockheader` accepts that
+        // form directly when passed as a hex string.
+        maxHashHex = psum.maxHeightHash.toHex();
+    } else if (!psum.maxHeightHash.isEmpty()) {
+        Warning() << "[C-HistoryIndexBuild] unexpected maxHeightHash size "
+                  << psum.maxHeightHash.size() << " — skipping reorg pre-flight check";
+    }
 
-    // Fire the initial in-flight batch. pumpFetches() rate-limits to inFlightDepth.
-    pumpFetches();
+    submitReorgCheck(maxHashHex, psum.maxHeight);
     return true;
+}
+
+void FastHistoryIndexBuilder::submitReorgCheck(const QByteArray &maxHashHex, uint32_t maxHeight)
+{
+    if (maxHashHex.isEmpty()) {
+        // Legacy/test path: no hash to verify. Proceed straight to the main scan, which
+        // matches pre-reorg-check behavior for unit tests with test-only frames.
+        Log() << "[C-HistoryIndexBuild] main scan starting [" << startHeight << ", " << endHeight
+              << "] with " << inFlightDepth << " in-flight RPC chain(s)";
+        pumpFetches();
+        return;
+    }
+
+    Log() << "[C-HistoryIndexBuild] reorg pre-flight: verifying Phase A maxHeight=" << maxHeight
+          << " hash " << maxHashHex << " is still in bitcoind's canonical chain ...";
+
+    auto onSuccess = [this, maxHeight, maxHashHex](const RPC::Message &resp) {
+        if (cancelled || done) return;
+        const QVariantMap m = resp.result().toMap();
+        bool ok = false;
+        const auto confirmations = m.value(QStringLiteral("confirmations")).toLongLong(&ok);
+        if (!ok) {
+            finishWithError(QStringLiteral("reorg pre-flight: bitcoind returned unparseable 'confirmations' "
+                                           "on getblockheader(%1); cannot validate Phase A snapshot freshness")
+                                .arg(QString::fromLatin1(maxHashHex)));
+            return;
+        }
+        if (confirmations < 0) {
+            // Hash is known to bitcoind but not in the main chain — classic reorg signature.
+            finishWithError(QStringLiteral("reorg detected: Phase A maxHeight=%1 hash %2 was orphaned "
+                                           "(confirmations=%3). The `.paseg` prefix-sum is stale; "
+                                           "falling back to traditional Phase C replay")
+                                .arg(maxHeight)
+                                .arg(QString::fromLatin1(maxHashHex))
+                                .arg(confirmations));
+            return;
+        }
+        Log() << "[C-HistoryIndexBuild] reorg pre-flight OK (" << confirmations
+              << " confirmations); main scan starting [" << startHeight << ", " << endHeight
+              << "] with " << inFlightDepth << " in-flight RPC chain(s)";
+        pumpFetches();
+    };
+    auto onError = [this, maxHashHex](const RPC::Message &resp) {
+        if (cancelled || done) return;
+        // Errors on getblockheader for a known-captured hash usually mean the hash is not
+        // known to bitcoind at all — either a hard reorg that pruned the orphan, or a
+        // bitcoind swap under us. Either way we can't safely proceed with this snapshot.
+        finishWithError(QStringLiteral("reorg pre-flight: getblockheader(%1) returned error: %2 "
+                                       "— treating as reorg, falling back to traditional Phase C replay")
+                            .arg(QString::fromLatin1(maxHashHex))
+                            .arg(resp.errorMessage()));
+    };
+    auto onFail = [this, maxHashHex](const RPC::Message::Id &, const QString &msg) {
+        if (cancelled || done) return;
+        finishWithError(QStringLiteral("reorg pre-flight: getblockheader(%1) transport failure: %2")
+                            .arg(QString::fromLatin1(maxHashHex))
+                            .arg(msg));
+    };
+    bdmgr->submitRequest(this, IdMixin::newId(), QStringLiteral("getblockheader"),
+                         QVariantList{QString::fromLatin1(maxHashHex), true /* verbose */},
+                         onSuccess, onError, onFail);
 }
 
 void FastHistoryIndexBuilder::pumpFetches()

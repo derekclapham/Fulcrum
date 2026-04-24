@@ -94,11 +94,19 @@ public:
                             QObject *parent = nullptr);
     ~FastHistoryIndexBuilder() override;
 
-    /// Kick off the pipeline. The pre-pass runs synchronously (fast, local-disk),
-    /// then the first `inFlightDepth` getblockhash RPCs are fired. Returns immediately.
-    /// Observe the `progress` and `finished` signals for completion.
-    /// Returns false if the pre-pass failed (bad .paseg files, height range
-    /// inconsistent with prefix-sum map). On false, `*errorOut` is populated.
+    /// Kick off the pipeline. The pre-pass runs synchronously (fast, local-disk), then a
+    /// reorg-safety getblockheader RPC is dispatched against the hash captured at the
+    /// maximum Phase A height. If that block is still in bitcoind's canonical chain, the
+    /// first `inFlightDepth` getblockhash RPCs for the main scan are fired. Otherwise
+    /// (reorg detected) the builder emits `finished(false, "reorg detected ...")` — this
+    /// avoids writing a single DRA byte with stale data, since the whole prefix sum is
+    /// derived from now-orphaned `.paseg` frames.
+    ///
+    /// Returns immediately. Observe the `progress` and `finished` signals for completion.
+    /// Returns false if the pre-pass failed (bad .paseg files, height range inconsistent
+    /// with prefix-sum map). On false, `*errorOut` is populated. The reorg check's
+    /// verdict is delivered asynchronously via the `finished` signal — `start()` itself
+    /// returns true as soon as the check's RPC is in flight.
     bool start(QString *errorOut);
 
 signals:
@@ -121,6 +129,12 @@ signals:
     void finished(bool ok, QString message);
 
 private:
+    /// Fire the `getblockheader <maxHeightHash>` pre-flight check. The result callback either
+    /// kicks off the main scan (on canonical confirmation) or emits `finished(false, ...)`
+    /// (on reorg / RPC error). Safe no-op if `maxHashHex` is empty — skips the check and
+    /// proceeds directly to pumpFetches, which matches legacy behavior for segment dirs
+    /// that lack blockHash data (e.g. unit tests that only write test frames).
+    void submitReorgCheck(const QByteArray &maxHashHex, uint32_t maxHeight);
     /// Ensure in-flight RPC chains are topped up to `inFlightDepth`. Called after every
     /// successful write so completed heights free up a slot for new fetches.
     void pumpFetches();

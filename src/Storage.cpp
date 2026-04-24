@@ -4897,8 +4897,15 @@ bool Storage::applyFastSyncBlock(BlockHeight height,
             return false;
         }
         if (nTxNumsPre != txNum0) {
-            if (errorOut) *errorOut = QStringLiteral("applyFastSyncBlock: txNumsDRA expects next txNum %1, got %2")
-                                          .arg(nTxNumsPre).arg(txNum0);
+            if (errorOut) *errorOut =
+                QStringLiteral("applyFastSyncBlock: txNumsDRA expects next txNum %1, got %2 "
+                               "(this usually indicates a chain reorg between Phase A capture "
+                               "and FAST-C.3 apply — the `.paseg` prefix-sum disagrees with "
+                               "bitcoind's current canonical nTx. FAST-C.3 will fall back to "
+                               "traditional Phase C replay. The reorg-safety pre-flight check "
+                               "at builder start usually catches this earlier; if it didn't, "
+                               "the reorg happened mid-scan)")
+                    .arg(nTxNumsPre).arg(txNum0);
             return false;
         }
 

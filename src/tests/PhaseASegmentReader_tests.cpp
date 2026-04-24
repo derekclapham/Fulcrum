@@ -45,8 +45,11 @@ constexpr quint32 kPayloadVersion = 1u;
 // ---------------------------------------------------------------------------
 
 QByteArray buildPayload(quint64 height, quint32 nTx, quint32 headerLen = 0,
-                        quint32 nIns = 0, quint32 nOuts = 0, quint32 nSH = 0)
+                        quint32 nIns = 0, quint32 nOuts = 0, quint32 nSH = 0,
+                        QByteArray blockHash = QByteArray(32, '\xab'))
 {
+    if (blockHash.size() != 32)
+        throw Exception(QStringLiteral("buildPayload: blockHash must be 32 bytes, got %1").arg(blockHash.size()));
     QByteArray payload;
     QDataStream ds(&payload, QIODevice::WriteOnly);
     ds.setByteOrder(QDataStream::LittleEndian);
@@ -60,7 +63,6 @@ QByteArray buildPayload(quint64 height, quint32 nTx, quint32 headerLen = 0,
     ds << nSH;
     ds << headerLen;
     // 32-byte block hash
-    QByteArray blockHash(32, '\xab');
     ds.writeRawData(blockHash.constData(), blockHash.size());
     // header bytes (zero-padded, size = headerLen)
     if (headerLen > 0) {
@@ -479,6 +481,40 @@ TEST_SUITE(phase_a_segment_reader) {
         TEST_CHECK_EQUAL(result.txNum0ByHeight[0], 0u);
         TEST_CHECK_EQUAL(result.txNum0ByHeight[1], 1u);
         TEST_CHECK_EQUAL(result.txNum0ByHeight[2], 4u);  // 1+3
+    };
+
+    // ==============================================
+    // buildTxNum0PrefixSum: maxHeightHash captured from the highest-height frame,
+    // last-writer-wins when multiple frames share that height (matches nTx semantics)
+    // ==============================================
+    TEST_CASE(prefix_sum_captures_max_height_hash) {
+        QTemporaryDir tdir;
+        TEST_CHECK(tdir.isValid());
+
+        QByteArray hashA(32, '\x01');
+        QByteArray hashB(32, '\x02');
+        QByteArray hashC(32, '\x03');
+        QByteArray hashCAlt(32, '\x04');  // Later-seen frame at height 2; should win.
+
+        // Segment 1 writes height 0, 1, 2.
+        writeSegmentFile(segPath(tdir.path(), 1), {
+            buildFrame(buildPayload(0, 1, 0, 0, 0, 0, hashA)),
+            buildFrame(buildPayload(1, 2, 0, 0, 0, 0, hashB)),
+            buildFrame(buildPayload(2, 3, 0, 0, 0, 0, hashC)),
+        });
+        // Segment 2 overwrites height 2 with a different hash.
+        writeSegmentFile(segPath(tdir.path(), 2), {
+            buildFrame(buildPayload(2, 3, 0, 0, 0, 0, hashCAlt)),
+        });
+
+        PhaseASegmentReader::PrefixSumResult result;
+        QString err;
+        TEST_CHECK(PhaseASegmentReader::buildTxNum0PrefixSum(tdir.path(), &result, &err));
+        TEST_CHECK_EQUAL(result.maxHeight, 2u);
+        TEST_CHECK_EQUAL(result.maxHeightHash.size(), 32);
+        // Last-writer-wins: segment 2's frame at height 2 is visited after segment 1's,
+        // so its hash (hashCAlt) overwrites segment 1's (hashC).
+        TEST_CHECK(result.maxHeightHash == hashCAlt);
     };
 
     // ==============================================
