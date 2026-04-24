@@ -26,13 +26,13 @@
 #include <vector>
 
 /// Parses Bitcoin Core's `getblock <hash> 3` JSON response into a flat structure
-/// suitable for FAST-C.3's main scan (see `enhancements/01-snapshot-fast-sync-spec.md`).
+/// suitable for PhaseC-HistoryIndexBuild's main scan (see `enhancements/01-snapshot-fast-sync-spec.md`).
 ///
 /// Why a dedicated parser: Fulcrum's existing block-ingest pipeline (`BlockProc`) takes
 /// raw-hex blocks via `getblock <hash> 0` and parses them with the vendored Bitcoin
 /// deserializer. That path has no notion of per-input `prevout` scriptPubKey, because
 /// raw blocks don't carry that data — Fulcrum normally resolves prevouts against its
-/// own `utxoset` CF in `addBlock()`. FAST-C.3 bypasses the utxoset lookup by asking
+/// own `utxoset` CF in `addBlock()`. PhaseC-HistoryIndexBuild bypasses the utxoset lookup by asking
 /// bitcoind (v25+) to include prevouts inline via verbosity=3, so we need a parser
 /// that works against the JSON shape, not raw hex.
 ///
@@ -78,7 +78,7 @@
 ///     ]
 ///   }
 ///
-/// The only fields this parser consumes are those needed by FAST-C.3:
+/// The only fields this parser consumes are those needed by PhaseC-HistoryIndexBuild:
 ///   - block header fields (version, previousblockhash, merkleroot, time, bits, nonce)
 ///     for 80-byte header reconstruction
 ///   - per-tx: txid, vout[].n + scriptPubKey.hex, vin[].prevout.scriptPubKey.hex
@@ -129,7 +129,7 @@ struct ParsedTx {
     std::vector<ParsedInput> vin;
 };
 
-/// A parsed block, ready for FAST-C.3's write side to consume.
+/// A parsed block, ready for PhaseC-HistoryIndexBuild's write side to consume.
 struct ParsedBlock {
     /// Block height as reported by bitcoind. Callers should cross-check against the
     /// height they asked for — a mismatch indicates a reorg between `getblockhash`

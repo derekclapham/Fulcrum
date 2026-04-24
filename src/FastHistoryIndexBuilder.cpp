@@ -214,7 +214,7 @@ void FastHistoryIndexBuilder::submitReorgCheck(const QByteArray &maxHashHex, uin
         return;
     }
 
-    Log() << "[C-HistoryIndexBuild] reorg pre-flight: verifying Phase A maxHeight=" << maxHeight
+    Log() << "[C-HistoryIndexBuild] reorg pre-flight: verifying endHeight=" << maxHeight
           << " hash " << maxHashHex << " is still in bitcoind's canonical chain ...";
 
     auto onSuccess = [this, maxHeight, maxHashHex](const RPC::Message &resp) {

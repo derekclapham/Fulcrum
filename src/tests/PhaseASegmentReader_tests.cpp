@@ -517,7 +517,7 @@ TEST_SUITE(phase_a_segment_reader) {
         TEST_CHECK(result.maxHeightHash == hashCAlt);
         // blockHashByHeight must be populated for every observed height, with the
         // same last-writer-wins semantics used for `nTxByHeight` and for
-        // `maxHeightHash`. Needed for FAST-C.3's reorg recovery to search backwards
+        // `maxHeightHash`. Needed for PhaseC-HistoryIndexBuild's reorg recovery to search backwards
         // for the split point.
         TEST_CHECK_EQUAL(result.blockHashByHeight.size(), size_t(3));
         TEST_CHECK(result.blockHashByHeight[0] == hashA);

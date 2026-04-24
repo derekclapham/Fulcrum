@@ -27,12 +27,12 @@
 #include <vector>
 
 /// Minimal reader for Phase A segment files (`segment-NNNNNN.paseg`) that extracts
-/// only the fields FAST-C.3 needs — specifically (height, nTx) per frame — and skips
+/// only the fields PhaseC-HistoryIndexBuild needs — specifically (height, nTx) per frame — and skips
 /// the rest of the per-frame payload without parsing it.
 ///
 /// Why minimal: the snapshot fast-sync pipeline (see enhancements/01-snapshot-fast-sync-spec.md)
 /// needs a (height → txNum0) prefix-sum map to assign monotonic TxNums to blocks
-/// during FAST-C.3's main scan. The only piece of per-block state required for that
+/// during PhaseC-HistoryIndexBuild's main scan. The only piece of per-block state required for that
 /// is `nTx` (block-local transaction count). Reading the full payload (which includes
 /// all txHashes, ~32B each) would multiply the I/O cost ~1000× with no functional
 /// benefit.
@@ -45,7 +45,7 @@
 /// Integrity: this reader does NOT validate the per-frame CRC32. Full CRC validation
 /// requires reading the entire payload (~50–100 KB per block × 900k blocks ≈ 45 GB on
 /// mainnet). Operators who want bit-rot defense should run Phase A's own recovery
-/// path first; by the time FAST-C.3 runs, PHASE_B_READY is set, which is already a
+/// path first; by the time PhaseC-HistoryIndexBuild runs, PHASE_B_READY is set, which is already a
 /// strong signal that the segment files parsed cleanly at that earlier point.
 ///
 /// Frame format (from src/Controller.cpp, ~line 354 and 392):
@@ -130,18 +130,18 @@ struct PrefixSumResult {
     quint32 maxHeight = 0;
     /// Set to true if the scan observed a height gap — i.e. some block in
     /// [minHeight, maxHeight] was never seen. The caller must decide whether this is
-    /// tolerable. FAST-C.3 treats a gap as fatal and falls back to traditional Phase C.
+    /// tolerable. PhaseC-HistoryIndexBuild treats a gap as fatal and falls back to traditional Phase C.
     bool hasGap = false;
     /// Block hash at `maxHeight` as captured by Phase A (big-endian display form, 32
-    /// bytes). Used by FAST-C.3 to pre-flight-check that bitcoind's canonical chain
+    /// bytes). Used by PhaseC-HistoryIndexBuild to pre-flight-check that bitcoind's canonical chain
     /// still contains this hash — if it was orphaned by a reorg between Phase A end
-    /// and FAST-C.3 start, the prefix-sum is stale and the builder must abort cleanly
+    /// and PhaseC-HistoryIndexBuild start, the prefix-sum is stale and the builder must abort cleanly
     /// before writing anything to the DRAs.
     QByteArray maxHeightHash;
     /// Per-height block hash table (size `maxHeight + 1` on success, or empty on
     /// failure). Each entry is a 32-byte big-endian display-form hash — same form as
     /// `maxHeightHash`. Heights where no frame was ever seen (gaps) have empty
-    /// QByteArrays; callers must skip those. Used by FAST-C.3's reorg-recovery to
+    /// QByteArrays; callers must skip those. Used by PhaseC-HistoryIndexBuild's reorg-recovery to
     /// binary-search backwards for the split point between the captured `.paseg`
     /// chain and bitcoind's current canonical chain.
     ///

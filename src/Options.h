@@ -391,13 +391,17 @@ public:
     unsigned fastsyncShistWorkers = defaultFastsyncShistWorkers;
 
     // config: fastsync_smoke_end_height
-    // EXPERIMENTAL / debug: when > 0, Progressive boot mode will run FAST-C.3 (history-index
-    // build) for heights [0, fastsync_smoke_end_height] against bitcoind's `getblock v=3` RPC, then
-    // stop and fall back to traditional Phase C replay for everything else. Lets operators smoke-
-    // test the FAST-C.3 orchestrator against a real bitcoind without needing FAST-C.2/5/6 to be
-    // implemented. Default 0 = feature disabled.
+    // EXPERIMENTAL / debug: when > 0, Progressive boot mode will run PhaseC-HistoryIndexBuild
+    // for heights [0, fastsync_smoke_end_height] against bitcoind's `getblock v=3` RPC, then
+    // stop and fall back to traditional Phase C replay for everything else. Lets operators
+    // smoke-test the HistoryIndexBuild orchestrator against a real bitcoind without running
+    // the downstream PhaseC-UtxoBulkLoad + PhaseC-TipCatchup + PhaseC-ValidateAndCommit steps.
+    // Default 0 = feature disabled.
     //
-    // This option will be removed once FAST-C.2/5/6 land and the full pipeline is operator-ready.
+    // TODO(pre-release): this knob was added before the rest of the Phase C snapshot fast-sync
+    // pipeline landed. Now that UtxoBulkLoad / TipCatchup / ValidateAndCommit are all
+    // implemented, the smoke-end-height escape hatch is redundant with running the full
+    // pipeline on regtest. Candidate for removal before the upstream PR.
     quint32 fastsyncSmokeEndHeight = 0;
 
     // config: fastsync_auto_dump
@@ -444,12 +448,12 @@ public:
     // config: fastsync_tip_offset
     // How many blocks BELOW bitcoind's current tip to anchor the UTXO snapshot (via
     // `dumptxoutset rollback`). When > 0, the rest of the pipeline (Phase A capture, Phase B,
-    // FAST-C.3) targets this anchor instead of the live tip. After PHASE_C_READY the state
+    // PhaseC-HistoryIndexBuild) targets this anchor instead of the live tip. After PHASE_C_READY the state
     // machine's regular tip catch-up replays the last N blocks via `addBlock()` — which has
     // full reorg-detection machinery built in.
     //
     // Rationale: anchoring at the live tip leaves fast-sync vulnerable to chain reorgs that
-    // orphan the snapshot base during the Phase B + FAST-C.3 window (30–60 min on mainnet).
+    // orphan the snapshot base during the Phase B + PhaseC-HistoryIndexBuild window (30–60 min on mainnet).
     // Anchoring N blocks deep pushes the anchor into the deeply-confirmed zone where reorgs
     // are essentially nonexistent on Bitcoin mainnet (post-2014, deepest reorg was 6 blocks).
     // Strict replay of the buffer tail after PHASE_C_READY is ~5–30 min on mainnet, seconds
@@ -485,7 +489,7 @@ public:
     // corresponding phase marker is set:
     //   - After PHASE_B_READY: deletes `phase_b_runs/` and `phase_b_merged/` (bulk-ingest has
     //     already consumed these; nothing else reads them).
-    //   - After PHASE_C_READY: deletes `phase_a_segments/` (FAST-C.3's pre-pass has already
+    //   - After PHASE_C_READY: deletes `phase_a_segments/` (PhaseC-HistoryIndexBuild's pre-pass has already
     //     consumed these; Phase A/B would be re-run from scratch on crash-recovery wipe
     //     anyway, so preserving them buys nothing).
     // These files can be tens-of-GB on mainnet, so cleanup is on by default.
@@ -501,7 +505,7 @@ public:
     // config: keep_fastsync_snapshot
     // When false (default), Fulcrum deletes the fast-sync snapshot file (`utxo.dat` under
     // `fastsync_dump_dir`) once PHASE_C_READY is set. The snapshot is only an input to
-    // FAST-C.2's bulk UTXO load; once that's committed atomically with PHASE_C_READY, the
+    // PhaseC-UtxoBulkLoad's bulk UTXO load; once that's committed atomically with PHASE_C_READY, the
     // file is no longer consumed by anything. A stale utxo.dat lying around would also
     // collide with any future auto-dump's stale-file cleanup check.
     //

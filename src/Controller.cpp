@@ -685,7 +685,7 @@ Controller::~Controller() { DebugM(__func__); cleanup(); }
 // manifests, partial dump files) — see `performFastSyncCrashWipe` for the exact list.
 //
 // Intentionally full-wipe, not surgical-partial. Phase A segments and headers DRA are shared
-// writers with FAST-C.3; one off-by-one truncation turns "retry" into "silent corruption",
+// writers with PhaseC-HistoryIndexBuild; one off-by-one truncation turns "retry" into "silent corruption",
 // which is worse than re-doing Phase A.
 
 QString Controller::fastSyncRetrySidecarPath() const
@@ -793,8 +793,8 @@ bool Controller::performFastSyncCrashWipe()
 //   - AFTER PHASE_B_READY: phase_b_runs/, phase_b_merged/, + Phase B run/merge manifests.
 //     Bulk-ingest has already consumed these. Preserving them buys nothing for either
 //     correctness or recovery (crash recovery full-wipes everything anyway).
-//   - AFTER PHASE_C_READY: phase_a_segments/, utxo.dat. FAST-C.3's pre-pass needed segments
-//     during Phase C; utxo.dat was consumed by FAST-C.2's bulk UTXO load.
+//   - AFTER PHASE_C_READY: phase_a_segments/, utxo.dat. PhaseC-HistoryIndexBuild's pre-pass needed segments
+//     during Phase C; utxo.dat was consumed by PhaseC-UtxoBulkLoad's bulk UTXO load.
 //
 // Both helpers are idempotent and log-only on per-file failure (don't throw / abort the run).
 
@@ -2206,7 +2206,7 @@ bool Controller::runPhaseBProgressivePipeline(const QString &trigger, const bool
                           segFileCount, segTotalBytes, segMaxMtimeUtc, true);
     // Clean up Phase B build artifacts now that the manifest reflects PHASE_B_READY. Runs /
     // merged / their manifests are only consumed by bulk-ingest, which is done. Segments stay
-    // (FAST-C.3's pre-pass still needs them); they're cleaned after PHASE_C_READY.
+    // (PhaseC-HistoryIndexBuild's pre-pass still needs them); they're cleaned after PHASE_C_READY.
     if (justSetPhaseBReady) {
         cleanupAfterPhaseBReady();
     }
@@ -2280,7 +2280,8 @@ bool Controller::runPhaseCFastPipeline(const QString &trigger)
     // Snapshot-based fast-sync entrypoint. See enhancements/01-snapshot-fast-sync-spec.md for the
     // full design. This function is intentionally a slim orchestrator; the heavy lifting lives in
     // Storage::bulkLoadUtxosFromSnapshot (UTXO bulk load) and helpers to be introduced for the
-    // history-index build (FAST-C.3) and parallel shist build (FAST-C.4).
+    // history-index build (PhaseC-HistoryIndexBuild). (An originally-planned parallel shist-drain
+    // sub-step was eliminated: shist is written directly by HistoryIndexBuild's workers now.)
     //
     // Return value:
     //   true  — fast-sync pipeline successfully started or completed.
@@ -2306,7 +2307,7 @@ bool Controller::runPhaseCFastPipeline(const QString &trigger)
     // already run, and neither of the below invariants should fire. We keep the checks as a
     // defense-in-depth guard — if they DO fire, it means a non-startup code path somehow left
     // canonical DRAs non-empty or the marker set, and we must abort this attempt before
-    // FAST-C.3's appendHeader path corrupts the state further.
+    // PhaseC-HistoryIndexBuild's appendHeader path corrupts the state further.
     const auto abortWithGuidance = [](const QString &reason) {
         Error() << "[C-SnapshotAcquisition] " << reason
                 << " The DB is in a half-synced state that the startup crash-recovery did not "
@@ -2352,8 +2353,8 @@ bool Controller::runPhaseCFastPipeline(const QString &trigger)
     //
     //   3. Neither — nothing to do; fall back to traditional Phase C.
     //
-    // See enhancements/01-snapshot-fast-sync-spec.md §FAST-C.1 and the "Auto RPC trigger" open item
-    // for the design rationale behind branch 2.
+    // See enhancements/01-snapshot-fast-sync-spec.md (§"Phase C snapshot fast-sync pipeline" +
+    // the "Auto RPC trigger" open item) for the design rationale behind branch 2.
     if (!options->fastsyncSnapshotPath.isEmpty()) {
         if (!runPhaseCFastPipelineWithPath(options->fastsyncSnapshotPath, trigger)) {
             // Sync failure — release interlock so caller's fallback to traditional Phase C
@@ -2436,15 +2437,15 @@ bool Controller::runPhaseCFastPipelineWithPath(const QString &snapshotPath, cons
     fastSyncState.snapshotBaseBlockHash = hdr.baseBlockHash;
 
     // ---- Branch A: operator override via fastsync_smoke_end_height ----
-    // When set > 0, FAST-C.3 runs ONLY for [0, smoke_end_height]. FAST-C.2 / FAST-C.6 are
+    // When set > 0, PhaseC-HistoryIndexBuild runs ONLY for [0, smoke_end_height]. PhaseC-UtxoBulkLoad / PhaseC-ValidateAndCommit are
     // suppressed because the snapshot's UTXO set is at snapshotHeight, not at smoke_end_height,
     // and loading it would produce an inconsistent DB. This path is for isolated testing of
-    // FAST-C.3 itself; on completion we fall back to traditional Phase C.
+    // PhaseC-HistoryIndexBuild itself; on completion we fall back to traditional Phase C.
     if (const quint32 smokeEndHeight = options->fastsyncSmokeEndHeight; smokeEndHeight > 0u) {
         fastSyncState.smokeMode = true;
         fastSyncState.snapshotHeight = smokeEndHeight; // recorded for logging, not authoritative here
         Log() << "[C-HistoryIndexBuild] smoke-test mode active (fastsync_smoke_end_height="
-              << smokeEndHeight << ") — FAST-C.2/6 suppressed, will fall back to traditional after FAST-C.3.";
+              << smokeEndHeight << ") — PhaseC-UtxoBulkLoad + PhaseC-ValidateAndCommit suppressed, will fall back to traditional after PhaseC-HistoryIndexBuild.";
         // Smoke mode: always synchronous, no auto-dump race to bridge (the operator drives
         // everything and supplies a path Phase A has already covered). Empty supplemental map.
         QString startErr;
@@ -2490,14 +2491,14 @@ bool Controller::runPhaseCFastPipelineWithPath(const QString &snapshotPath, cons
 
         // Stage 2 auto-dump race: Phase A finished at some height M before the dumptxoutset RPC
         // completed, and bitcoind may have advanced during the dump so snapshotHeight > M. If so,
-        // the FAST-C.3 pre-pass won't find nTx for heights (M, snapshotHeight] in `.paseg`, and
+        // the PhaseC-HistoryIndexBuild pre-pass won't find nTx for heights (M, snapshotHeight] in `.paseg`, and
         // it would refuse to start. Pre-fetch the missing nTx via getblockhash+getblock RPCs and
         // pass the map into the builder so the pre-pass can stitch over the gap.
         const auto phaseAEndOpt = phaseAManifestCheckpointHeight();
         const quint32 phaseAEnd = phaseAEndOpt.has_value() ? quint32(*phaseAEndOpt) : 0u;
         if (!phaseAEndOpt.has_value()) {
             Warning() << "[C-SnapshotAcquisition] Phase A manifest has no checkpoint height; "
-                         "proceeding without gap-fill supplement (FAST-C.3 will fail if a gap exists).";
+                         "proceeding without gap-fill supplement (PhaseC-HistoryIndexBuild will fail if a gap exists).";
         }
 
         auto launchWithSupplement = [this, snapshotHeight, trigger, fallbackToProgressive]
@@ -2519,7 +2520,7 @@ bool Controller::runPhaseCFastPipelineWithPath(const QString &snapshotPath, cons
             Log() << "[C-SnapshotAcquisition] pre-pass gap detected — Phase A covers [0, " << phaseAEnd
                   << "], snapshot at " << snapshotHeight << ". Fetching nTx for "
                   << (gapEnd - gapStart + 1u) << " block(s) (" << gapStart << ".." << gapEnd
-                  << ") from bitcoind before launching FAST-C.3.";
+                  << ") from bitcoind before launching PhaseC-HistoryIndexBuild.";
             fetchNTxGapFromBitcoind(gapStart, gapEnd, launchWithSupplement,
                 [fallbackToProgressive](const QString &err) {
                     fallbackToProgressive(QStringLiteral("pre-pass gap-fill failed: %1").arg(err));
@@ -2549,9 +2550,10 @@ bool Controller::runPhaseCFastPipelineWithPath(const QString &snapshotPath, cons
 
 bool Controller::beginAutoDumpForFastPipeline(const QString &trigger)
 {
-    // Contract for this path (see enhancements/01-snapshot-fast-sync-spec.md §FAST-C.1 "Auto RPC
-    // trigger"): Fulcrum orchestrates `dumptxoutset` itself so operators get "install Fulcrum, it
-    // works" behaviour without pre-staging a snapshot file.
+    // Contract for this path (see enhancements/01-snapshot-fast-sync-spec.md §"Phase C snapshot
+    // fast-sync pipeline" + "Auto RPC trigger" open item): Fulcrum orchestrates `dumptxoutset`
+    // itself so operators get "install Fulcrum, it works" behaviour without pre-staging a
+    // snapshot file.
     //
     // Precondition: bitcoind must be able to write the chosen path on its OWN filesystem. In
     // co-located deployments (same host, or a shared docker volume) this is implicit. In cross-
@@ -2561,7 +2563,7 @@ bool Controller::beginAutoDumpForFastPipeline(const QString &trigger)
     // pre-arrange a snapshot manually.
     //
     // Version gate: `dumptxoutset` with a `type` arg ("latest"/"rollback"/"<hash>") landed in
-    // Bitcoin Core v25. FAST-C.3's Option δ (`getblock verbosity=3`) already needs v25+, so this
+    // Bitcoin Core v25. PhaseC-HistoryIndexBuild's Option δ (`getblock verbosity=3`) already needs v25+, so this
     // path's floor matches the rest of Progressive mode and we don't introduce a new requirement.
     // If bitcoind is older, the RPC returns an "Unknown named parameter" or "No such mempool or
     // blockchain transaction" style error and we fail loud.
@@ -2927,7 +2929,7 @@ bool Controller::launchFastC3Builder(quint32 endHeight, const QString &trigger,
     }
 
     // Builder is running. Stamp the FAST_SYNC_IN_PROGRESS marker NOW — once we hit this line,
-    // the next writer batch could land at any moment. If Fulcrum crashes before FAST-C.6 commits,
+    // the next writer batch could land at any moment. If Fulcrum crashes before PhaseC-ValidateAndCommit commits,
     // the marker remains set and the next boot's precondition in runPhaseCFastPipeline forces
     // the operator to wipe before retrying. This is the only guardrail against silently
     // combining partial fast-sync writes with a subsequent fresh attempt.
@@ -3061,14 +3063,14 @@ bool Controller::runFastC2UtxoBulkLoad(QString *errorOut)
         return false;
     }
 
-    // Resolver closure — FAST-C.3 has (by design) written every tx hash covered by the snapshot
+    // Resolver closure — PhaseC-HistoryIndexBuild has (by design) written every tx hash covered by the snapshot
     // height range into txhash2txnum, so every snapshot entry's txHash should resolve. Any miss
     // is fatal: either the snapshot contains a tx we didn't index (inconsistent state) or the
     // snapshot was produced from a chain state we don't have.
     auto resolver = [this](const QByteArray &txHash, QString *missingErr) -> std::optional<TxNum> {
         const auto optTxNum = storage->resolveTxNum(txHash);
         if (!optTxNum.has_value() && missingErr)
-            *missingErr = QStringLiteral("txHash %1 not present in txhash2txnum after FAST-C.3")
+            *missingErr = QStringLiteral("txHash %1 not present in txhash2txnum after PhaseC-HistoryIndexBuild")
                               .arg(QString(txHash.toHex()));
         return optTxNum;
     };
@@ -3152,7 +3154,7 @@ void Controller::onFastC3Finished(bool ok, const QString &message, const QString
         AGAIN();
     };
 
-    // Some FAST-C.3 failures indicate Phase B's `txhash2txnum` entries are potentially
+    // Some PhaseC-HistoryIndexBuild failures indicate Phase B's `txhash2txnum` entries are potentially
     // stale — specifically, any reorg-caused failure (pre-flight, tip-catch-up recovery
     // exhausted, or mid-scan `applyFastSyncBlock` guard fire). In those cases Phase B
     // ingested tx hashes from `.paseg` frames that captured an orphan-chain view, and
@@ -3163,7 +3165,7 @@ void Controller::onFastC3Finished(bool ok, const QString &message, const QString
     // data is not corrupted, but the DB is permanently bloated and query efficiency
     // suffers for affected addresses.
     //
-    // Correct fix: treat reorg-caused FAST-C.3 failure as equivalent to a hard crash.
+    // Correct fix: treat reorg-caused PhaseC-HistoryIndexBuild failure as equivalent to a hard crash.
     // Leave the `FAST_SYNC_IN_PROGRESS` marker set (it was stamped at launchFastC3Builder
     // and is NOT cleared by fallbackToProgressive), emit an operator-friendly message,
     // and exit the process. The next boot detects the marker via performFastSyncCrashWipe,
@@ -3214,22 +3216,22 @@ void Controller::onFastC3Finished(bool ok, const QString &message, const QString
         return;
     }
 
-    // Smoke-test mode: FAST-C.3 ran for a partial range. Loading the snapshot's UTXOs at the
+    // Smoke-test mode: PhaseC-HistoryIndexBuild ran for a partial range. Loading the snapshot's UTXOs at the
     // full snapshotHeight would produce an inconsistent DB (UTXOs at H vs indexes only up to
-    // smokeEndHeight). Don't try FAST-C.2/6; fall back to traditional Phase C which will take
-    // over from wherever FAST-C.3 left off.
+    // smokeEndHeight). Don't try PhaseC-UtxoBulkLoad + PhaseC-ValidateAndCommit; fall back to traditional Phase C which will take
+    // over from wherever PhaseC-HistoryIndexBuild left off.
     if (fastSyncState.smokeMode) {
         fallbackToProgressive(QStringLiteral("[C-HistoryIndexBuild] smoke-test range complete; "
                                              "[C-UtxoBulkLoad] + [C-ValidateAndCommit] suppressed"));
         return;
     }
 
-    // Full pipeline: chain FAST-C.2 (UTXO bulk-load) synchronously after FAST-C.3. The reader
+    // Full pipeline: chain PhaseC-UtxoBulkLoad (UTXO bulk-load) synchronously after PhaseC-HistoryIndexBuild. The reader
     // streams from disk; on regtest this is milliseconds, on mainnet 15-30 minutes.
     //
     // Before starting that 5-min+ burn of writes we pre-flight-check that the snapshot base
     // block is still in bitcoind's canonical chain. If it was orphaned by a reorg during
-    // FAST-C.3's main scan (the common cause of "unresolved txNum for txhash ... not present
+    // PhaseC-HistoryIndexBuild's main scan (the common cause of "unresolved txNum for txhash ... not present
     // in txhash2txnum" failures from UtxoBulkLoad), we abort cleanly and let the restart
     // crash-wipe path auto-rebuild. This saves the UtxoBulkLoad time and avoids the ghost-
     // entry risk that strict-replay fallback wouldn't clean up.
@@ -3248,13 +3250,13 @@ void Controller::onFastC3Finished(bool ok, const QString &message, const QString
         QString err;
         if (!runFastC2UtxoBulkLoad(&err)) {
             // Almost always a reorg-during-main-scan symptom: the snapshot references tx hashes
-            // that FAST-C.3's `insertForBlock` overwrote with different canonical hashes before
+            // that PhaseC-HistoryIndexBuild's `insertForBlock` overwrote with different canonical hashes before
             // the chain was verified stable. Route through the crash-wipe escape hatch — strict-
             // replay fallback would leave Phase B's orphan-chain entries stranded and the DB in
             // an inconsistent state that the operator can't easily detect.
             abortAndExitForCrashWipe(QStringLiteral("[C-UtxoBulkLoad] failed: %1 "
                                                     "(this typically indicates a chain reorg during "
-                                                    "the FAST-C.3 main scan — the snapshot references "
+                                                    "the PhaseC-HistoryIndexBuild main scan — the snapshot references "
                                                     "tx hashes that are no longer in txhash2txnum)")
                                          .arg(err));
             return;
@@ -3286,8 +3288,8 @@ void Controller::onFastC3Finished(bool ok, const QString &message, const QString
             // committed state that strict replay wouldn't unwind.
             abortAndExitForCrashWipe(QStringLiteral("[C-ValidateAndCommit] post-check: snapshot base "
                                                     "block was orphaned during UtxoBulkLoad window "
-                                                    "(confirmations=%1). The FAST-C.3 indexes and "
-                                                    "FAST-C.2 utxoset reflect a dead chain")
+                                                    "(confirmations=%1). The PhaseC-HistoryIndexBuild indexes and "
+                                                    "PhaseC-UtxoBulkLoad utxoset reflect a dead chain")
                                          .arg(confirmations));
             return;
         }
@@ -3360,7 +3362,7 @@ void Controller::onFastC3Finished(bool ok, const QString &message, const QString
         }
         if (confirmations < 0) {
             abortAndExitForCrashWipe(QStringLiteral("[C-UtxoBulkLoad] pre-flight: snapshot base block %1 "
-                                                    "was orphaned during FAST-C.3 main scan "
+                                                    "was orphaned during PhaseC-HistoryIndexBuild main scan "
                                                     "(confirmations=%2) — UtxoBulkLoad would fail with "
                                                     "\"unresolved txNum\" errors")
                                          .arg(baseHashHex).arg(confirmations));
@@ -5988,13 +5990,13 @@ void Controller::process(bool beSilentIfUpToDate)
 
         // Fast-sync orchestration interlock: the state machine MUST NOT spawn block-download tasks
         // while any fast-sync orchestration is active — traditional addBlock() via on_putBlock()
-        // would race against FAST-C.3's writer on the shared DRA-backed CFs (headers, txnum2txhash)
+        // would race against PhaseC-HistoryIndexBuild's writer on the shared DRA-backed CFs (headers, txnum2txhash)
         // and either trigger "TxNum file and internal txNumNext counter disagree" FATALs or (worse)
-        // silently leave the DRA non-empty before FAST-C.3 even starts, causing the pre-pass's
+        // silently leave the DRA non-empty before PhaseC-HistoryIndexBuild even starts, causing the pre-pass's
         // `applyFastSyncBlock(0)` to find non-zero writer state and abort.
         //
         // Two flags gate this:
-        //   - `fastC3Builder` — live only while the FAST-C.3 builder itself is running.
+        //   - `fastC3Builder` — live only while the PhaseC-HistoryIndexBuild builder itself is running.
         //   - `fastSyncPipelineActive` — covers the broader orchestration window: dispatcher entry
         //     through final terminal outcome (success commit, fallback, or fatal exit). In Stage 2
         //     the auto-dump RPC can take 30 seconds to 45 minutes with fastC3Builder still null;

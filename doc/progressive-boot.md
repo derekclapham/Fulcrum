@@ -106,12 +106,12 @@ datadir:
 
 | Path                                   | Producer       | Consumer                              | Cleanup boundary |
 |----------------------------------------|----------------|---------------------------------------|------------------|
-| `phase_a_segments/`                    | Phase A        | Phase B run-gen + FAST-C.3 pre-pass   | PHASE_C_READY    |
+| `phase_a_segments/`                    | Phase A        | Phase B run-gen + PhaseC-HistoryIndexBuild pre-pass | PHASE_C_READY |
 | `phase_b_runs/`                        | Phase B        | Phase B shard-merge                   | PHASE_B_READY    |
 | `phase_b_merged/`                      | Phase B        | Phase B bulk-ingest                   | PHASE_B_READY    |
 | `phase_b_run_manifest.json`            | Phase B        | Phase B                               | PHASE_B_READY    |
 | `phase_b_merge_manifest.json`          | Phase B        | Phase B                               | PHASE_B_READY    |
-| `{fastsync_dump_dir}/utxo.dat`         | dumptxoutset   | FAST-C.2 (UTXO bulk-load)             | PHASE_C_READY    |
+| `{fastsync_dump_dir}/utxo.dat`         | dumptxoutset   | PhaseC-UtxoBulkLoad                   | PHASE_C_READY    |
 
 On mainnet these can total tens of GiB. Fulcrum **deletes them by default** once each
 phase marker is set. Two config options let operators preserve them:

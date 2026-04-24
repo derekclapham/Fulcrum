@@ -235,7 +235,7 @@ bool scanMinimal(const QString &segmentDir,
             // bytes 32..47 = nIns/nOuts/nSH/headerLen (ignored).
             // bytes 48..79 = 32-byte block hash in big-endian display form (the way
             // Phase A captured it via BTC::Hash2ByteArrayRev). We capture it here so
-            // FAST-C.3 can pre-flight-verify that bitcoind still has this block in the
+            // PhaseC-HistoryIndexBuild can pre-flight-verify that bitcoind still has this block in the
             // canonical chain before trusting the prefix-sum. Safe because we already
             // require 80 payload bytes up front via kPayloadPrefixNeeded.
 

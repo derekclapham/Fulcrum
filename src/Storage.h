@@ -477,7 +477,7 @@ public:
     ///   - The reader must have already had `readHeader()` called successfully.
     ///   - `resolveTxNum` must return valid TxNums for every txHash present in the snapshot.
     ///     Typically the txhash2txnum CF has been populated (directly or via a helper in-memory
-    ///     map) as part of FAST-C.3 before this method is called. See the spec for orchestration.
+    ///     map) as part of PhaseC-HistoryIndexBuild before this method is called. See the spec for orchestration.
     ///
     /// Guarantees:
     ///   - Writes are performed with `disableWAL=true` for throughput; crash recovery during this
@@ -502,7 +502,7 @@ public:
     /// Apply a single parsed block (as produced by BlockScanner from a `getblock v=3` response)
     /// to a WriteBatch, populating the CFs that traditional addBlock() would populate for the
     /// non-utxoset pieces: `headers`, `blkinfo`, `txhash2txnum`, `txnum2txhash`, plus `shist`
-    /// merge-ops. Used by FAST-C.3 of the snapshot-fast-sync pipeline to replay the full
+    /// merge-ops. Used by PhaseC-HistoryIndexBuild of the snapshot-fast-sync pipeline to replay the full
     /// history-index state from bitcoind's verbosity=3 block responses, bypassing the utxoset
     /// lookups that dominate traditional Phase C.
     ///
@@ -524,7 +524,7 @@ public:
     ///     enqueued to `batch` — it's the caller's responsibility to discard the batch.
     ///
     /// Thread safety: the method takes `blocksLock` exclusively for the duration; callers
-    /// should not hold it. Typically invoked from a single FAST-C.3 writer thread.
+    /// should not hold it. Typically invoked from a single PhaseC-HistoryIndexBuild writer thread.
     bool applyFastSyncBlock(BlockHeight height,
                             TxNum txNum0,
                             const ::BlockScanner::ParsedBlock &parsed,
@@ -539,7 +539,7 @@ public:
     /// method — the caller should `batch.Clear()` on success before reusing it.
     bool commitFastSyncBatch(rocksdb::WriteBatch &batch, QString *errorOut);
 
-    /// Switch the hot CFs that FAST-C.3 + FAST-C.2 write into a write-heavy tuning profile:
+    /// Switch the hot CFs that PhaseC-HistoryIndexBuild + PhaseC-UtxoBulkLoad write into a write-heavy tuning profile:
     ///   - write_buffer_size      bumped to 256 MiB per CF (was ~64 MiB default)
     ///   - max_write_buffer_number bumped to 6 (more parallel memtable flushes)
     ///   - level0_slowdown_writes_trigger bumped to 40 (from default ~20)
@@ -547,7 +547,7 @@ public:
     ///   - disable_auto_compactions       true (compactions run only at end)
     ///
     /// All options are RocksDB-mutable via SetOptions at runtime, no DB reopen required.
-    /// Called once at the start of FAST-C.3 (`launchFastC3Builder` success path); paired
+    /// Called once at the start of PhaseC-HistoryIndexBuild (`launchFastC3Builder` success path); paired
     /// with `disableFastSyncWriteMode` which restores defaults AND triggers a catch-up
     /// compaction on every affected CF before the commit window.
     ///
@@ -562,7 +562,7 @@ public:
     bool disableFastSyncWriteMode(QString *errorOut);
 
     /// Reload the in-memory caches (`blkInfos`, `blkInfosByTxNum`, `txNumNext`) from disk after
-    /// FAST-C.3 has finished writing all per-block CF data. Call exactly once at the end of the
+    /// PhaseC-HistoryIndexBuild has finished writing all per-block CF data. Call exactly once at the end of the
     /// fast-sync pipeline, before publishing any state that reads those caches.
     ///
     /// Performs consistency validation:
@@ -575,12 +575,12 @@ public:
     /// Resolve a transaction hash to its assigned TxNum using the canonical `txhash2txnum` CF.
     /// Returns nullopt if the hash is not in the index. Thread-safe.
     ///
-    /// Used by FAST-C.2's bulk loader as the `TxNumResolver` callback — after FAST-C.3 has
+    /// Used by PhaseC-UtxoBulkLoad's bulk loader as the `TxNumResolver` callback — after PhaseC-HistoryIndexBuild has
     /// populated txhash2txnum for every tx in the indexed range, every snapshot entry's txHash
     /// should resolve via this call.
     std::optional<TxNum> resolveTxNum(const QByteArray &txHash) const;
 
-    /// FAST-C.6 atomic commit: flip `PHASE_C_READY` in the meta CF AND `DeleteRange` the
+    /// PhaseC-ValidateAndCommit atomic commit: flip `PHASE_C_READY` in the meta CF AND `DeleteRange` the
     /// `phase_b_txh:*` temp index that Phase B populated and fast-sync no longer needs, AND
     /// clear the `FAST_SYNC_IN_PROGRESS` marker. All three writes go into a single
     /// `rocksdb::WriteBatch`, so either all land or none do — if Fulcrum crashes mid-commit,
@@ -597,8 +597,8 @@ public:
     bool commitFastSyncReady(QString *errorOut);
 
     /// Write the `FAST_SYNC_IN_PROGRESS` marker to meta CF. Called by
-    /// Controller::runPhaseCFastPipeline BEFORE launching the FAST-C.3 builder. If Fulcrum
-    /// crashes before FAST-C.6 commits, the marker stays set — the next boot's
+    /// Controller::runPhaseCFastPipeline BEFORE launching the PhaseC-HistoryIndexBuild builder. If Fulcrum
+    /// crashes before PhaseC-ValidateAndCommit commits, the marker stays set — the next boot's
     /// isFastSyncInProgress() check surfaces that the DB is in a half-complete fast-sync state
     /// and the operator must wipe before retrying.
     ///

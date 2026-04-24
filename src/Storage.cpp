@@ -4526,7 +4526,7 @@ bool Storage::bulkLoadUtxosFromSnapshot(::CoreUtxoSetReader::Reader &reader,
                                         const LoadProgressCb &progressCb,
                                         QString *errorOut)
 {
-    // Called on Controller's thread during FAST-C.2 of the snapshot-fast-sync pipeline.
+    // Called on Controller's thread during PhaseC-UtxoBulkLoad of the snapshot-fast-sync pipeline.
     // This is the workhorse that takes a snapshot stream of (txhash, outN, amount, scriptPubKey,
     // height, isCoinbase) tuples — as produced by Bitcoin Core's `dumptxoutset` RPC in its native
     // wire format — and materializes the equivalent utxoset + shunspent state that Phase C's
@@ -4661,7 +4661,7 @@ bool Storage::bulkLoadUtxosFromSnapshot(::CoreUtxoSetReader::Reader &reader,
         // Resolve txNum from the caller-provided map. This is the cross-cut between snapshot data
         // and Fulcrum's monotonic transaction numbering — the snapshot doesn't carry Fulcrum's
         // txNum (it's a Fulcrum internal), so we look it up against txhash2txnum that was built
-        // during FAST-C.3.
+        // during PhaseC-HistoryIndexBuild.
         QString resolveErr;
         const std::optional<TxNum> maybeTxNum = resolveTxNum(entry.txHash, &resolveErr);
         if (!maybeTxNum.has_value()) {
@@ -4849,9 +4849,9 @@ bool Storage::applyFastSyncBlock(BlockHeight height,
                                  rocksdb::WriteBatch &batch,
                                  QString *errorOut)
 {
-    // FAST-C.3 per-block writer. Mirrors the non-utxoset parts of addBlock(): headers DRA,
+    // PhaseC-HistoryIndexBuild per-block writer. Mirrors the non-utxoset parts of addBlock(): headers DRA,
     // txnum2txhash DRA, txhash2txnum, blkinfo, and shist merge-ops. Everything utxo-related
-    // is already handled by bulkLoadUtxosFromSnapshot in FAST-C.2, so this path intentionally
+    // is already handled by bulkLoadUtxosFromSnapshot in PhaseC-UtxoBulkLoad, so this path intentionally
     // skips it.
     //
     // Design notes:
@@ -4900,8 +4900,8 @@ bool Storage::applyFastSyncBlock(BlockHeight height,
             if (errorOut) *errorOut =
                 QStringLiteral("applyFastSyncBlock: txNumsDRA expects next txNum %1, got %2 "
                                "(this usually indicates a chain reorg between Phase A capture "
-                               "and FAST-C.3 apply — the `.paseg` prefix-sum disagrees with "
-                               "bitcoind's current canonical nTx. FAST-C.3 will fall back to "
+                               "and PhaseC-HistoryIndexBuild apply — the `.paseg` prefix-sum disagrees with "
+                               "bitcoind's current canonical nTx. PhaseC-HistoryIndexBuild will fall back to "
                                "traditional Phase C replay. The reorg-safety pre-flight check "
                                "at builder start usually catches this earlier; if it didn't, "
                                "the reorg happened mid-scan)")
@@ -5004,7 +5004,7 @@ bool Storage::applyFastSyncBlock(BlockHeight height,
 bool Storage::commitFastSyncBatch(rocksdb::WriteBatch &batch, QString *errorOut)
 {
     // Thin wrapper around rocksdb::DB::Write using the same WAL-disabled options as
-    // bulkLoadUtxosFromSnapshot / Phase C replay (`replayWriteOpts`). The FAST-C.3 writer
+    // bulkLoadUtxosFromSnapshot / Phase C replay (`replayWriteOpts`). The PhaseC-HistoryIndexBuild writer
     // calls this between per-block applyFastSyncBlock invocations once the batch crosses
     // its block-count / byte threshold; the caller clears the batch on success.
     if (!p->db.get()) {
@@ -5025,7 +5025,7 @@ bool Storage::enableFastSyncWriteMode(QString *errorOut)
         if (errorOut) *errorOut = QStringLiteral("enableFastSyncWriteMode: DB not open");
         return false;
     }
-    // Hot CFs for FAST-C.3 + FAST-C.2 writes. See Storage.h for why these specifically.
+    // Hot CFs for PhaseC-HistoryIndexBuild + PhaseC-UtxoBulkLoad writes. See Storage.h for why these specifically.
     struct { const char *name; rocksdb::ColumnFamilyHandle *handle; } hotCFs[] = {
         { "headers",            p->db.headers },
         { "txhash2txnum",       p->db.txhash2txnum },
@@ -5120,7 +5120,7 @@ bool Storage::disableFastSyncWriteMode(QString *errorOut)
 
 bool Storage::finalizeFastSync(QString *errorOut)
 {
-    // Called once by the FAST-C.3 orchestrator after the last block's WriteBatch has been
+    // Called once by the PhaseC-HistoryIndexBuild orchestrator after the last block's WriteBatch has been
     // committed. Reloads the in-memory caches that addBlock normally maintains synchronously,
     // and validates consistency across the CFs we just wrote.
     //
@@ -5186,8 +5186,8 @@ bool Storage::finalizeFastSync(QString *errorOut)
             return false;
         }
 
-        // Reconcile the in-memory header verifier with what FAST-C.3 wrote to the headers DRA.
-        // FAST-C.3's appendHeader path writes raw bytes to the DRA but does NOT run them through
+        // Reconcile the in-memory header verifier with what PhaseC-HistoryIndexBuild wrote to the headers DRA.
+        // PhaseC-HistoryIndexBuild's appendHeader path writes raw bytes to the DRA but does NOT run them through
         // BTC::HeaderVerifier — yet `Storage::latestTip()` queries the verifier to report the
         // current tip. Without this step, latestTip() returns -1 even when the headers DRA is
         // full, which tricks the Controller's state machine into re-downloading from block 0 on
@@ -5245,8 +5245,8 @@ bool Storage::isFastSyncInProgress() const
 
 std::optional<TxNum> Storage::resolveTxNum(const QByteArray &txHash) const
 {
-    // Thin wrapper over the txhash2txnumMgr lookup, exposed publicly so FAST-C.2's bulk-loader
-    // can resolve each snapshot entry's txNum against the index that FAST-C.3 just populated.
+    // Thin wrapper over the txhash2txnumMgr lookup, exposed publicly so PhaseC-UtxoBulkLoad's bulk-loader
+    // can resolve each snapshot entry's txNum against the index that PhaseC-HistoryIndexBuild just populated.
     // Inherits thread safety from TxHash2TxNumMgr::find().
     if (!p->db.txhash2txnumMgr)
         return std::nullopt;
@@ -5255,7 +5255,7 @@ std::optional<TxNum> Storage::resolveTxNum(const QByteArray &txHash) const
 
 bool Storage::commitFastSyncReady(QString *errorOut)
 {
-    // FAST-C.6 terminal step. Atomic WriteBatch:
+    // PhaseC-ValidateAndCommit terminal step. Atomic WriteBatch:
     //   - Put(meta, "PHASE_C_READY", true)
     //   - DeleteRange(meta, "phase_b_txh:", "phase_b_txh;")   ← ';' > ':' in ASCII, so the
     //     end-key is exclusive-past the prefix and bounds the range to the temp index

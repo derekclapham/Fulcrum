@@ -1721,7 +1721,7 @@ void App::parseArgs()
         options->fastsyncShistWorkers = n;
     }
 
-    // conf: fastsync_smoke_end_height (EXPERIMENTAL — to be removed once FAST-C.2/5/6 land)
+    // conf: fastsync_smoke_end_height (EXPERIMENTAL — see Options.h; candidate for removal)
     if (conf.hasValue("fastsync_smoke_end_height")) {
         bool ok = false;
         const quint32 n = conf.value("fastsync_smoke_end_height").toUInt(&ok);

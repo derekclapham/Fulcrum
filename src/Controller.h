@@ -246,7 +246,7 @@ private:
     std::shared_ptr<Storage> storage; ///< shared with srvmgr, but we control its lifecycle
     std::shared_ptr<BitcoinDMgr> bitcoindmgr; ///< shared with srvmgr, but we control its lifecycle
     std::unique_ptr<SrvMgr> srvmgr; ///< NB: this may be nullptr if we haven't yet synched up and started listening.  Additionally, this should be destructed before storage or bitcoindmgr.
-    /// Live only while the snapshot fast-sync FAST-C.3 orchestrator is running. Populated by
+    /// Live only while the snapshot fast-sync PhaseC-HistoryIndexBuild orchestrator is running. Populated by
     /// runPhaseCFastPipeline, cleared by onFastC3Finished. Null at all other times.
     std::unique_ptr<FastHistoryIndexBuilder> fastC3Builder;
 
@@ -268,8 +268,9 @@ private:
         quint32 snapshotHeight{}; ///< resolved snapshot base-block height
         QByteArray snapshotBaseBlockHash; ///< 32 bytes, internal byte order — from snapshot header
         bool smokeMode = false;   ///< true when endHeight was overridden via fastsync_smoke_end_height;
-                                  ///< suppresses FAST-C.2/6 so the partial-range path doesn't produce an
-                                  ///< inconsistent DB (utxoset at snapshotHeight vs indexes only up to endHeight)
+                                  ///< suppresses PhaseC-UtxoBulkLoad + PhaseC-ValidateAndCommit so the
+                                  ///< partial-range path doesn't produce an inconsistent DB (utxoset at
+                                  ///< snapshotHeight vs indexes only up to endHeight)
     };
     FastSyncState fastSyncState;
 
@@ -386,13 +387,18 @@ private:
     /// the history-index and shist builders to produce the same final database state that
     /// traditional Phase C replay would produce.
     ///
-    /// CURRENT STATE (partial): validates snapshot header/readability. If the experimental
-    /// `fastsync_smoke_end_height` config option is non-zero, launches the FAST-C.3 history-index
-    /// builder (FastHistoryIndexBuilder) asynchronously for heights [0, smoke_end_height] to let
-    /// operators verify the orchestrator works end-to-end against a real bitcoind. Otherwise
-    /// falls back immediately to traditional Phase C. FAST-C.2/5/6 are not yet wired, so even the
-    /// smoke-test path ultimately falls back to traditional replay once FAST-C.3 completes (the
-    /// indexed blocks are preserved on disk; the fallback path picks up from there).
+    /// Behaviour: validates snapshot header/readability, then runs the full Phase C snapshot
+    /// fast-sync pipeline: PhaseC-SnapshotAcquisition → PhaseC-HistoryIndexBuild →
+    /// PhaseC-UtxoBulkLoad → PhaseC-ValidateAndCommit → PhaseC-TipCatchup. On success PHASE_C_READY
+    /// is set atomically and the server binds. On failure the path falls back to traditional
+    /// Phase C (strict replay) via the fallback routing in `onFastC3Finished`.
+    ///
+    /// Smoke-test escape hatch: when `fastsync_smoke_end_height` is non-zero, only the
+    /// PhaseC-HistoryIndexBuild step runs (for [0, smoke_end_height]) and the downstream steps
+    /// are suppressed — the path falls back to traditional Phase C replay once the partial
+    /// HistoryIndexBuild completes. Historically used to validate the builder against a real
+    /// bitcoind before the rest of the pipeline landed; now redundant with running the full
+    /// pipeline on regtest.
     ///
     /// Returns true if an async fast-sync task was launched (caller must NOT fall back immediately
     /// — the async completion handler will trigger fallback as appropriate). Returns false if
@@ -401,7 +407,7 @@ private:
     bool runPhaseCFastPipeline(const QString &trigger);
 
     /// Does the path-using work of runPhaseCFastPipeline: opens the snapshot, validates its header,
-    /// seeds fastSyncState, and launches FAST-C.3 (either via the smoke-override branch or via
+    /// seeds fastSyncState, and launches PhaseC-HistoryIndexBuild (either via the smoke-override branch or via
     /// getblockheader-resolved branch). Factored out so both the explicit-path entry and the
     /// auto-dump RPC success callback share the same continuation. Returns true if an async task
     /// was launched; false if the caller must fall back synchronously.
@@ -420,7 +426,7 @@ private:
     /// down the builder, and triggers a fallback to traditional Phase C if appropriate.
     void onFastC3Finished(bool ok, const QString &message, const QString &trigger);
 
-    /// Construct + start the FAST-C.3 builder targeting [0, endHeight]. Factored out of
+    /// Construct + start the PhaseC-HistoryIndexBuild builder targeting [0, endHeight]. Factored out of
     /// runPhaseCFastPipeline so both the smoke-test-override path and the auto-resolve
     /// (getblockheader RPC) path can share it. `supplementalNTx` covers heights that are
     /// BEYOND the `.paseg` files' coverage — used by the Stage 2 auto-dump path to bridge
@@ -440,10 +446,10 @@ private:
                                  std::function<void(std::map<uint32_t, uint32_t>)> onOk,
                                  std::function<void(const QString &)> onFail);
 
-    /// Synchronous FAST-C.2 step: re-open the configured snapshot, stream through it with
-    /// CoreUtxoSetReader::Reader, bulk-load UTXOs into the utxoset/shunspent CFs via
+    /// Synchronous PhaseC-UtxoBulkLoad step: re-open the configured snapshot, stream through it
+    /// with CoreUtxoSetReader::Reader, bulk-load UTXOs into the utxoset/shunspent CFs via
     /// Storage::bulkLoadUtxosFromSnapshot with a txhash→txNum resolver backed by the
-    /// freshly-built (by FAST-C.3) txhash2txnum CF. Returns false on any failure; caller is
+    /// freshly-built (by PhaseC-HistoryIndexBuild) txhash2txnum CF. Returns false on any failure; caller is
     /// responsible for cleanup / fallback.
     bool runFastC2UtxoBulkLoad(QString *errorOut);
     bool maybeTransitionToPhaseCReady(unsigned checkpointHeight, QStringView trigger);

@@ -33,7 +33,7 @@ class BitcoinDMgr;
 class Storage;
 namespace rocksdb { class WriteBatch; }
 
-/// Drives FAST-C.3 of the snapshot-fast-sync pipeline (see
+/// Drives PhaseC-HistoryIndexBuild of the snapshot-fast-sync pipeline (see
 /// `enhancements/01-snapshot-fast-sync-spec.md`).
 ///
 /// Responsibilities:
@@ -152,7 +152,7 @@ private:
     // we try to patch the in-memory prefix-sum map by fetching canonical nTx/hash from
     // bitcoind for the reorged range, rather than aborting the fast-sync. The on-disk
     // `.paseg` files are NOT rewritten — the patch only needs to survive this one
-    // FAST-C.3 run; any hard-crash restart re-runs Phase A from scratch via the
+    // PhaseC-HistoryIndexBuild run; any hard-crash restart re-runs Phase A from scratch via the
     // normal crash-wipe path, so the patch being in-memory-only is intentional.
     //
     // State machine:
