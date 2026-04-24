@@ -515,6 +515,14 @@ TEST_SUITE(phase_a_segment_reader) {
         // Last-writer-wins: segment 2's frame at height 2 is visited after segment 1's,
         // so its hash (hashCAlt) overwrites segment 1's (hashC).
         TEST_CHECK(result.maxHeightHash == hashCAlt);
+        // blockHashByHeight must be populated for every observed height, with the
+        // same last-writer-wins semantics used for `nTxByHeight` and for
+        // `maxHeightHash`. Needed for FAST-C.3's reorg recovery to search backwards
+        // for the split point.
+        TEST_CHECK_EQUAL(result.blockHashByHeight.size(), size_t(3));
+        TEST_CHECK(result.blockHashByHeight[0] == hashA);
+        TEST_CHECK(result.blockHashByHeight[1] == hashB);
+        TEST_CHECK(result.blockHashByHeight[2] == hashCAlt);
     };
 
     // ==============================================

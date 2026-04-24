@@ -130,11 +130,51 @@ signals:
 
 private:
     /// Fire the `getblockheader <maxHeightHash>` pre-flight check. The result callback either
-    /// kicks off the main scan (on canonical confirmation) or emits `finished(false, ...)`
-    /// (on reorg / RPC error). Safe no-op if `maxHashHex` is empty — skips the check and
-    /// proceeds directly to pumpFetches, which matches legacy behavior for segment dirs
-    /// that lack blockHash data (e.g. unit tests that only write test frames).
+    /// kicks off the main scan (on canonical confirmation) or attempts reorg recovery
+    /// (on orphan confirmation). Safe no-op if `maxHashHex` is empty — skips the check
+    /// and proceeds directly to pumpFetches, which matches legacy behavior for segment
+    /// dirs that lack blockHash data (e.g. unit tests that only write test frames).
     void submitReorgCheck(const QByteArray &maxHashHex, uint32_t maxHeight);
+
+    // ----- Reorg recovery (Phase A tip catch-up) -----
+    //
+    // If the pre-flight check reports the Phase A tip was orphaned (confirmations < 0),
+    // we try to patch the in-memory prefix-sum map by fetching canonical nTx/hash from
+    // bitcoind for the reorged range, rather than aborting the fast-sync. The on-disk
+    // `.paseg` files are NOT rewritten — the patch only needs to survive this one
+    // FAST-C.3 run; any hard-crash restart re-runs Phase A from scratch via the
+    // normal crash-wipe path, so the patch being in-memory-only is intentional.
+    //
+    // State machine:
+    //   submitReorgCheck fails  →  beginReorgRecovery()
+    //                             →  searchReorgSplit(startCandidate)  (async, getblockheader)
+    //                               on canonical:
+    //                                  startCanonicalCapture(splitH)   (async, getblockhash+getblock)
+    //                                    when range fetched:
+    //                                       applyPrefixSumPatch()
+    //                                       resumeMainScan()            (pumpFetches)
+    //                               on orphan: searchReorgSplit(candidate-1)
+    //                               on depth cap / retry budget exhausted / RPC error:
+    //                                 finishWithError — falls back to strict replay.
+
+    /// Entry point when pre-flight detects a reorg at the Phase A tip. Consumes one
+    /// retry budget credit and kicks off searchReorgSplit; on failure (no credits
+    /// left / recovery pre-conditions unmet) finishes with a descriptive error.
+    void beginReorgRecovery(const QByteArray &rejectedHashHex, long long rejectedConfirmations);
+    /// Probe `getblockheader(blockHashByHeight[candidate])`. If canonical → split
+    /// found; if orphan → recurse on `candidate-1` up to `kReorgRecoveryDepthCap`
+    /// heights. On error or depth-cap exhaustion: finishWithError.
+    void searchReorgSplit(uint32_t candidate);
+    /// Fetch canonical `nTx` + block hash for every height in `(splitH, originalMaxHeight]`
+    /// via `getblockhash` + `getblock verbosity=1`. Uses a small in-flight window so we
+    /// don't over-serialize; populates `canonicalNTx_` and `canonicalHash_` in-order.
+    void startCanonicalCapture(uint32_t splitH);
+    /// Pump the capture phase's in-flight window up to `kReorgCaptureInFlight`.
+    void pumpReorgCapture();
+    /// Once all heights in the capture range have responded, rewrite `txNum0ByHeight`
+    /// from `splitH+1` onwards using the canonical nTx values, update the in-memory
+    /// `maxHeightHash_` cache, then resume the main scan via pumpFetches().
+    void applyPrefixSumPatch();
     /// Ensure in-flight RPC chains are topped up to `inFlightDepth`. Called after every
     /// successful write so completed heights free up a slot for new fetches.
     void pumpFetches();
@@ -163,6 +203,22 @@ private:
     /// (height → txNum0) prefix sum; index is absolute block height.
     std::vector<quint64> txNum0ByHeight;
 
+    /// Per-height block hash captured by Phase A (from `PhaseASegmentReader`). Used
+    /// ONLY by reorg recovery to backwards-search for the split point between the
+    /// captured chain and bitcoind's current canonical chain. Empty-string entries
+    /// mark heights with no captured frame (gaps / below minHeight).
+    std::vector<QByteArray> blockHashByHeight;
+    /// Original Phase A max height — the largest height with a captured `.paseg`
+    /// frame. Distinct from `endHeight` (which may be higher if gap-fill extended
+    /// the range from Phase A's end to the snapshot's base height). Reorg recovery
+    /// only operates within [0, originalPsumMaxHeight] since that's the range for
+    /// which we have captured hashes.
+    uint32_t originalPsumMaxHeight = 0;
+    /// Hash we expect at endHeight to confirm the chain is still canonical. Populated
+    /// during start(); used by submitReorgCheck and also carried through for log
+    /// output during recovery.
+    QByteArray expectedEndHash;
+
     /// Next height to dispatch a getblockhash for. Monotonically advances up to endHeight+1.
     uint32_t nextFetchHeight{};
     /// Next height the writer will consume. Blocks are written in strict ascending order.
@@ -186,10 +242,47 @@ private:
     bool cancelled = false;
     bool done = false;
 
+    // ----- Reorg-recovery state (populated only when pre-flight fires recovery) -----
+    /// Number of recovery attempts consumed in THIS builder invocation. Bounded by
+    /// kMaxReorgRecoveryAttempts to avoid looping forever against an unstable
+    /// bitcoind (each attempt fires O(reorgDepth) RPCs).
+    unsigned reorgRecoveryAttempts = 0;
+    /// Canonical nTx per height, populated during startCanonicalCapture. Keyed by
+    /// height, covers `(splitH, originalPsumMaxHeight]` once capture completes.
+    std::map<uint32_t, uint32_t> canonicalNTx;
+    /// Canonical block hash per height in the recovery capture range. Parallel to
+    /// canonicalNTx. Stored in big-endian display form (matches `blockHashByHeight`).
+    std::map<uint32_t, QByteArray> canonicalHashByHeight;
+    /// Split height — first height whose Phase A hash is still canonical. Everything
+    /// above it is reorged. Set by searchReorgSplit, consumed by capture + patch.
+    uint32_t reorgSplitHeight = 0;
+    /// True while searchReorgSplit / startCanonicalCapture / applyPrefixSumPatch are
+    /// the active control flow. Exists mainly so late-arriving main-scan callbacks
+    /// (there shouldn't be any since recovery only runs before pumpFetches, but
+    /// defensive) are ignored.
+    bool reorgRecoveryActive = false;
+    /// Capture-phase pump state: next height to dispatch a getblockhash for, and
+    /// in-flight count bounded by `kReorgCaptureInFlight`.
+    uint32_t reorgCaptureNextHeight = 0;
+    unsigned reorgCaptureInFlightCount = 0;
+
     /// Commit the current batch whenever it reaches either threshold.
     static constexpr unsigned kBatchBlockThreshold = 100;
     static constexpr uint64_t kBatchByteThreshold = 32u * 1024u * 1024u; // 32 MiB
     /// Fallback default for inFlightDepth when caller passes 0. Matches BitcoinDMgr's default
     /// bdNClients — one RPC per connection keeps the pool busy without over-saturating.
     static constexpr unsigned kDefaultInFlightDepth = 4;
+    /// Max reorg recovery attempts per builder invocation. 1 is enough — a second
+    /// failed recovery almost always means the chain is actively thrashing, at which
+    /// point strict-fallback is the right call and another retry would just waste
+    /// RPCs while being equally likely to fail.
+    static constexpr unsigned kMaxReorgRecoveryAttempts = 1;
+    /// Maximum reorg depth we try to recover from. Anything deeper is almost
+    /// certainly a chain swap or bitcoind misconfiguration rather than a natural
+    /// reorg — strict replay is the right call. (Bitcoin mainnet's deepest historical
+    /// reorg is 53 blocks in 2013; post-2014 nothing has exceeded 6 blocks.)
+    static constexpr uint32_t kReorgRecoveryDepthCap = 100;
+    /// Max concurrent getblockhash+getblock pairs during recovery capture. Small
+    /// fixed cap because the range is bounded by `kReorgRecoveryDepthCap` anyway.
+    static constexpr unsigned kReorgCaptureInFlight = 4;
 };

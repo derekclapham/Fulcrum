@@ -131,6 +131,20 @@ bool FastHistoryIndexBuilder::start(QString *errorOut)
               << ", snapshot advanced past Phase A end).";
     }
     txNum0ByHeight = std::move(psum.txNum0ByHeight);
+    // Stash per-height hashes for reorg recovery (used only on pre-flight failure).
+    // Size will match `psum.maxHeight + 1` (pre-gap-fill); heights in the gap-fill
+    // range (if any) have no captured hash and recovery will not operate on them.
+    blockHashByHeight = std::move(psum.blockHashByHeight);
+    // Remember Phase A's original end height BEFORE gap-fill extension. This bounds
+    // what reorg recovery can search — we have no captured hashes above it.
+    originalPsumMaxHeight = psum.maxHeight;
+    // Stash the hash we'll pre-flight against. For the non-gap-fill case this is
+    // just psum.maxHeightHash. Gap-fill case (where endHeight > originalPsumMaxHeight)
+    // is handled separately below — we keep psum.maxHeightHash, acknowledging that
+    // the check will verify Phase A's end rather than the snapshot's base. If a
+    // reorg exclusively hit the supplemental range, the pre-flight would miss it;
+    // that scenario is caught later by applyFastSyncBlock's txNum guard.
+    expectedEndHash = psum.maxHeightHash;
     Log() << "[C-HistoryIndexBuild] prefix-sum ready — " << psum.totalTxCount << " transactions across "
           << (psum.maxHeight + 1) << " blocks (" << tPsum.msecStr() << " ms)";
 
@@ -144,29 +158,35 @@ bool FastHistoryIndexBuilder::start(QString *errorOut)
     inFlightCount = 0;
 
     // --- Reorg-safety pre-flight. Phase A's `.paseg` frames record the block hash at
-    // each captured height; if the hash at our maxHeight was orphaned by a chain reorg
-    // between Phase A end and now, the entire `txNum0ByHeight` prefix-sum is stale and
-    // writing even one block from it would corrupt the DRAs. We ask bitcoind via
-    // `getblockheader <maxHashHex>` — if the returned `confirmations` is ≥ 0 the hash
-    // is still in the canonical chain; if -1 it was orphaned. On reorg we emit
-    // `finished(false, ...)` and the Controller falls back to traditional Phase C.
+    // each captured height; if the hash at the Phase A end was orphaned by a chain
+    // reorg between Phase A end and now, the prefix-sum for heights in the reorged
+    // range is stale and writing those blocks from it would corrupt the DRAs.
     //
-    // The check is skipped only when `maxHeightHash` is empty. That happens in unit
-    // tests that write `buildPhaseATestFrame` payloads (12 bytes, no block hash) —
-    // preserving the test harness's ability to run without a real chain to check
-    // against. Real Phase A frames always carry a 32-byte hash.
+    // We ask bitcoind via `getblockheader <maxHashHex>` — if the returned
+    // `confirmations` is ≥ 0 the hash is still in the canonical chain; if -1 it was
+    // orphaned. On orphan we attempt Phase A tip catch-up recovery: binary-search
+    // backwards for the deepest canonical ancestor, refetch canonical nTx+hash for
+    // the reorged tail, patch the in-memory prefix-sum, and restart the main scan —
+    // all without writing anything to the DRAs. If recovery exhausts its budget
+    // (retry count or reorg depth), we finishWithError and the Controller falls
+    // back to strict replay.
+    //
+    // The check is skipped only when `expectedEndHash` is empty. That happens in
+    // unit tests that write `buildPhaseATestFrame` payloads (12 bytes, no block
+    // hash) — preserving the test harness's ability to run without a real chain to
+    // check against. Real Phase A frames always carry a 32-byte hash.
     QByteArray maxHashHex;
-    if (psum.maxHeightHash.size() == 32) {
+    if (expectedEndHash.size() == 32) {
         // Hash was captured in big-endian display form (Phase A stores via
         // `BTC::Hash2ByteArrayRev`). bitcoin-core's `getblockheader` accepts that
         // form directly when passed as a hex string.
-        maxHashHex = psum.maxHeightHash.toHex();
-    } else if (!psum.maxHeightHash.isEmpty()) {
-        Warning() << "[C-HistoryIndexBuild] unexpected maxHeightHash size "
-                  << psum.maxHeightHash.size() << " — skipping reorg pre-flight check";
+        maxHashHex = expectedEndHash.toHex();
+    } else if (!expectedEndHash.isEmpty()) {
+        Warning() << "[C-HistoryIndexBuild] unexpected expectedEndHash size "
+                  << expectedEndHash.size() << " — skipping reorg pre-flight check";
     }
 
-    submitReorgCheck(maxHashHex, psum.maxHeight);
+    submitReorgCheck(maxHashHex, originalPsumMaxHeight);
     return true;
 }
 
@@ -197,12 +217,10 @@ void FastHistoryIndexBuilder::submitReorgCheck(const QByteArray &maxHashHex, uin
         }
         if (confirmations < 0) {
             // Hash is known to bitcoind but not in the main chain — classic reorg signature.
-            finishWithError(QStringLiteral("reorg detected: Phase A maxHeight=%1 hash %2 was orphaned "
-                                           "(confirmations=%3). The `.paseg` prefix-sum is stale; "
-                                           "falling back to traditional Phase C replay")
-                                .arg(maxHeight)
-                                .arg(QString::fromLatin1(maxHashHex))
-                                .arg(confirmations));
+            // Attempt Phase A tip catch-up recovery. If recovery succeeds we resume the
+            // main scan with a patched prefix-sum; if it exhausts its budget we fall back
+            // to strict replay via the normal finished(false, ...) path.
+            beginReorgRecovery(maxHashHex, confirmations);
             return;
         }
         Log() << "[C-HistoryIndexBuild] reorg pre-flight OK (" << confirmations
@@ -212,11 +230,14 @@ void FastHistoryIndexBuilder::submitReorgCheck(const QByteArray &maxHashHex, uin
     };
     auto onError = [this, maxHashHex](const RPC::Message &resp) {
         if (cancelled || done) return;
-        // Errors on getblockheader for a known-captured hash usually mean the hash is not
-        // known to bitcoind at all — either a hard reorg that pruned the orphan, or a
-        // bitcoind swap under us. Either way we can't safely proceed with this snapshot.
+        // Errors on getblockheader for a known-captured hash usually mean bitcoind doesn't
+        // know the hash at all (not in main chain AND not in its orphan cache) — typically
+        // a deep reorg that pruned the orphan, or a bitcoind swap under us. Either way we
+        // can't do tip catch-up recovery since we don't have confirmations < 0 to anchor
+        // the split search — fall back to strict.
         finishWithError(QStringLiteral("reorg pre-flight: getblockheader(%1) returned error: %2 "
-                                       "— treating as reorg, falling back to traditional Phase C replay")
+                                       "— treating as deep reorg / chain swap, falling back to "
+                                       "traditional Phase C replay")
                             .arg(QString::fromLatin1(maxHashHex))
                             .arg(resp.errorMessage()));
     };
@@ -229,6 +250,333 @@ void FastHistoryIndexBuilder::submitReorgCheck(const QByteArray &maxHashHex, uin
     bdmgr->submitRequest(this, IdMixin::newId(), QStringLiteral("getblockheader"),
                          QVariantList{QString::fromLatin1(maxHashHex), true /* verbose */},
                          onSuccess, onError, onFail);
+}
+
+// ---------------------------------------------------------------------------
+// Reorg recovery (Phase A tip catch-up) — see FastHistoryIndexBuilder.h for the
+// state-machine overview.
+// ---------------------------------------------------------------------------
+
+void FastHistoryIndexBuilder::beginReorgRecovery(const QByteArray &rejectedHashHex,
+                                                 long long rejectedConfirmations)
+{
+    if (cancelled || done) return;
+
+    if (reorgRecoveryAttempts >= kMaxReorgRecoveryAttempts) {
+        // Already tried once this run. A second attempt usually means the chain is
+        // actively thrashing — strict fallback is the right call.
+        finishWithError(QStringLiteral("reorg detected: Phase A maxHeight=%1 hash %2 was orphaned "
+                                       "(confirmations=%3); recovery already attempted %4 time(s) "
+                                       "this run, not retrying. Falling back to traditional Phase C replay")
+                            .arg(originalPsumMaxHeight)
+                            .arg(QString::fromLatin1(rejectedHashHex))
+                            .arg(rejectedConfirmations)
+                            .arg(reorgRecoveryAttempts));
+        return;
+    }
+
+    if (blockHashByHeight.empty() || originalPsumMaxHeight == 0) {
+        // Can't search for a split without per-height hashes (this never happens for
+        // real Phase A frames; the branch exists only so we fail safe rather than
+        // crash if some future refactor forgets to populate blockHashByHeight).
+        finishWithError(QStringLiteral("reorg detected at Phase A maxHeight=%1 hash %2 but per-height hash "
+                                       "table is missing — cannot attempt recovery, falling back to strict")
+                            .arg(originalPsumMaxHeight)
+                            .arg(QString::fromLatin1(rejectedHashHex)));
+        return;
+    }
+
+    ++reorgRecoveryAttempts;
+    reorgRecoveryActive = true;
+    canonicalNTx.clear();
+    canonicalHashByHeight.clear();
+    reorgSplitHeight = 0;
+    reorgCaptureNextHeight = 0;
+    reorgCaptureInFlightCount = 0;
+
+    Warning() << "[C-HistoryIndexBuild] reorg detected at Phase A maxHeight="
+              << originalPsumMaxHeight << " hash " << rejectedHashHex
+              << " (confirmations=" << rejectedConfirmations
+              << "). Attempting Phase A tip catch-up recovery (attempt "
+              << reorgRecoveryAttempts << " of " << kMaxReorgRecoveryAttempts
+              << ", depth cap=" << kReorgRecoveryDepthCap << " blocks).";
+
+    // Start probing one height below the orphaned tip. Typical reorgs are 1–6 deep
+    // so linear backward scan is cheap; we cap at kReorgRecoveryDepthCap to avoid
+    // hammering bitcoind on a chain-swap scenario.
+    if (originalPsumMaxHeight == 0) {
+        finishWithError(QStringLiteral("reorg recovery: originalPsumMaxHeight=0, nothing below to search"));
+        return;
+    }
+    searchReorgSplit(originalPsumMaxHeight - 1u);
+}
+
+void FastHistoryIndexBuilder::searchReorgSplit(uint32_t candidate)
+{
+    if (cancelled || done) return;
+
+    // Depth cap: if we've probed more than kReorgRecoveryDepthCap heights without
+    // finding a canonical ancestor, this is almost certainly a chain swap rather
+    // than a natural reorg. Strict replay will sort it out.
+    const uint32_t depthProbed = originalPsumMaxHeight - candidate;
+    if (depthProbed > kReorgRecoveryDepthCap) {
+        finishWithError(QStringLiteral("reorg recovery: depth cap reached (probed %1 heights down "
+                                       "from %2 without finding a canonical ancestor). Falling back "
+                                       "to traditional Phase C replay")
+                            .arg(depthProbed)
+                            .arg(originalPsumMaxHeight));
+        return;
+    }
+
+    if (candidate >= blockHashByHeight.size()) {
+        finishWithError(QStringLiteral("reorg recovery: candidate height %1 out of range "
+                                       "(blockHashByHeight.size()=%2)")
+                            .arg(candidate).arg(blockHashByHeight.size()));
+        return;
+    }
+    const QByteArray &candHash = blockHashByHeight[candidate];
+    if (candHash.size() != 32) {
+        // Gap in .paseg coverage at this height — can't probe it, skip one deeper.
+        if (candidate == 0) {
+            finishWithError(QStringLiteral("reorg recovery: walked all the way to height 0 without "
+                                           "finding a probeable captured hash — .paseg coverage appears "
+                                           "incomplete"));
+            return;
+        }
+        searchReorgSplit(candidate - 1u);
+        return;
+    }
+    const QByteArray candHashHex = candHash.toHex();
+
+    auto onSuccess = [this, candidate, candHashHex](const RPC::Message &resp) {
+        if (cancelled || done) return;
+        const QVariantMap m = resp.result().toMap();
+        bool ok = false;
+        const auto confirmations = m.value(QStringLiteral("confirmations")).toLongLong(&ok);
+        if (!ok) {
+            finishWithError(QStringLiteral("reorg recovery: unparseable 'confirmations' on "
+                                           "getblockheader(%1) at height %2")
+                                .arg(QString::fromLatin1(candHashHex)).arg(candidate));
+            return;
+        }
+        if (confirmations >= 0) {
+            // Found the deepest canonical ancestor. The split is right here — everything
+            // ABOVE `candidate` is reorged and needs refetching from bitcoind.
+            reorgSplitHeight = candidate;
+            Log() << "[C-HistoryIndexBuild] reorg split found at height " << candidate
+                  << " (hash " << candHashHex << " still canonical, "
+                  << confirmations << " confirmations). Reorged tail: ("
+                  << candidate << ", " << originalPsumMaxHeight << "] = "
+                  << (originalPsumMaxHeight - candidate) << " block(s).";
+            startCanonicalCapture(candidate);
+            return;
+        }
+        // Still orphaned. Walk deeper.
+        if (candidate == 0) {
+            finishWithError(QStringLiteral("reorg recovery: walked back to height 0 without finding "
+                                           "a canonical ancestor. Chain swap suspected, falling back"));
+            return;
+        }
+        searchReorgSplit(candidate - 1u);
+    };
+    auto onError = [this, candidate, candHashHex](const RPC::Message &resp) {
+        if (cancelled || done) return;
+        // getblockheader failed for this captured hash — bitcoind doesn't know the
+        // block at all. That's consistent with an orphan that's been pruned from
+        // bitcoind's block index. Treat as "still orphan" and keep walking.
+        Log() << "[C-HistoryIndexBuild] reorg split search: getblockheader(" << candHashHex
+              << ") at height " << candidate << " returned error: " << resp.errorMessage()
+              << " — treating as orphan, probing one deeper";
+        if (candidate == 0) {
+            finishWithError(QStringLiteral("reorg recovery: walked back to height 0, bitcoind "
+                                           "rejects all captured hashes — chain swap, falling back"));
+            return;
+        }
+        searchReorgSplit(candidate - 1u);
+    };
+    auto onFail = [this, candidate](const RPC::Message::Id &, const QString &msg) {
+        if (cancelled || done) return;
+        finishWithError(QStringLiteral("reorg recovery: getblockheader transport failure at "
+                                       "height %1: %2 — cannot continue recovery, falling back")
+                            .arg(candidate).arg(msg));
+    };
+    bdmgr->submitRequest(this, IdMixin::newId(), QStringLiteral("getblockheader"),
+                         QVariantList{QString::fromLatin1(candHashHex), true /* verbose */},
+                         onSuccess, onError, onFail);
+}
+
+void FastHistoryIndexBuilder::startCanonicalCapture(uint32_t splitH)
+{
+    if (cancelled || done) return;
+    // Invariant: everything in (splitH, originalPsumMaxHeight] needs a fresh
+    // canonical (hash, nTx). Fire small in-flight window of RPC pairs.
+    reorgCaptureNextHeight = splitH + 1u;
+    reorgCaptureInFlightCount = 0;
+    Log() << "[C-HistoryIndexBuild] reorg recovery: capturing canonical (hash, nTx) for heights ["
+          << reorgCaptureNextHeight << ", " << originalPsumMaxHeight << "] ...";
+    pumpReorgCapture();
+}
+
+void FastHistoryIndexBuilder::pumpReorgCapture()
+{
+    if (cancelled || done) return;
+    // Dispatch RPC pairs up to the configured in-flight cap. Each pair is a
+    // getblockhash(h) → getblock(hash, 1) chain — verbosity=1 returns the tx array
+    // without full tx data, which is plenty for our `nTx = result["tx"].size()`
+    // extraction and cheaper than verbosity=3.
+    while (reorgCaptureInFlightCount < kReorgCaptureInFlight
+           && reorgCaptureNextHeight <= originalPsumMaxHeight) {
+        const uint32_t h = reorgCaptureNextHeight++;
+        ++reorgCaptureInFlightCount;
+
+        auto onHashSuccess = [this, h](const RPC::Message &resp) {
+            if (cancelled || done) return;
+            const QByteArray hashHex = resp.result().toByteArray();
+            if (hashHex.size() != 64) {
+                finishWithError(QStringLiteral("reorg recovery: getblockhash(%1) returned unexpected "
+                                               "hash length %2 (expected 64 hex chars)")
+                                    .arg(h).arg(hashHex.size()));
+                return;
+            }
+
+            auto onBlockSuccess = [this, h, hashHex](const RPC::Message &resp2) {
+                if (cancelled || done) return;
+                const QVariantMap m = resp2.result().toMap();
+                const QVariantList txs = m.value(QStringLiteral("tx")).toList();
+                if (txs.isEmpty()) {
+                    finishWithError(QStringLiteral("reorg recovery: getblock(%1) at height %2 returned "
+                                                   "empty tx array — likely bitcoind returned verbosity=0 "
+                                                   "or the block is malformed")
+                                        .arg(QString::fromLatin1(hashHex)).arg(h));
+                    return;
+                }
+                canonicalNTx[h] = uint32_t(txs.size());
+                // Convert the hex hash back to 32 raw big-endian-display bytes for
+                // consistent storage with blockHashByHeight.
+                canonicalHashByHeight[h] = QByteArray::fromHex(hashHex);
+
+                Q_ASSERT(reorgCaptureInFlightCount > 0);
+                --reorgCaptureInFlightCount;
+                if (reorgCaptureNextHeight > originalPsumMaxHeight && reorgCaptureInFlightCount == 0) {
+                    applyPrefixSumPatch();
+                    return;
+                }
+                pumpReorgCapture();
+            };
+            auto onBlockError = [this, h, hashHex](const RPC::Message &resp2) {
+                if (cancelled || done) return;
+                finishWithError(QStringLiteral("reorg recovery: getblock(%1) at height %2 failed: %3")
+                                    .arg(QString::fromLatin1(hashHex)).arg(h).arg(resp2.errorMessage()));
+            };
+            auto onBlockFail = [this, h](const RPC::Message::Id &, const QString &msg) {
+                if (cancelled || done) return;
+                finishWithError(QStringLiteral("reorg recovery: getblock at height %1 transport "
+                                               "failure: %2").arg(h).arg(msg));
+            };
+            bdmgr->submitRequest(this, IdMixin::newId(), QStringLiteral("getblock"),
+                                 QVariantList{QString::fromLatin1(hashHex), qulonglong(1)},
+                                 onBlockSuccess, onBlockError, onBlockFail);
+        };
+        auto onHashError = [this, h](const RPC::Message &resp) {
+            if (cancelled || done) return;
+            finishWithError(QStringLiteral("reorg recovery: getblockhash(%1) failed: %2")
+                                .arg(h).arg(resp.errorMessage()));
+        };
+        auto onHashFail = [this, h](const RPC::Message::Id &, const QString &msg) {
+            if (cancelled || done) return;
+            finishWithError(QStringLiteral("reorg recovery: getblockhash(%1) transport failure: %2")
+                                .arg(h).arg(msg));
+        };
+        bdmgr->submitRequest(this, IdMixin::newId(), QStringLiteral("getblockhash"),
+                             QVariantList{qulonglong(h)},
+                             onHashSuccess, onHashError, onHashFail);
+    }
+}
+
+void FastHistoryIndexBuilder::applyPrefixSumPatch()
+{
+    if (cancelled || done) return;
+
+    // Sanity: we expect canonical data for every height in (reorgSplitHeight, originalPsumMaxHeight].
+    const uint32_t expectedCount = originalPsumMaxHeight - reorgSplitHeight;
+    if (canonicalNTx.size() != expectedCount || canonicalHashByHeight.size() != expectedCount) {
+        finishWithError(QStringLiteral("reorg recovery: canonical capture incomplete — expected %1 "
+                                       "entries, got nTx=%2, hash=%3")
+                            .arg(expectedCount)
+                            .arg(canonicalNTx.size())
+                            .arg(canonicalHashByHeight.size()));
+        return;
+    }
+
+    // Rewrite `txNum0ByHeight[splitH+2 .. endHeight]` from the patched nTx. Each slot's
+    // value is cumulative nTx across [0, h) i.e. sum of nTx at all heights below h.
+    // Slot `[splitH+1]` is already correct because the split height is canonical, so
+    // nTx[0..splitH] are unchanged. Subsequent slots must be rebuilt.
+    //
+    // Height `h`'s nTx comes from:
+    //   - `canonicalNTx[h]` for h ≤ originalPsumMaxHeight (the range we just refetched)
+    //   - `supplementalNTx[h]` for h > originalPsumMaxHeight (gap-fill range; fresh
+    //     because Controller fetched these just before launching the builder — they
+    //     were never stale in the first place, but their seed `psum.totalTxCount`
+    //     used by the Controller's gap-fill loop IS stale, so the resulting
+    //     `txNum0ByHeight` slots must be rebuilt with the post-reorg running total).
+    //
+    // This unified loop handles both the non-gap-fill case (originalPsumMaxHeight ==
+    // endHeight, so the supplemental branch never executes) and the gap-fill case.
+    if (reorgSplitHeight + 1u >= txNum0ByHeight.size()) {
+        finishWithError(QStringLiteral("reorg recovery: split height %1 out of range "
+                                       "(txNum0ByHeight size %2)")
+                            .arg(reorgSplitHeight).arg(txNum0ByHeight.size()));
+        return;
+    }
+    quint64 running = txNum0ByHeight[reorgSplitHeight + 1u];  // cumulative [0..splitH]
+    for (uint32_t h = reorgSplitHeight + 1u; h <= endHeight; ++h) {
+        uint32_t nTxAtH = 0;
+        if (h <= originalPsumMaxHeight) {
+            auto it = canonicalNTx.find(h);
+            if (it == canonicalNTx.end()) {
+                finishWithError(QStringLiteral("reorg recovery: canonicalNTx missing entry for height %1")
+                                    .arg(h));
+                return;
+            }
+            nTxAtH = it->second;
+        } else {
+            auto it = supplementalNTx.find(h);
+            if (it == supplementalNTx.end()) {
+                finishWithError(QStringLiteral("reorg recovery: supplementalNTx missing entry for height %1 "
+                                               "(gap-fill range needed during prefix-sum rebuild)")
+                                    .arg(h));
+                return;
+            }
+            nTxAtH = it->second;
+        }
+        running += quint64(nTxAtH);
+        // `running` at this point = cumulative [0..h], which is exactly the value that
+        // belongs at slot [h+1]. Write only if the slot exists — when h == endHeight,
+        // slot [endHeight+1] is past the vector end and we intentionally don't extend.
+        if (h + 1u < txNum0ByHeight.size()) {
+            txNum0ByHeight[h + 1u] = running;
+        }
+    }
+    // Also mirror the patched hashes into the in-memory `blockHashByHeight` so a
+    // (defensive) second recovery pass has correct data to re-search against.
+    for (const auto &kv : canonicalHashByHeight) {
+        if (kv.first < blockHashByHeight.size())
+            blockHashByHeight[kv.first] = kv.second;
+    }
+    // Update expectedEndHash to the new canonical tip hash (Phase A end). Not strictly
+    // required since we don't re-run the pre-flight here, but keeps state consistent.
+    expectedEndHash = canonicalHashByHeight.at(originalPsumMaxHeight);
+
+    const uint32_t patchedBlocks = originalPsumMaxHeight - reorgSplitHeight;
+    Log() << "[C-HistoryIndexBuild] reorg recovery: prefix-sum patched for " << patchedBlocks
+          << " block(s) in range (" << reorgSplitHeight << ", " << originalPsumMaxHeight
+          << "]. New canonical Phase A tip hash: " << expectedEndHash.toHex()
+          << ". Main scan starting [" << startHeight << ", " << endHeight
+          << "] with " << inFlightDepth << " in-flight RPC chain(s).";
+
+    reorgRecoveryActive = false;
+    pumpFetches();
 }
 
 void FastHistoryIndexBuilder::pumpFetches()

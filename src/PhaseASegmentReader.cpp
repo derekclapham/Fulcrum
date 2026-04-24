@@ -315,6 +315,10 @@ bool buildTxNum0PrefixSum(const QString &segmentDir,
     // Sentinel marker: start with all zeros, set actual value as we see each frame.
     // To detect gaps we use a bitset of which heights we've observed.
     std::vector<uint8_t> seen;
+    // Per-height captured block hash (big-endian display form). Same last-writer-wins
+    // semantics as `nTxByHeight`: if the same height appears in multiple frames, the
+    // last-visited frame's hash wins. Populated in parallel with `nTxByHeight`.
+    std::vector<QByteArray> hashByHeight;
 
     quint64 framesSeen = 0;
     quint64 totalTx = 0;
@@ -340,9 +344,11 @@ bool buildTxNum0PrefixSum(const QString &segmentDir,
             if (h32 >= nTxByHeight.size()) {
                 nTxByHeight.resize(h32 + 1, 0u);
                 seen.resize(h32 + 1, 0u);
+                hashByHeight.resize(h32 + 1);
             }
             nTxByHeight[h32] = m.nTx;
             seen[h32] = 1u;
+            hashByHeight[h32] = m.blockHash;
             ++framesSeen;
             totalTx += m.nTx;
             if (h32 < minH) minH = h32;
@@ -384,6 +390,11 @@ bool buildTxNum0PrefixSum(const QString &segmentDir,
     out->maxHeight = maxH;
     out->hasGap = hasGap;
     out->maxHeightHash = std::move(maxHash);
+    // Shrink hashByHeight to exactly maxH+1 entries (guaranteed valid, see comments
+    // above). Lower heights that were never observed (gaps or below minH) remain empty
+    // QByteArrays and are handled by the caller.
+    hashByHeight.resize(size_t(maxH) + 1u);
+    out->blockHashByHeight = std::move(hashByHeight);
     return true;
 }
 

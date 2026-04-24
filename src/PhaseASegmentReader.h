@@ -138,6 +138,18 @@ struct PrefixSumResult {
     /// and FAST-C.3 start, the prefix-sum is stale and the builder must abort cleanly
     /// before writing anything to the DRAs.
     QByteArray maxHeightHash;
+    /// Per-height block hash table (size `maxHeight + 1` on success, or empty on
+    /// failure). Each entry is a 32-byte big-endian display-form hash — same form as
+    /// `maxHeightHash`. Heights where no frame was ever seen (gaps) have empty
+    /// QByteArrays; callers must skip those. Used by FAST-C.3's reorg-recovery to
+    /// binary-search backwards for the split point between the captured `.paseg`
+    /// chain and bitcoind's current canonical chain.
+    ///
+    /// Memory footprint: ~32 bytes per height. At BTC mainnet H=900k that's ~29 MB —
+    /// comparable to the prefix-sum vector's own ~7 MB. Populated on every
+    /// `buildTxNum0PrefixSum` call regardless of whether recovery is needed, because
+    /// the scan already reads the hash per frame (free at this point).
+    std::vector<QByteArray> blockHashByHeight;
 };
 
 /// Convenience: scan every segment file and build a (height → txNum0) prefix-sum map
