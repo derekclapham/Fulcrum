@@ -3,11 +3,12 @@
 Fulcrum supports two boot modes, selected via the `progressive_boot_mode`
 config option:
 
-- **`progressive`** *(default)* — phased pipeline with snapshot-driven Phase C.
-  Fast cold-boot from genesis; requires bitcoind v25+ with the `dumptxoutset`
-  RPC.
-- **`strict`** — legacy block-by-block replay from genesis. Slow but
-  dependency-free.
+- **`strict`** *(default)* — legacy block-by-block replay from genesis. Slow
+  but dependency-free. Matches Fulcrum's historical behaviour; this is the
+  conservative default.
+- **`progressive`** — phased pipeline with snapshot-driven Phase C. Fast
+  cold-boot from genesis; requires bitcoind v25+ with the `dumptxoutset` RPC.
+  Opt-in via `progressive_boot_mode = progressive`.
 
 This document is the operator reference for progressive mode: what it does,
 what it needs, how to monitor it, and what to do when it goes wrong.
@@ -36,22 +37,23 @@ unaffected and is the canonical pre-Phase-C monitoring surface.
 
 ## 2. Requirements
 
-### Progressive mode (default)
+### Strict mode (default)
+
+- Only `bitcoind` + RPC auth. No `dumptxoutset`, no shared dir. Slower
+  (full sequential replay from genesis) but dependency-free.
+
+### Progressive mode (opt-in)
 
 - **bitcoind v25 or newer** with the `dumptxoutset` RPC enabled. Fulcrum
-  drives this RPC itself (`fastsync_auto_dump = true`, the default) or
-  consumes a pre-produced snapshot file (`fastsync_snapshot_path`).
+  drives this RPC itself (`fastsync_auto_dump = true`, the default in
+  progressive mode) or consumes a pre-produced snapshot file
+  (`fastsync_snapshot_path`).
 - **Shared writable directory** at `fastsync_dump_dir` (default
   `{datadir}/fastsync/`) — bitcoind writes the snapshot there, Fulcrum
   reads it back. Both containers must mount this path with read-write
   access at the same absolute path.
 - **RPC auth** to bitcoind (`bitcoind = host:port` + `rpcuser` / `rpcpassword`
   or `rpccookie`).
-
-### Strict mode
-
-- Only `bitcoind` + RPC auth. No `dumptxoutset`, no shared dir. Slower
-  (full sequential replay from genesis) but dependency-free.
 
 ---
 
@@ -69,7 +71,7 @@ rpcpassword = <secret>
 # Listen (bound only at PHASE_C_READY)
 tcp = 0.0.0.0:50001
 
-# Progressive mode (default — this line is optional)
+# Opt in to progressive mode (default is `strict`)
 progressive_boot_mode = progressive
 
 # Auto-dump (Fulcrum drives dumptxoutset itself, default true)

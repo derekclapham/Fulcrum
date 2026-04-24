@@ -1683,7 +1683,7 @@ void App::parseArgs()
 
     // conf: progressive_boot_mode
     //
-    // Binary option: "progressive" (default) or "strict".
+    // Binary option: "strict" (default) or "progressive". See Options.h.
     if (conf.hasValue("progressive_boot_mode")) {
         const QString mode = conf.value("progressive_boot_mode").trimmed().toLower();
         using PBM = Options::ProgressiveBootMode;

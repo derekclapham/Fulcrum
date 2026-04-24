@@ -346,18 +346,19 @@ public:
     //
     // Binary boot-mode option.
     //
-    //   - Progressive (default): phased pipeline A → B → C with snapshot-driven Phase C
-    //     (see enhancements/01-snapshot-fast-sync-spec.md). Phase A captures headers + txhash
+    //   - Strict (default): full sequential block-by-block replay from genesis. Slow but
+    //     dependency-free; does not require `dumptxoutset`. This is Fulcrum's historical
+    //     behaviour and the conservative default for a new feature.
+    //   - Progressive: phased pipeline A → B → C with snapshot-driven Phase C
+    //     (see doc/progressive-mode-architecture.md). Phase A captures headers + txhash
     //     runs append-only; Phase B ingests the txhash index; Phase C drives bitcoind's
     //     `dumptxoutset` RPC, bulk-loads the UTXO set, and builds spend-state indexes.
-    //     Requires bitcoind v25+.
-    //   - Strict: full sequential block-by-block replay from genesis. Slow but
-    //     dependency-free; does not require `dumptxoutset`.
+    //     Requires bitcoind v25+. Opt-in via `progressive_boot_mode = progressive`.
     enum class ProgressiveBootMode : uint8_t {
         Progressive = 0,
         Strict,
     };
-    static constexpr ProgressiveBootMode defaultProgressiveBootMode = ProgressiveBootMode::Progressive;
+    static constexpr ProgressiveBootMode defaultProgressiveBootMode = ProgressiveBootMode::Strict;
     ProgressiveBootMode progressiveBootMode = defaultProgressiveBootMode;
     QString progressiveBootModeString() const;
 

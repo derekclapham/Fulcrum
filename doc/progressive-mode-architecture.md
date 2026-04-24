@@ -45,17 +45,17 @@ Each phase writes durable progress markers; restart after crash resumes from the
 
 ### 1.3 What stays unchanged
 
-- **Strict mode.** `progressive_boot_mode = strict` preserves today's bit-for-bit behaviour. Every new code path is gated behind the progressive mode check. Operators who don't opt in see zero difference.
+- **Strict mode is the default.** `progressive_boot_mode = strict` (default) preserves today's bit-for-bit behaviour. Every new code path is gated behind the progressive mode check. Operators who don't explicitly opt in see zero difference from current Fulcrum.
 - **Phase D (tip-serving, normal operation).** Once PHASE_C_READY is set, Fulcrum behaves exactly like it does today — serving Electrum protocol, following the tip via `addBlock()`, handling reorgs, subscriptions, etc. Progressive mode is a boot-time concern only; steady-state operation is identical.
 - **Electrum protocol.** No protocol changes. No new method-level readiness gates. No client-visible difference once the server is bound.
 
 ### 1.4 What the user-facing operator switch looks like
 
 ```
-progressive_boot_mode = progressive | strict     # default: progressive
+progressive_boot_mode = progressive | strict     # default: strict
 ```
 
-Everything else has sensible defaults. Operators who don't tune anything get the full benefit.
+Operators who want the fast-sync path opt in explicitly with `progressive_boot_mode = progressive`. Everything else in the progressive pipeline has sensible defaults — opting in is the only required knob.
 
 ---
 
@@ -201,15 +201,15 @@ The frame is self-describing and bit-for-bit reproducible. The reader validates 
 Phase A is a four-stage pipeline with bounded queues between stages. All stages run concurrently; backpressure flows from flush → pack → decode → fetch.
 
 ```
-┌────────┐   ┌────────┐   ┌────────┐   ┌────────┐
-│ Fetch  │──▶│ Decode │──▶│ Pack   │──▶│ Flush  │
-│        │   │        │   │        │   │        │
-│ bitcoind │ │ parse  │   │ build  │   │ append │
-│ getblock │ │ raw →  │   │ PAF1   │   │ to shard│
-│ raw bytes│ │ CBlock │   │ frame  │   │ writer  │
-└────────┘   └────────┘   └────────┘   └────────┘
-    ▲                                       │
-    └────── adaptive backpressure ──────────┘
+┌───────────┐   ┌────────┐   ┌────────┐   ┌──────────┐
+│ Fetch     │──▶│ Decode │──▶│ Pack   │──▶│ Flush    │
+│           │   │        │   │        │   │          │
+│ bitcoind  │   │ parse  │   │ build  │   │ append   │
+│ getblock  │   │ raw →  │   │ PAF1   │   │ to shard │
+│ raw bytes │   │ CBlock │   │ frame  │   │ writer   │
+└───────────┘   └────────┘   └────────┘   └──────────┘
+    ▲                                          │
+    └────── adaptive backpressure ─────────────┘
 ```
 
 **Fetch.** Submits `getblock <hash> 0` RPC to bitcoind. Multiple in-flight fetches (up to `phase_a_inflight`, default 256). When `progressive_boot_mode = progressive` and `PHASE_A_READY` is not yet set, the block-download path skips the normal `storage->addBlock()` call and instead feeds raw bytes to the Phase A pipeline via `putPhaseABlock`.
@@ -742,10 +742,10 @@ Cleanup uses explicit `entryInfoList` + per-file `QFile::remove` + `QDir::rmdir`
 ### 10.1 The one mandatory knob
 
 ```
-progressive_boot_mode = progressive | strict     # default: progressive
+progressive_boot_mode = progressive | strict     # default: strict
 ```
 
-Operators who do nothing else get the full benefit.
+Operators who want fast-sync set this to `progressive`. Everything below has sensible defaults — `progressive` is the only required opt-in.
 
 ### 10.2 Phase C fast-sync knobs
 
