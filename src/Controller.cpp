@@ -3015,8 +3015,65 @@ void Controller::onFastC3Finished(bool ok, const QString &message, const QString
         AGAIN();
     };
 
+    // Some FAST-C.3 failures indicate Phase B's `txhash2txnum` entries are potentially
+    // stale — specifically, any reorg-caused failure (pre-flight, tip-catch-up recovery
+    // exhausted, or mid-scan `applyFastSyncBlock` guard fire). In those cases Phase B
+    // ingested tx hashes from `.paseg` frames that captured an orphan-chain view, and
+    // traditional strict replay starts ABOVE the Phase B checkpoint — so those orphan
+    // hashes would linger in `txhash2txnum` forever as ghost entries pointing to txNums
+    // that (post-strict-replay) correspond to canonical txs. Clients hitting a ghost
+    // hash would get a silent "not found" (the hash mismatch is caught downstream), so
+    // data is not corrupted, but the DB is permanently bloated and query efficiency
+    // suffers for affected addresses.
+    //
+    // Correct fix: treat reorg-caused FAST-C.3 failure as equivalent to a hard crash.
+    // Leave the `FAST_SYNC_IN_PROGRESS` marker set (it was stamped at launchFastC3Builder
+    // and is NOT cleared by fallbackToProgressive), emit an operator-friendly message,
+    // and exit the process. The next boot detects the marker via performFastSyncCrashWipe,
+    // wipes all fast-sync artifacts including `.paseg` and `fulc2_db`, and re-runs the
+    // whole pipeline from the current canonical chain — Phase A+B+C all rebuilt cleanly.
+    //
+    // Cost: the operator loses ~1–2 hours of Phase A+B work on mainnet (negligible on
+    // testnet4/signet). Benefit: no stale ghost entries, no ambiguous-state DB, clear
+    // operator-visible recovery path.
+    //
+    // Non-reorg failures (RPC transport blips, disk issues, OOM) keep the existing
+    // strict-replay fallback because Phase B is valid in those cases and strict replay
+    // produces correct results.
+    auto isReorgCausedFailure = [](const QString &msg) {
+        // Match the three families of reorg-caused builder errors:
+        //   - "reorg detected: ..." (pre-flight or recovery-failed surface)
+        //   - "reorg pre-flight: ..." (pre-flight RPC error / chain swap)
+        //   - "reorg recovery: ..." (inner capture/search errors)
+        //   - applyFastSyncBlock's updated guard text explicitly names "chain reorg"
+        return msg.contains(QLatin1String("reorg"), Qt::CaseInsensitive);
+    };
+    auto abortAndExitForCrashWipe = [this, restoreNormalWriteMode](const QString &why) {
+        Warning() << why;
+        Warning() << "[C] Phase B's txhash2txnum entries may contain orphan-chain tx "
+                  << "hashes that strict replay cannot overwrite (strict replay starts "
+                  << "ABOVE the Phase B checkpoint). Leaving FAST_SYNC_IN_PROGRESS "
+                  << "marker set and exiting — on next boot the crash-wipe path will "
+                  << "auto-rebuild the fast-sync pipeline from canonical data. Restart "
+                  << "Fulcrum to proceed (if docker-compose/systemd auto-restart is "
+                  << "enabled, this happens automatically).";
+        restoreNormalWriteMode();
+        fastSyncPipelineActive = false;
+        // Release the builder-level interlock and stop the Controller cleanly. The
+        // Qt event loop will drain, Storage destructors run, and the process exits.
+        // Exit code 42 is a sentinel that docker-compose's logs make easy to grep
+        // for; process supervisors treat any non-zero exit as "needs restart."
+        if (auto *app = QCoreApplication::instance())
+            app->exit(42);
+    };
+
     if (!ok) {
-        fallbackToProgressive(QStringLiteral("[C-HistoryIndexBuild] builder reported failure: %1").arg(message));
+        const QString fullMsg = QStringLiteral("[C-HistoryIndexBuild] builder reported failure: %1").arg(message);
+        if (isReorgCausedFailure(message)) {
+            abortAndExitForCrashWipe(fullMsg);
+            return;
+        }
+        fallbackToProgressive(fullMsg);
         return;
     }
 
