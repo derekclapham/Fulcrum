@@ -33,7 +33,13 @@ This document is self-contained. Reading it end-to-end gives you the whole pictu
 
 A fresh Fulcrum install on mainnet has a very long time-to-usable window during which the server is effectively offline. Operators can't tell how long the sync has left, can't tell which phase they're in, and every crash or restart risks re-doing substantial work. The legacy (strict) path is a single monolithic replay-from-genesis: it either finishes or it doesn't, and there's no intermediate durable state.
 
-### 1.2 Solution
+### 1.2 Scope — this work is about initial sync only
+
+**Everything in this document is about the one-time initial-sync window on a fresh Fulcrum install, after bitcoind's own IBD has completed.** The goal is to get from an empty datadir to `PHASE_C_READY` (the point at which Fulcrum can serve Electrum clients) as fast as possible, with durable checkpoints along the way so crashes don't cost progress.
+
+Once `PHASE_C_READY` is set, progressive mode is done. The node returns to stock Fulcrum behaviour: following the tip via `addBlock()`, handling reorgs, serving Electrum protocol. **This document does not describe any changes to steady-state operation, because there aren't any.**
+
+### 1.3 Solution
 
 Progressive boot mode replaces the monolithic replay with three explicit, durable, restart-safe phases:
 
@@ -41,15 +47,15 @@ Progressive boot mode replaces the monolithic replay with three explicit, durabl
 - **Phase B — txhash → height index.** External-sort pipeline that turns Phase A's segments into the `txhash2txnum` RocksDB column family.
 - **Phase C — snapshot-based fast-sync.** Bootstraps the remaining on-disk state (`utxoset`, `headers`, `blkinfo`, `shist`, `txnum2txhash`) from bitcoind's own `dumptxoutset` snapshot plus `getblock verbosity=3` streaming, instead of replaying every block from genesis.
 
-Each phase writes durable progress markers; restart after crash resumes from the last committed checkpoint rather than starting over. Only at `PHASE_C_READY` does the Electrum RPC server bind — clients never see a partially-indexed node.
+Each phase writes durable progress markers; restart after crash resumes from the last committed checkpoint rather than starting over. Only at `PHASE_C_READY` does the Electrum RPC server bind — clients never see a partially-indexed node. After that, normal Fulcrum serving takes over with no further changes from this work.
 
-### 1.3 What stays unchanged
+### 1.4 What stays unchanged
 
 - **Strict mode is the default.** `progressive_boot_mode = strict` (default) preserves today's bit-for-bit behaviour. Every new code path is gated behind the progressive mode check. Operators who don't explicitly opt in see zero difference from current Fulcrum.
-- **Phase D (tip-serving, normal operation).** Once PHASE_C_READY is set, Fulcrum behaves exactly like it does today — serving Electrum protocol, following the tip via `addBlock()`, handling reorgs, subscriptions, etc. Progressive mode is a boot-time concern only; steady-state operation is identical.
+- **Steady-state serving.** Once PHASE_C_READY is set, Fulcrum behaves exactly like it does today — serving Electrum protocol, following the tip via `addBlock()`, handling reorgs, subscriptions, etc. Progressive mode is a boot-time concern only; nothing in steady-state operation is touched by this work.
 - **Electrum protocol.** No protocol changes. No new method-level readiness gates. No client-visible difference once the server is bound.
 
-### 1.4 What the user-facing operator switch looks like
+### 1.5 What the user-facing operator switch looks like
 
 ```
 progressive_boot_mode = progressive | strict     # default: strict
@@ -134,7 +140,8 @@ Operators who want the fast-sync path opt in explicitly with `progressive_boot_m
                            └──────────┬──────────┘
                                       ▼
                             RPC server binds
-                            Serving mode (Phase D)
+                            Normal Fulcrum operation
+                            (unchanged by this work)
 ```
 
 Key sequencing points:
