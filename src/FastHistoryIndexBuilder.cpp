@@ -22,6 +22,7 @@
 #include "BlockScanner.h"
 #include "Logger.h"
 #include "Mixins.h"
+#include "PhaseADerived.h"
 #include "PhaseASegmentReader.h"
 #include "Storage.h"
 #include "Util.h"
@@ -35,6 +36,8 @@
 #include <QTimer>
 #include <QVariantList>
 #include <QVariantMap>
+
+#include <QFileInfo>
 
 #include <algorithm>
 #include <utility>
@@ -78,14 +81,45 @@ bool FastHistoryIndexBuilder::start(QString *errorOut)
         return false;
     }
 
-    // --- Pre-pass: build the (height → txNum0) prefix-sum map from .paseg files.
+    // --- Pre-pass: obtain the (height → txNum0) prefix-sum + per-height hash
+    //     tables. Fast path: load `phase_a_derived.bin` (written at PHASE_A_READY)
+    //     which has the same data pre-computed. Slow path: scan `.paseg` segments
+    //     if the derived artefact is missing or invalid (old-format datadir or
+    //     a post-write corruption). The derived path saves minutes on mainnet
+    //     and is also the only viable path once `cleanupAfterPhaseBReady` has
+    //     deleted the segments.
     PhaseASegmentReader::PrefixSumResult psum;
-    QString psumErr;
-    Log() << "[C-HistoryIndexBuild] building (height → txNum0) prefix-sum from " << segmentDir;
     const Tic tPsum;
-    if (!PhaseASegmentReader::buildTxNum0PrefixSum(segmentDir, &psum, &psumErr)) {
-        if (errorOut) *errorOut = QStringLiteral("FastHistoryIndexBuilder: prefix-sum pre-pass failed: %1").arg(psumErr);
-        return false;
+    const QString derivedPath = QFileInfo(segmentDir).absoluteDir().absoluteFilePath(
+                                    QStringLiteral("phase_a_derived.bin"));
+    bool loadedFromDerived = false;
+    if (QFile::exists(derivedPath)) {
+        PhaseADerived::DerivedData data;
+        QString derivedErr;
+        if (PhaseADerived::read(derivedPath, &data, &derivedErr)) {
+            psum.txNum0ByHeight = std::move(data.txNum0ByHeight);
+            psum.blockHashByHeight = std::move(data.blockHashByHeight);
+            psum.maxHeight = data.endHeight;
+            psum.totalTxCount = data.totalTxCount;
+            psum.minHeight = 0;
+            psum.hasGap = false;
+            if (!psum.blockHashByHeight.empty())
+                psum.maxHeightHash = psum.blockHashByHeight.back();
+            loadedFromDerived = true;
+            Log() << "[C-HistoryIndexBuild] loaded phase_a_derived.bin (end_height="
+                  << psum.maxHeight << ", " << tPsum.msecStr() << " ms)";
+        } else {
+            Warning() << "[C-HistoryIndexBuild] phase_a_derived.bin present but unreadable ("
+                      << derivedErr << ") — falling back to .paseg scan";
+        }
+    }
+    if (!loadedFromDerived) {
+        QString psumErr;
+        Log() << "[C-HistoryIndexBuild] building (height → txNum0) prefix-sum from " << segmentDir;
+        if (!PhaseASegmentReader::buildTxNum0PrefixSum(segmentDir, &psum, &psumErr)) {
+            if (errorOut) *errorOut = QStringLiteral("FastHistoryIndexBuilder: prefix-sum pre-pass failed: %1").arg(psumErr);
+            return false;
+        }
     }
     if (psum.hasGap) {
         if (errorOut) *errorOut = QStringLiteral("FastHistoryIndexBuilder: Phase A segments have gaps — fast-sync cannot proceed");

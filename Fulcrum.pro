@@ -371,6 +371,7 @@ SOURCES += \
     Options.cpp \
     PackedNumView.cpp \
     PeerMgr.cpp \
+    PhaseADerived.cpp \
     PhaseASegmentReader.cpp \
     RollingBloomFilter.cpp \
     Rpa.cpp \
@@ -426,6 +427,7 @@ HEADERS += \
     Options.h \
     PackedNumView.h \
     PeerMgr.h \
+    PhaseADerived.h \
     PhaseASegmentReader.h \
     RollingBloomFilter.h \
     Rpa.h \

@@ -26,6 +26,8 @@
 #include "CoreUtxoSetReader.h"
 #include "FastHistoryIndexBuilder.h"
 #include "Mempool.h"
+#include "PhaseADerived.h"
+#include "PhaseASegmentReader.h"
 #include "SubsMgr.h"
 #include "ThreadPool.h"
 #include "ZmqSubNotifier.h"
@@ -74,6 +76,7 @@ constexpr int kPhaseManifestSchemaVersion = 1;
 const QString kPhaseManifestFileName = QStringLiteral("phase_manifest.json");
 const QString kPhaseBManifestFileName = QStringLiteral("phase_b_manifest.json");
 const QString kPhaseCManifestFileName = QStringLiteral("phase_c_manifest.json");
+const QString kPhaseADerivedFileName = QStringLiteral("phase_a_derived.bin");
 const QString kPhaseASegmentDirName = QStringLiteral("phase_a_segments");
 const QString kPhaseASegmentFilePattern = QStringLiteral("segment-*.paseg");
 const QString kPhaseAShardFilePattern = QStringLiteral("segment-shard-*.paseg");
@@ -764,6 +767,9 @@ bool Controller::performFastSyncCrashWipe()
     ok &= removeTree(datadir + QDir::separator() + QStringLiteral("fulc2_db"));
     // Phase A segment frames (durable Phase A capture state).
     ok &= removeTree(datadir + QDir::separator() + kPhaseASegmentDirName);
+    // Phase A derived artefact (prefix-sum + hash cache). Mirrors `.paseg`
+    // state, so wipe alongside it.
+    ok &= removeFile(phaseADerivedPath());
     // Phase manifests — these mirror DB state so wipe alongside the DB for consistency.
     ok &= removeFile(phaseAManifestPath());
     ok &= removeFile(phaseBManifestPath());
@@ -866,6 +872,23 @@ void Controller::cleanupAfterPhaseBReady()
     removeDirByPattern(phaseBMergedDirPath(), {QStringLiteral("merged-shard-*.pbmrun")}, kTag);
     removeFileAbs(options->datadir + QDir::separator() + kPhaseBRunManifestFileName, kTag);
     removeFileAbs(options->datadir + QDir::separator() + kPhaseBMergeManifestFileName, kTag);
+
+    // phase_a_segments/: `.paseg` files. Safe to delete once Phase B has ingested
+    // them and `phase_a_derived.bin` exists (see `writePhaseADerivedIfAbsent`).
+    // Phase C reads from the derived artefact instead, so segment files are no
+    // longer needed past this point. Deletion was previously deferred to
+    // PHASE_C_READY; moving it here frees 30-50 GiB of disk on mainnet hours
+    // earlier in the pipeline — meaningful for operators on tight disk. If the
+    // derived artefact is missing (old-format datadir, prior write failure),
+    // keep `.paseg` so Phase C's fallback scan path still works.
+    const QString derivedPath = phaseADerivedPath();
+    if (!QFile::exists(derivedPath)) {
+        Warning() << kTag << " phase_a_segments preserved at PHASE_B_READY — "
+                     "phase_a_derived.bin is missing and Phase C will fall back to segment scan.";
+    } else {
+        removeDirByPattern(phaseASegmentDirPath(),
+                           {kPhaseASegmentFilePattern, kPhaseAShardFilePattern}, kTag);
+    }
 }
 
 void Controller::cleanupAfterPhaseCReady()
@@ -873,11 +896,18 @@ void Controller::cleanupAfterPhaseCReady()
     static const QString kTag = QStringLiteral("[C-ValidateAndCommit]");
 
     if (!options->keepPhaseBuildArtifacts) {
-        // phase_a_segments/: `segment-*.paseg` (legacy) and `segment-shard-*.paseg` (current).
+        // phase_a_segments/: in the normal case these have already been cleaned
+        // at PHASE_B_READY (see `cleanupAfterPhaseBReady`). Retain the removal
+        // here as a safety net for the unusual case where PHASE_B_READY's
+        // cleanup skipped (e.g., phase_a_derived.bin was absent at the time).
         removeDirByPattern(phaseASegmentDirPath(),
                            {kPhaseASegmentFilePattern, kPhaseAShardFilePattern}, kTag);
+
+        // phase_a_derived.bin: no longer needed past PHASE_C_READY — the RocksDB
+        // CFs are authoritative from here on. Remove to free ~36 MiB on mainnet.
+        removeFileAbs(phaseADerivedPath(), kTag);
     } else {
-        Log() << kTag << " cleanup: phase_a_segments preserved "
+        Log() << kTag << " cleanup: phase_a_segments + phase_a_derived.bin preserved "
                  "(keep_phase_build_artifacts=true).";
     }
 
@@ -899,6 +929,65 @@ void Controller::cleanupAfterPhaseCReady()
 QString Controller::phaseAManifestPath() const
 {
     return options->datadir + QDir::separator() + kPhaseManifestFileName;
+}
+
+QString Controller::phaseADerivedPath() const
+{
+    return options->datadir + QDir::separator() + kPhaseADerivedFileName;
+}
+
+void Controller::writePhaseADerivedIfAbsent(unsigned endHeight)
+{
+    static const QString kTag = QStringLiteral("[A-BlockCapture]");
+    const QString dstPath = phaseADerivedPath();
+    if (QFile::exists(dstPath)) {
+        // Idempotent re-call from a subsequent PHASE_A_READY manifest write —
+        // the derived artefact is already present from a previous transition
+        // in this run. Nothing to do.
+        return;
+    }
+
+    const QString segmentDir = phaseASegmentDirPath();
+    PhaseASegmentReader::PrefixSumResult psum;
+    QString err;
+    const Tic tBuild;
+    if (!PhaseASegmentReader::buildTxNum0PrefixSum(segmentDir, &psum, &err)) {
+        // Non-fatal: `[C-HistoryIndexBuild]` will fall back to scanning `.paseg`
+        // directly. Log a warning so operators notice.
+        Warning() << kTag << " could not build phase_a_derived.bin prefix sum: " << err
+                  << " — `[C-HistoryIndexBuild]` will fall back to .paseg scan at startup.";
+        return;
+    }
+    if (psum.hasGap) {
+        Warning() << kTag << " phase_a_derived.bin skipped — .paseg scan reports gaps; "
+                     "`[C-HistoryIndexBuild]` will see the same gap and handle it.";
+        return;
+    }
+    if (psum.maxHeight != endHeight) {
+        // Gap-fill scenario (snapshot advanced past Phase A end). Phase C will
+        // stitch the gap from bitcoind at runtime; persist only what Phase A
+        // actually captured. The derived file is authoritative for
+        // `[0, psum.maxHeight]` and downstream code already knows how to
+        // extend beyond via `supplementalNTx`.
+        DebugM(kTag, " phase_a_derived.bin: Phase A end=", psum.maxHeight,
+               " differs from requested endHeight=", endHeight,
+               " — writing derived for Phase A's actual end; Controller/Phase C will gap-fill.");
+    }
+
+    PhaseADerived::DerivedData data;
+    data.endHeight = psum.maxHeight;
+    data.totalTxCount = psum.totalTxCount;
+    data.txNum0ByHeight = std::move(psum.txNum0ByHeight);
+    data.blockHashByHeight = std::move(psum.blockHashByHeight);
+
+    if (!PhaseADerived::write(dstPath, data, &err)) {
+        Warning() << kTag << " failed to write phase_a_derived.bin: " << err
+                  << " — `.paseg` segments remain the fallback.";
+        return;
+    }
+    Log() << kTag << " wrote phase_a_derived.bin (end_height=" << data.endHeight
+          << ", total_txs=" << data.totalTxCount
+          << ", " << tBuild.msecStr() << " ms).";
 }
 
 QString Controller::phaseBManifestPath() const
@@ -3863,6 +3952,16 @@ void Controller::persistPhaseAManifest(const QString &state, const std::optional
     {
         std::lock_guard g(phaseAManifestMut);
         phaseAManifestCache = std::move(toWrite);
+    }
+
+    // On the first PHASE_A_READY transition (and idempotent re-writes), stamp
+    // the derived prefix-sum + hash artefact to disk. See `phaseADerivedPath`
+    // doc-comment: this decouples Phase C from the `.paseg` lifecycle so `.paseg`
+    // can be deleted at PHASE_B_READY rather than PHASE_C_READY, and resume
+    // from a mid-Phase-C checkpoint (enhancements/04) can load the tables
+    // directly without a segment scan.
+    if (state == kPhaseManifestStateReady && phaseAReady && checkpointHeight.has_value()) {
+        writePhaseADerivedIfAbsent(*checkpointHeight);
     }
 }
 

@@ -341,6 +341,21 @@ private:
     QVariantMap phaseAManifestSnapshot() const;
     std::optional<unsigned> phaseAManifestCheckpointHeight() const;
     std::optional<unsigned> recoverPhaseACheckpointFromSegments();
+
+    /// `phase_a_derived.bin` artefact (see `PhaseADerived.h`). Written once per Phase A
+    /// run at the first `PHASE_A_READY` transition; preserves the prefix-sum + per-
+    /// height hash tables so that (a) `[C-HistoryIndexBuild]` can skip the `.paseg`
+    /// scan at startup, and (b) `.paseg` segments become safe to delete at
+    /// `PHASE_B_READY` rather than `PHASE_C_READY`. Missing-but-PHASE_A_READY means
+    /// an old-format datadir; `[C-HistoryIndexBuild]` will fall back to the segment
+    /// scan. Removed by `performFastSyncCrashWipe` and by `cleanupAfterPhaseCReady`.
+    QString phaseADerivedPath() const;
+    /// If `phase_a_derived.bin` doesn't already exist, scan `.paseg` segments to
+    /// rebuild the prefix-sum + hash tables and write the artefact atomically.
+    /// Idempotent — does nothing if the file already exists. Logs a warning on
+    /// failure but does not fail the caller; an absent derived artefact just means
+    /// later phases fall back to the slower segment-scan path.
+    void writePhaseADerivedIfAbsent(unsigned endHeight);
     QString phaseBManifestPath() const;
     std::optional<unsigned> phaseBManifestCheckpointHeight() const;
     QString phaseCManifestPath() const;
