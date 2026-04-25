@@ -2611,12 +2611,36 @@ bool Controller::runPhaseCFastPipeline(const QString &trigger)
         fastSyncState.runId = ctx.runId;
 
         if (!runPhaseCFastPipelineWithPath(ctx.existingSnapshotPath, trigger)) {
-            // Resume failed at the first hurdle — fall through to crash-wipe
-            // semantics on next boot by leaving the markers in place. The
-            // caller's normal fallback (runPhaseCProgressivePipeline) will
-            // grind via strict replay if it can.
+            // Resume failed AFTER the synchronous resume validation already
+            // succeeded (snapshot file present, manifest valid, derived OK).
+            // Whatever broke is async/transient — typically a bitcoind
+            // transport hiccup during the snapshot pre-check.
+            //
+            // CRITICAL: do NOT fall through to runPhaseCProgressivePipeline
+            // (strict replay). On a fresh run that path is safe because the
+            // utxoset CF is empty; on resume the partial Phase C state has
+            // ~hundreds of thousands of headers / shist entries written but
+            // an empty utxoset (UtxoBulkLoad never ran). Strict replay
+            // applies blocks via addBlock() against an empty utxoset and
+            // CORRUPTS the DB with double-spend false-positives within
+            // milliseconds (observed in practice during e2e testing).
+            //
+            // Instead: exit with code 42, leaving FAST_SYNC_IN_PROGRESS set
+            // so the next boot's crash-wipe fires cleanly. With docker
+            // restart=on-failure / systemd this auto-recovers.
+            Error() << "[C] resume path failed — refusing to fall through to "
+                       "strict replay (would corrupt the partial Phase C state "
+                       "on disk). Exiting with code 42 so the next boot crash-"
+                       "wipes and starts fresh. If this persists, set "
+                       "fastsync_force_crash_wipe=true in your conf to skip "
+                       "the resume attempt explicitly.";
             fastSyncPipelineActive = false;
-            return false;
+            QTimer::singleShot(0, qApp, []{ qApp->exit(42); });
+            // Return true to signal "do not run progressive replay fallback":
+            // we're exiting anyway, and a `false` here would cause the caller
+            // to dispatch addBlock() in the next event-loop iteration before
+            // the exit happens.
+            return true;
         }
         return true;
     }
@@ -4821,12 +4845,43 @@ void Controller::startup()
             // Progressive mode: snapshot fast-sync is the only Phase C dispatch at startup. If
             // it can't start, surface an operator-facing error. Mid-flight fallbacks inside the
             // fast-sync pipeline still call runPhaseCProgressivePipeline as a safety net.
-            if (!runPhaseCFastPipeline(QStringLiteral("startup"))) {
-                Error() << "[C] snapshot fast-sync could not start at startup. Check config "
-                        << "(bitcoind v25+ with `dumptxoutset`, `fastsync_dump_dir` mounted RW in "
-                        << "both containers). Set `progressive_boot_mode = strict` to fall back to "
-                        << "block-by-block indexing.";
-            }
+            //
+            // Two reasons to defer rather than call inline:
+            //   1. `bitcoindmgr` is constructed later in this same `startup()` call. Calling
+            //      `runPhaseCFastPipelineWithPath` inline sees `bitcoindmgr == nullptr` and
+            //      bails with "no BitcoinDMgr available".
+            //   2. Even after `bitcoindmgr` is constructed, its TCP connections to bitcoind
+            //      come up async — the first `gotFirstGoodConnection` signal arrives ~tens
+            //      of ms later. Calling Phase C before that signal causes "Unable to find
+            //      a good BitcoinD connection" transport failures on the snapshot pre-check
+            //      `getblockheader`.
+            //
+            // We hook into `gotFirstGoodConnection` from the not-yet-constructed bitcoindmgr
+            // via a deferred lambda: by the time the lambda runs, `bitcoindmgr` exists and
+            // we can connect a single-shot signal-slot pair to it. Use Qt::SingleShotConnection
+            // so the connection auto-disconnects after the first fire. This works for both
+            // the fresh-boot-with-PHASE_B_READY-already-set case (rare) and the resume case
+            // (the common reason to hit this branch).
+            QTimer::singleShot(0, this, [this]() {
+                if (!bitcoindmgr) {
+                    Error() << "[C] startup Phase C dispatch deferred but bitcoindmgr is still "
+                               "null after the next event-loop tick — internal sequencing bug.";
+                    return;
+                }
+                auto launch = [this]() {
+                    if (!runPhaseCFastPipeline(QStringLiteral("startup"))) {
+                        Error() << "[C] snapshot fast-sync could not start at startup. Check "
+                                   "config (bitcoind v25+ with `dumptxoutset`, `fastsync_dump_dir` "
+                                   "mounted RW in both containers). Set `progressive_boot_mode = "
+                                   "strict` to fall back to block-by-block indexing.";
+                    }
+                };
+                // If a connection is ALREADY good (race window between deferred fire and the
+                // signal-slot wiring) launch immediately; otherwise wait for the first
+                // good-connection signal. Either way we run exactly once.
+                connect(bitcoindmgr.get(), &BitcoinDMgr::gotFirstGoodConnection, this,
+                        [launch](quint64) { launch(); }, Qt::SingleShotConnection);
+            });
         }
         else if (phaseCReady) {
             const auto m = phaseCManifestSnapshot();
