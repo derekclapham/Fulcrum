@@ -2456,6 +2456,19 @@ bool Controller::runPhaseCProgressivePipeline(const QString &trigger)
         return false;
     if (!storage->isPhaseBReady() || storage->isPhaseCReady())
         return false;
+    // RESUME defense-in-depth guard. If we got here with `fastSyncResumeContext`
+    // populated, an upstream code path bypassed the explicit fallback guards.
+    // The DB has partial Phase C state with an empty utxoset; addBlock() will
+    // immediately FATAL-abort with double-spend false-positives. Refuse to
+    // run and exit 42 so the next boot's crash-wipe handles it cleanly.
+    if (fastSyncResumeContext.has_value()) {
+        Error() << "[C] runPhaseCProgressivePipeline called with active resume context — "
+                   "refusing (would addBlock() against an empty utxoset, corrupting the DB). "
+                   "Exiting with code 42 so next boot crash-wipes. This indicates an upstream "
+                   "code path missed a fastSyncResumeContext check; please report.";
+        QTimer::singleShot(0, qApp, []{ qApp->exit(42); });
+        return false;
+    }
 
     std::optional<unsigned> checkpoint;
     if (const auto tip = storage->latestTip().first; tip >= 0)
@@ -2774,6 +2787,23 @@ bool Controller::runPhaseCFastPipelineWithPath(const QString &snapshotPath, cons
     auto fallbackToProgressive = [this, trigger](const QString &why) {
         Warning() << "[C-SnapshotAcquisition] " << why << ". Falling back.";
         fastSyncPipelineActive = false;
+        // RESUME guard: when resume context is active, partial Phase C state
+        // (~hundreds of thousands of headers/shist entries with no utxoset)
+        // is on disk. runPhaseCProgressivePipeline calls addBlock() against
+        // an empty utxoset and immediately FATAL-aborts with "Failed to
+        // spend ..." within milliseconds, corrupting the DB.
+        // Exit with code 42 instead so the next boot's crash-wipe path
+        // fires cleanly. Operator can also set fastsync_force_crash_wipe=true
+        // to bypass any future resume attempt explicitly.
+        if (fastSyncResumeContext.has_value()) {
+            Error() << "[C] resume path failed at SnapshotAcquisition — refusing "
+                       "to fall through to strict replay (would corrupt the partial "
+                       "Phase C state on disk). Exiting with code 42 so the next "
+                       "boot crash-wipes and starts fresh. Set "
+                       "fastsync_force_crash_wipe=true to bypass resume explicitly.";
+            QTimer::singleShot(0, qApp, []{ qApp->exit(42); });
+            return;
+        }
         runPhaseCProgressivePipeline(trigger);
     };
 
@@ -4808,8 +4838,24 @@ void Controller::startup()
     QString startupState = kPhaseManifestStateBootstrap;
     if (phaseAReady) {
         startupState = kPhaseManifestStateReady;
-        if (startupTip >= 0)
+        // On RESUME, `storage->latestTip()` reflects HistoryIndexBuild's
+        // PARTIAL progress (e.g. h=54545 when killed mid-run) — NOT Phase A's
+        // actual capture endpoint (which was h=301588 in that example). The
+        // existing logic blindly used `startupTip` as the Phase A checkpoint,
+        // overwriting the correct manifest value with HistoryIndexBuild's
+        // partial tip. That made the [C-SnapshotAcquisition] gap-fill think
+        // Phase A only covered [0, 54545], compute a 246k-block "gap" up to
+        // the snapshot base, and dispatch a doomed RPC chain that
+        // ultimately corrupted the DB.
+        //
+        // Fix: when resume context is active, preserve the existing manifest
+        // checkpoint (which is Phase A's true endpoint from the prior run)
+        // rather than clobbering it with the post-resume storage tip.
+        if (fastSyncResumeContext.has_value() && startupCp.has_value()) {
+            startupCheckpoint = startupCp;
+        } else if (startupTip >= 0) {
             startupCheckpoint = unsigned(startupTip);
+        }
     } else {
         if (startupCp.has_value())
             startupCheckpoint = startupCp;
