@@ -961,11 +961,31 @@ bool FastHistoryIndexBuilder::writeCheckpointNow(QString *errorOut)
     }
     const QByteArray lastHashHex = blockHashByHeight[lastCompletedHeight].toHex();
 
+    // 0. Commit any in-flight WriteBatch BEFORE recording the manifest
+    //    height. Heights are added to the in-memory batch by drainCompleted-
+    //    Blocks but only become durable when commitBatch is called (which
+    //    fires when the batch hits kBatchBlockThreshold=100 blocks or
+    //    kBatchByteThreshold=32 MiB). Without this commit, `nextWriteHeight`
+    //    can be ahead of the actual durable headersDRA tail by up to
+    //    99 blocks. The resume path's applyFastSyncBlock would then see
+    //    "headersDRA expects next height N, got N+90" and abort the
+    //    rebuild — even though all the data is recoverable, the headersDRA
+    //    invariant doesn't tolerate skipped heights.
+    if (blocksInBatch > 0) {
+        QString commitErr;
+        if (!commitBatch(&commitErr)) {
+            if (errorOut) *errorOut = QStringLiteral("commitBatch (pre-checkpoint flush): %1").arg(commitErr);
+            return false;
+        }
+    }
+
     // 1. Flush hot CFs so the writes for this height are durable on disk
     //    before the manifest references them. Without this, a power loss
     //    between manifest commit and the next memtable flush would leave
     //    the manifest pointing at heights whose data isn't actually in
-    //    SST files yet.
+    //    SST files yet (RocksDB's WAL would still recover them on restart,
+    //    but we'd rather pay the small flush cost up-front than rely on
+    //    WAL replay across kill events).
     if (storage) {
         QString flushErr;
         if (!storage->flushHotFastSyncCFs(&flushErr)) {
