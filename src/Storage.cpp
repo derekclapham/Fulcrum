@@ -5369,6 +5369,36 @@ bool Storage::clearFastSyncSidecar(QString *errorOut)
     return true;
 }
 
+Storage::FastSyncBootState Storage::inspectFastSyncBootState(FastSyncSidecar *sidecarOut,
+                                                              QString *errorOut) const
+{
+    // No DB → no fast-sync state.
+    if (!p->db.meta) return FastSyncBootState::Absent;
+
+    // Read the extended sidecar first; treats schema / mode / refuse-to-start
+    // cases as `Unknown`. A `false` return from readFastSyncSidecar means a
+    // hard refusal (corrupt JSON or future schema) — propagate as `Unknown`
+    // with the upstream error message so callers can surface it verbatim.
+    FastSyncSidecar local{};
+    bool hasSidecar = false;
+    QString readErr;
+    if (!readFastSyncSidecar(&local, &hasSidecar, &readErr)) {
+        if (errorOut) *errorOut = readErr;
+        return FastSyncBootState::Unknown;
+    }
+    if (hasSidecar) {
+        if (sidecarOut) *sidecarOut = local;
+        return local.mode == FastSyncSidecarMode::Resumable
+                   ? FastSyncBootState::Resumable
+                   : FastSyncBootState::Clean;
+    }
+
+    // No extended sidecar — fall back to the legacy boolean. Old datadirs
+    // and runs that crashed before `writeFastSyncSidecar` was introduced land
+    // here; they must go through the existing crash-wipe path.
+    return isFastSyncInProgress() ? FastSyncBootState::Clean : FastSyncBootState::Absent;
+}
+
 bool Storage::flushHotFastSyncCFs(QString *errorOut)
 {
     if (!p->db.get()) {

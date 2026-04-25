@@ -657,6 +657,35 @@ public:
     /// pointing at heights whose memtable contents never landed on disk.
     bool flushHotFastSyncCFs(QString *errorOut);
 
+    /// High-level fast-sync state at boot. Computed from the meta-CF sidecar
+    /// + legacy `FAST_SYNC_IN_PROGRESS` boolean. Used by the Controller's
+    /// startup path to decide between "fresh boot", "crash-wipe and retry",
+    /// "attempt resume", or "refuse to start" (downgrade safety).
+    enum class FastSyncBootState {
+        /// No fast-sync state present (clean datadir, or post-PHASE_C_READY
+        /// after cleanup). Normal boot.
+        Absent,
+        /// Legacy `FAST_SYNC_IN_PROGRESS = true` flag set, but no extended
+        /// sidecar with `mode = resumable`. Existing crash-wipe path applies.
+        Clean,
+        /// Sidecar mode = `resumable`. Caller should attempt to load and
+        /// validate `phase_c_progress_manifest.json`; if anything fails, fall
+        /// through to crash-wipe (this state alone isn't a guarantee that
+        /// resume will succeed — the manifest, derived artefact, and
+        /// snapshot file all need to be intact).
+        Resumable,
+        /// Sidecar exists but its schema or `mode` value is newer/unknown
+        /// than this binary supports. Caller MUST refuse to start with an
+        /// actionable error rather than silently wipe — protects operators
+        /// from accidental data-loss on Fulcrum downgrades.
+        Unknown,
+    };
+    /// Compute the fast-sync boot state. On `Unknown`, `*errorOut` (if non-
+    /// null) is populated with a descriptive message that can be surfaced to
+    /// the operator. On any other state, `*sidecarOut` (if non-null) is
+    /// populated when present (`Clean` / `Resumable`).
+    FastSyncBootState inspectFastSyncBootState(FastSyncSidecar *sidecarOut, QString *errorOut) const;
+
 signals:
     /// Emitted as one of the last things in startup(), after the DB has been fully opened and is ready to go.
     void dbSuccessfullyOpened();

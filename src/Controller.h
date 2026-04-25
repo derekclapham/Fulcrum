@@ -360,6 +360,34 @@ private:
     /// `[C-HistoryIndexBuild]` checkpoint cadence; consumed by the resume
     /// path at boot. See `enhancements/04-phase-c-resumability-design.md`.
     QString phaseCProgressManifestPath() const;
+
+    /// Resume-time inputs gathered synchronously at boot from
+    /// `phase_c_progress_manifest.json` + meta-CF sidecar. Empty/absent on
+    /// fresh boots and on boots where `fastsync_force_crash_wipe = true` or
+    /// any validation step failed (the latter falls through to the existing
+    /// crash-wipe path).
+    struct FastSyncResumeContext {
+        QString runId;
+        quint32 snapshotBaseHeight = 0;
+        QByteArray snapshotBaseHashHex;
+        quint32 lastCompletedHeight = 0;
+        QByteArray lastCompletedBlockHashHex;
+        quint64 cumulativeTxsWritten = 0;
+        quint64 lastTxNumAssigned = 0;
+        QString existingSnapshotPath; ///< Absolute path to the leftover utxo.dat from the prior run.
+    };
+    std::optional<FastSyncResumeContext> fastSyncResumeContext;
+    /// Synchronously evaluate whether resume from the on-disk checkpoint is
+    /// viable. Sets `fastSyncResumeContext` on success. Returns:
+    ///   * `true`  if a populated context was produced — caller must SKIP
+    ///     the existing crash-wipe.
+    ///   * `false` if no resume is possible — caller proceeds with the
+    ///     existing crash-wipe (or a normal fresh boot if FAST_SYNC_IN_
+    ///     PROGRESS isn't set).
+    /// Throws `InternalError` on `Unknown` sidecar (downgrade safety): the
+    /// caller is expected to let the exception propagate to operator-facing
+    /// startup failure, NOT to fall through to a wipe.
+    bool tryLoadFastSyncResumeContext();
     /// If `phase_a_derived.bin` doesn't already exist, scan `.paseg` segments to
     /// rebuild the prefix-sum + hash tables and write the artefact atomically.
     /// Idempotent — does nothing if the file already exists. Logs a warning on

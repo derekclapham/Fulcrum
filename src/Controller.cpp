@@ -28,6 +28,7 @@
 #include "Mempool.h"
 #include "PhaseADerived.h"
 #include "PhaseASegmentReader.h"
+#include "PhaseCProgressManifest.h"
 #include "SubsMgr.h"
 #include "ThreadPool.h"
 #include "ZmqSubNotifier.h"
@@ -949,6 +950,119 @@ QString Controller::phaseADerivedPath() const
 QString Controller::phaseCProgressManifestPath() const
 {
     return options->datadir + QDir::separator() + kPhaseCProgressManifestFileName;
+}
+
+bool Controller::tryLoadFastSyncResumeContext()
+{
+    static const QString kTag = QStringLiteral("[C-resume]");
+    fastSyncResumeContext.reset();
+
+    if (!storage)
+        return false;
+    if (options->fastsyncForceCrashWipe) {
+        Log() << kTag << " fastsync_force_crash_wipe=true — skipping resume detection, "
+                         "falling through to crash-wipe.";
+        return false;
+    }
+
+    Storage::FastSyncSidecar sidecar;
+    QString sidecarErr;
+    const auto state = storage->inspectFastSyncBootState(&sidecar, &sidecarErr);
+    if (state == Storage::FastSyncBootState::Unknown) {
+        // Downgrade-safety refuse-to-start. Surface the upstream error verbatim
+        // — it's already operator-actionable.
+        throw InternalError(QStringLiteral("[C-resume] datadir requires a different Fulcrum "
+                                           "version: %1").arg(sidecarErr));
+    }
+    if (state != Storage::FastSyncBootState::Resumable)
+        return false;
+
+    // From here on every failure is non-fatal — we just bail out of resume and
+    // let the existing crash-wipe path take over. Log enough to make the
+    // decision visible in logs.
+    Log() << kTag << " sidecar mode=resumable, run_id=" << sidecar.runId
+          << " — validating on-disk state for resume.";
+
+    PhaseCProgressManifest::Data manifest;
+    QString readErr;
+    if (!PhaseCProgressManifest::read(phaseCProgressManifestPath(), &manifest, &readErr)) {
+        Warning() << kTag << " progress manifest unreadable (" << readErr
+                  << ") — falling through to crash-wipe.";
+        return false;
+    }
+    if (manifest.fastSyncRunId != sidecar.runId) {
+        Warning() << kTag << " manifest run_id=" << manifest.fastSyncRunId
+                  << " does not match sidecar run_id=" << sidecar.runId
+                  << " — falling through to crash-wipe.";
+        return false;
+    }
+    if (manifest.rocksdbOptsVersion != 1u) {
+        Warning() << kTag << " manifest rocksdb_opts_version=" << manifest.rocksdbOptsVersion
+                  << " (this binary supports 1) — falling through to crash-wipe.";
+        return false;
+    }
+
+    // phase_a_derived.bin must exist and be valid. We don't need to load the
+    // whole thing here — just verify the file passes its CRC + structure
+    // checks. That's a few seconds on mainnet.
+    {
+        PhaseADerived::DerivedData dummy;
+        QString derivedErr;
+        if (!PhaseADerived::read(phaseADerivedPath(), &dummy, &derivedErr)) {
+            Warning() << kTag << " phase_a_derived.bin unreadable (" << derivedErr
+                      << ") — falling through to crash-wipe.";
+            return false;
+        }
+        if (dummy.endHeight < manifest.lastCompletedHeight) {
+            Warning() << kTag << " derived end_height=" << dummy.endHeight
+                      << " < manifest last_completed_height=" << manifest.lastCompletedHeight
+                      << " (impossible — falling through to crash-wipe).";
+            return false;
+        }
+    }
+
+    // utxo.dat must still be present. If keep_fastsync_snapshot was off and
+    // the prior run somehow cleaned it, resume is impossible — re-acquiring
+    // the snapshot would mean the lastCompletedHeight prefix-sum is no longer
+    // aligned with the new snapshot's base height.
+    QString existingSnapshotPath;
+    if (!options->fastsyncSnapshotPath.isEmpty()) {
+        existingSnapshotPath = options->fastsyncSnapshotPath;
+    } else if (!options->fastsyncDumpDir.isEmpty()) {
+        existingSnapshotPath = options->fastsyncDumpDir + QDir::separator()
+                              + QStringLiteral("utxo.dat");
+    } else {
+        Warning() << kTag << " neither fastsync_snapshot_path nor fastsync_dump_dir is set — "
+                             "no path to look for the prior run's utxo.dat. Falling through.";
+        return false;
+    }
+    if (!QFile::exists(existingSnapshotPath)) {
+        Warning() << kTag << " expected snapshot at " << existingSnapshotPath
+                  << " is missing — falling through to crash-wipe.";
+        return false;
+    }
+
+    // All synchronous validations passed. The async pre-flight check (snapshot
+    // base hash still canonical at endHeight, per-height hashes still match)
+    // happens later in `[C-HistoryIndexBuild]`'s startup; if it fires reorg
+    // recovery or detects a deep reorg, the existing fallback paths apply.
+    FastSyncResumeContext ctx;
+    ctx.runId = sidecar.runId;
+    ctx.snapshotBaseHeight = manifest.snapshotBaseHeight;
+    ctx.snapshotBaseHashHex = manifest.snapshotBaseHashHex;
+    ctx.lastCompletedHeight = manifest.lastCompletedHeight;
+    ctx.lastCompletedBlockHashHex = manifest.lastCompletedBlockHashHex;
+    ctx.cumulativeTxsWritten = manifest.cumulativeTxsWritten;
+    ctx.lastTxNumAssigned = manifest.lastTxNumAssigned;
+    ctx.existingSnapshotPath = existingSnapshotPath;
+
+    Log() << kTag << " RESUME viable: run_id=" << ctx.runId
+          << ", snapshot_base_height=" << ctx.snapshotBaseHeight
+          << ", last_completed_height=" << ctx.lastCompletedHeight
+          << ", will resume from h=" << (ctx.lastCompletedHeight + 1u)
+          << " using existing snapshot " << ctx.existingSnapshotPath;
+    fastSyncResumeContext = std::move(ctx);
+    return true;
 }
 
 void Controller::writePhaseADerivedIfAbsent(unsigned endHeight)
@@ -2412,6 +2526,12 @@ bool Controller::runPhaseCFastPipeline(const QString &trigger)
     // defense-in-depth guard — if they DO fire, it means a non-startup code path somehow left
     // canonical DRAs non-empty or the marker set, and we must abort this attempt before
     // PhaseC-HistoryIndexBuild's appendHeader path corrupts the state further.
+    //
+    // EXCEPTION: when `fastSyncResumeContext` is populated (resume path), BOTH preconditions
+    // are expected to fire — we INTENTIONALLY want to proceed against a non-empty headers DRA
+    // (that's the whole point of resume) and the FAST_SYNC_IN_PROGRESS marker is preserved
+    // across the resume restart. Skip both guards on the resume branch.
+    const bool isResume = fastSyncResumeContext.has_value();
     const auto abortWithGuidance = [](const QString &reason) {
         Error() << "[C-SnapshotAcquisition] " << reason
                 << " The DB is in a half-synced state that the startup crash-recovery did not "
@@ -2419,16 +2539,18 @@ bool Controller::runPhaseCFastPipeline(const QString &trigger)
                 << "`progressive_boot_mode = strict` for a dependency-free resync. Exiting.";
         QTimer::singleShot(0, qApp, []{ qApp->quit(); });
     };
-    if (storage->isFastSyncInProgress()) {
-        abortWithGuidance(QStringLiteral("FAST_SYNC_IN_PROGRESS marker is set AFTER startup "
-                                         "crash-recovery — this should not happen."));
-        return true; // suppress fallback — we're exiting
-    }
-    if (const auto tipOpt = storage->latestHeight(); tipOpt.has_value()) {
-        abortWithGuidance(QStringLiteral("headers DRA is non-empty (latestHeight=%1) — "
-                                          "a prior sync started writing.")
-                              .arg(*tipOpt));
-        return true; // suppress fallback — we're exiting
+    if (!isResume) {
+        if (storage->isFastSyncInProgress()) {
+            abortWithGuidance(QStringLiteral("FAST_SYNC_IN_PROGRESS marker is set AFTER startup "
+                                             "crash-recovery — this should not happen."));
+            return true; // suppress fallback — we're exiting
+        }
+        if (const auto tipOpt = storage->latestHeight(); tipOpt.has_value()) {
+            abortWithGuidance(QStringLiteral("headers DRA is non-empty (latestHeight=%1) — "
+                                              "a prior sync started writing.")
+                                  .arg(*tipOpt));
+            return true; // suppress fallback — we're exiting
+        }
     }
 
     Log() << "[C] snapshot fast-sync start trigger: " << trigger;
@@ -2459,6 +2581,46 @@ bool Controller::runPhaseCFastPipeline(const QString &trigger)
     //
     // See enhancements/01-snapshot-fast-sync-spec.md (§"Phase C snapshot fast-sync pipeline" +
     // the "Auto RPC trigger" open item) for the design rationale behind branch 2.
+    // Resume path: a prior run wrote a phase_c_progress_manifest.json and the
+    // pre-flight at boot (`tryLoadFastSyncResumeContext`) confirmed that the
+    // existing utxo.dat is still on disk + the derived artefact + the manifest
+    // are all consistent. Skip the snapshot acquisition step entirely and feed
+    // the existing snapshot file straight into the pipeline with the resume
+    // height pivot.
+    if (isResume) {
+        const auto &ctx = *fastSyncResumeContext;
+        Log() << "[C] resume path: skipping dumptxoutset; reusing snapshot at "
+              << ctx.existingSnapshotPath;
+        // Stamp fastSyncState from the resume context so the rest of the
+        // pipeline (Phase C builder, post-build hooks) sees the same fields
+        // it would on a fresh run, plus the persisted run_id.
+        fastSyncState = FastSyncState{};
+        fastSyncState.trigger = trigger;
+        fastSyncState.snapshotPath = ctx.existingSnapshotPath;
+        fastSyncState.snapshotHeight = ctx.snapshotBaseHeight;
+        // Convert the persisted hex hash back to the internal byte order the
+        // rest of the pipeline expects (LE 32-byte). The hex form on disk is
+        // big-endian display; the in-memory `snapshotBaseBlockHash` is LE.
+        QByteArray be = QByteArray::fromHex(ctx.snapshotBaseHashHex);
+        if (be.size() == 32) {
+            QByteArray le(32, Qt::Uninitialized);
+            for (int i = 0; i < 32; ++i)
+                le[i] = be[31 - i];
+            fastSyncState.snapshotBaseBlockHash = le;
+        }
+        fastSyncState.runId = ctx.runId;
+
+        if (!runPhaseCFastPipelineWithPath(ctx.existingSnapshotPath, trigger)) {
+            // Resume failed at the first hurdle — fall through to crash-wipe
+            // semantics on next boot by leaving the markers in place. The
+            // caller's normal fallback (runPhaseCProgressivePipeline) will
+            // grind via strict replay if it can.
+            fastSyncPipelineActive = false;
+            return false;
+        }
+        return true;
+    }
+
     if (!options->fastsyncSnapshotPath.isEmpty()) {
         if (!runPhaseCFastPipelineWithPath(options->fastsyncSnapshotPath, trigger)) {
             // Sync failure — release interlock so caller's fallback to traditional Phase C
@@ -2535,23 +2697,32 @@ bool Controller::runPhaseCFastPipelineWithPath(const QString &snapshotPath, cons
 
     // Stash per-run state so the async chain below can find snapshotPath etc. without
     // recomputing it.
-    fastSyncState = FastSyncState{};
-    fastSyncState.trigger = trigger;
-    fastSyncState.snapshotPath = snapshotPath;
-    fastSyncState.snapshotBaseBlockHash = hdr.baseBlockHash;
-    // Mint a stable per-run UUID. Used by `[C-HistoryIndexBuild]`'s checkpoint
-    // writer to pair `phase_c_progress_manifest.json` with the meta-CF
-    // sidecar so the resume path can detect "this manifest is from a wiped
-    // run". Without braces, lower-case hex.
-    fastSyncState.runId = QUuid::createUuid().toString(QUuid::WithoutBraces).toLower();
+    //
+    // RESUME branch: `runPhaseCFastPipeline` already pre-populated
+    // `fastSyncState` with the persisted run_id + snapshot identity. Reset
+    // would clobber that, so we preserve the existing state on resume.
+    const bool isResume = fastSyncResumeContext.has_value();
+    if (!isResume) {
+        fastSyncState = FastSyncState{};
+        fastSyncState.trigger = trigger;
+        fastSyncState.snapshotPath = snapshotPath;
+        fastSyncState.snapshotBaseBlockHash = hdr.baseBlockHash;
+        // Mint a stable per-run UUID. Used by `[C-HistoryIndexBuild]`'s
+        // checkpoint writer to pair `phase_c_progress_manifest.json` with
+        // the meta-CF sidecar so the resume path can detect "this manifest
+        // is from a wiped run". Without braces, lower-case hex.
+        fastSyncState.runId = QUuid::createUuid().toString(QUuid::WithoutBraces).toLower();
+    }
     // Stamp the meta-CF sidecar in `clean` mode (no manifest yet). The first
     // successful checkpoint write upgrades it to `resumable`. A failure to
     // write the sidecar here is non-fatal — the legacy FAST_SYNC_IN_PROGRESS
     // boolean still triggers crash-wipe, which is the correct behavior when
-    // resume metadata is unavailable.
+    // resume metadata is unavailable. On resume we re-stamp the same run_id
+    // (which it already had) — harmless.
     if (storage) {
         Storage::FastSyncSidecar sc;
-        sc.mode = Storage::FastSyncSidecarMode::Clean;
+        sc.mode = isResume ? Storage::FastSyncSidecarMode::Resumable
+                            : Storage::FastSyncSidecarMode::Clean;
         sc.runId = fastSyncState.runId;
         sc.minFulcrumSchema = 1;
         QString scErr;
@@ -2969,8 +3140,21 @@ bool Controller::launchFastC3Builder(quint32 endHeight, const QString &trigger,
         for (int i = 0; i < 32; ++i)
             snapshotBaseHashBE[i] = fastSyncState.snapshotBaseBlockHash[31 - i];
     }
+    // Resume support: when `tryLoadFastSyncResumeContext` populated the resume
+    // context at boot, advance `startHeight` past the heights already
+    // committed in the prior run. The builder reads from this height onward
+    // and ignores already-written data — RocksDB's append-only DRAs naturally
+    // tolerate the existing entries since the resumed range starts above
+    // them. If the context is absent (fresh run) this defaults to 0.
+    const quint32 resumeStartHeight =
+        fastSyncResumeContext.has_value() ? (fastSyncResumeContext->lastCompletedHeight + 1u) : 0u;
+    if (fastSyncResumeContext.has_value()) {
+        Log() << "[C-HistoryIndexBuild] resume: startHeight=" << resumeStartHeight
+              << " (manifest last_completed_height=" << fastSyncResumeContext->lastCompletedHeight
+              << ", endHeight=" << endHeight << ")";
+    }
     fastC3Builder = std::make_unique<FastHistoryIndexBuilder>(
-        bitcoindmgr.get(), storage.get(), segmentDir, 0u, endHeight, inFlightDepth,
+        bitcoindmgr.get(), storage.get(), segmentDir, resumeStartHeight, endHeight, inFlightDepth,
         std::move(supplementalNTx), snapshotBaseHashBE, this);
 
     // Configure the builder's checkpoint cadence so a hard crash mid-Phase-C
@@ -4497,7 +4681,23 @@ void Controller::startup()
     if (storage->isFastSyncInProgress()) {
         const bool progressiveMode =
             options->progressiveBootMode == Options::ProgressiveBootMode::Progressive;
-        if (progressiveMode) {
+
+        // Resume detection runs AHEAD of the existing crash-wipe path. If a
+        // valid resumable manifest + sidecar exists (and the operator hasn't
+        // forced a wipe), skip the wipe entirely and let the rest of startup
+        // proceed with `fastSyncResumeContext` populated. The Phase C entry
+        // path consults that context to skip dumptxoutset and resume the
+        // builder from the manifest's `last_completed_height + 1`.
+        //
+        // `tryLoadFastSyncResumeContext` may throw `InternalError` on an
+        // unknown sidecar schema — that's the downgrade-safety refusal,
+        // intentionally allowed to propagate.
+        const bool resumeViable = progressiveMode && tryLoadFastSyncResumeContext();
+        if (resumeViable) {
+            Log() << "[crash-recovery] RESUME path active — skipping crash-wipe; "
+                     "[C-HistoryIndexBuild] will pick up at height "
+                  << (fastSyncResumeContext->lastCompletedHeight + 1u);
+        } else if (progressiveMode) {
             const int retryCount = readFastSyncRetryCount();
             if (retryCount >= 1) {
                 Error() << "[crash-recovery] FAST_SYNC_IN_PROGRESS marker is still set after "
@@ -4525,33 +4725,38 @@ void Controller::startup()
                       << "progressive-mode crash; wiping partial state for a clean strict-mode "
                       << "boot. This is not counted as a fast-sync retry.";
         }
-        if (!performFastSyncCrashWipe()) {
-            Error() << "[crash-recovery] wipe failed — could not clean partial fast-sync state. "
-                    << "Wipe the datadir manually (`rm -rf " << options->datadir
-                    << "`) and restart.";
-            throw InternalError(QStringLiteral("fast-sync crash recovery wipe failed"));
-        }
-        if (progressiveMode) {
-            // Persist the retry counter BEFORE re-opening storage, so a crash during the
-            // re-open is still counted and the next boot correctly sees retry >= 1.
-            if (!writeFastSyncRetryCount(readFastSyncRetryCount() + 1)) {
-                Error() << "[crash-recovery] could not persist retry sidecar — refusing to "
-                        << "retry without a durable counter (would risk an infinite wipe loop "
-                        << "on repeated crashes). Wipe the datadir manually and restart.";
-                throw InternalError(QStringLiteral("could not persist fast-sync retry sidecar"));
+        if (!resumeViable) {
+            if (!performFastSyncCrashWipe()) {
+                Error() << "[crash-recovery] wipe failed — could not clean partial fast-sync state. "
+                        << "Wipe the datadir manually (`rm -rf " << options->datadir
+                        << "`) and restart.";
+                throw InternalError(QStringLiteral("fast-sync crash recovery wipe failed"));
             }
-        } else {
-            // Strict mode: clear any stale progressive-mode counter.
-            clearFastSyncRetryCount();
+            if (progressiveMode) {
+                // Persist the retry counter BEFORE re-opening storage, so a crash during the
+                // re-open is still counted and the next boot correctly sees retry >= 1.
+                if (!writeFastSyncRetryCount(readFastSyncRetryCount() + 1)) {
+                    Error() << "[crash-recovery] could not persist retry sidecar — refusing to "
+                            << "retry without a durable counter (would risk an infinite wipe loop "
+                            << "on repeated crashes). Wipe the datadir manually and restart.";
+                    throw InternalError(QStringLiteral("could not persist fast-sync retry sidecar"));
+                }
+            } else {
+                // Strict mode: clear any stale progressive-mode counter.
+                clearFastSyncRetryCount();
+            }
+            Log() << "[crash-recovery] wipe complete; re-opening storage on clean datadir...";
+            storage = std::make_shared<Storage>(options);
+            conns += connect(storage.get(), &Storage::dbSuccessfullyOpened, this,
+                             &Controller::dbSuccessfullyOpened, Qt::DirectConnection);
+            storage->startup(); // may throw
+            Log() << "[crash-recovery] storage re-opened clean; proceeding with fresh "
+                  << (progressiveMode ? "progressive" : "strict")
+                  << " boot (Phase A will re-capture from zero).";
         }
-        Log() << "[crash-recovery] wipe complete; re-opening storage on clean datadir...";
-        storage = std::make_shared<Storage>(options);
-        conns += connect(storage.get(), &Storage::dbSuccessfullyOpened, this,
-                         &Controller::dbSuccessfullyOpened, Qt::DirectConnection);
-        storage->startup(); // may throw
-        Log() << "[crash-recovery] storage re-opened clean; proceeding with fresh "
-              << (progressiveMode ? "progressive" : "strict")
-              << " boot (Phase A will re-capture from zero).";
+        // resumeViable: storage stays open, fastSyncResumeContext is populated,
+        // PHASE_A_READY/PHASE_B_READY in meta CF route normal startup directly
+        // to runPhaseCFastPipeline which inspects fastSyncResumeContext below.
     }
 
     loadPhaseAManifestFromDisk();
