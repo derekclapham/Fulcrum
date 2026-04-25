@@ -193,6 +193,17 @@ private:
     void onBlockhashResult(uint32_t height, const QByteArray &hashHex);
     void onBlockResult(uint32_t height, const QVariantMap &response);
     void onRpcFailure(uint32_t height, const QString &where, const QString &err);
+    /// Classify an RPC failure message as transient (recoverable via retry) or
+    /// permanent. Transient = `bitcoind` is alive but momentarily slow/unreachable
+    /// (request timeout, transport-level hiccup, connection drop). Permanent =
+    /// the error is a substantive RPC-level problem (block not found, parse
+    /// failure, etc.) that retries can't fix.
+    bool isTransientRpcError(const QString &err) const;
+    /// Schedule a retry of the getblockhash → getblock chain for `height` after
+    /// an exponentially-backed-off delay. Idempotent: re-fires the entire chain
+    /// from `fireFetchForHeight` (re-doing a successful getblockhash before a
+    /// failed getblock is cheap, simpler than tracking which step failed).
+    void scheduleRpcRetry(uint32_t height, const QString &where, unsigned attemptNumber);
     /// Drain any consecutive heights starting from `nextWriteHeight` out of the `completed`
     /// reorder buffer into the batch. Calls `Storage::applyFastSyncBlock` in height order.
     /// Returns false on write-side error (stream has ended for this run); caller surfaces.
@@ -255,6 +266,19 @@ private:
     bool cancelled = false;
     bool done = false;
 
+    // ----- Transient-error retry state -------------------------------------
+    /// Per-height count of in-flight retry attempts. Reset (erased) when the
+    /// height successfully lands in `onBlockResult`. Bounded by
+    /// `kMaxRpcRetriesPerHeight` so a height that can't be fetched even after
+    /// the full backoff window surfaces as a clean abort instead of looping.
+    std::map<uint32_t, unsigned> rpcRetriesPerHeight;
+    /// Total transient retries consumed across all heights this run. The
+    /// per-height budget catches "this specific block is wedged"; the global
+    /// budget catches "bitcoind is fundamentally broken right now" — without
+    /// it, a slow node could trickle through `kMaxRpcRetriesPerHeight` retries
+    /// at every single height for hours and never make real progress.
+    unsigned totalRpcRetries = 0;
+
     // ----- Reorg-recovery state (populated only when pre-flight fires recovery) -----
     /// Number of recovery attempts consumed in THIS builder invocation. Bounded by
     /// kMaxReorgRecoveryAttempts to avoid looping forever against an unstable
@@ -298,4 +322,25 @@ private:
     /// Max concurrent getblockhash+getblock pairs during recovery capture. Small
     /// fixed cap because the range is bounded by `kReorgRecoveryDepthCap` anyway.
     static constexpr unsigned kReorgCaptureInFlight = 4;
+
+    // ----- Transient-error retry tunables ----------------------------------
+    /// Per-height retry budget for transient RPC failures. 5 attempts × the
+    /// exponential delay schedule below covers ~62 s of cumulative backoff,
+    /// long enough to ride out short bitcoind load spikes (compaction churn,
+    /// peer reconnects) without hiding a genuinely broken node behind hours
+    /// of useless retries.
+    static constexpr unsigned kMaxRpcRetriesPerHeight = 5;
+    /// Global retry budget across all heights. Sized for a long mainnet sync
+    /// where a handful of transient hiccups per million blocks is plausible.
+    /// Hitting this means bitcoind is consistently misbehaving and falling
+    /// out to the existing crash-wipe / strict-fallback path is correct.
+    static constexpr unsigned kMaxTotalRpcRetries = 200;
+    /// Initial backoff before the first retry. Doubles each subsequent attempt
+    /// (2 s → 4 s → 8 s → 16 s → 32 s, capped at `kMaxRpcRetryDelayMs`). Plus
+    /// ±25 % jitter so concurrent in-flight requests don't synchronise their
+    /// retries into a thundering herd.
+    static constexpr int kInitialRpcRetryDelayMs = 2'000;
+    /// Cap on the per-attempt delay. Beyond a minute we'd rather give up the
+    /// retry budget and abort cleanly than sit on a wedged RPC chain.
+    static constexpr int kMaxRpcRetryDelayMs = 60'000;
 };

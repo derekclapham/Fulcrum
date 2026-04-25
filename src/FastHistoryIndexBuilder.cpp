@@ -31,6 +31,8 @@
 #include <rocksdb/write_batch.h>
 
 #include <QByteArray>
+#include <QRandomGenerator>
+#include <QTimer>
 #include <QVariantList>
 #include <QVariantMap>
 
@@ -675,6 +677,11 @@ void FastHistoryIndexBuilder::onBlockResult(uint32_t height, const QVariantMap &
     // Parked completed block; drain any in-order prefix.
     completed.emplace(height, std::move(parsed));
 
+    // Free this height's transient-retry budget tracking now that it's safely
+    // landed. The global counter (`totalRpcRetries`) is intentionally NOT reset
+    // — it tracks lifetime retries so a slow node can't trickle-retry forever.
+    rpcRetriesPerHeight.erase(height);
+
     // This fetch is no longer in flight; we'll top up after draining.
     Q_ASSERT(inFlightCount > 0);
     --inFlightCount;
@@ -742,8 +749,74 @@ bool FastHistoryIndexBuilder::drainCompletedBlocks(QString *errorOut)
     return true;
 }
 
+bool FastHistoryIndexBuilder::isTransientRpcError(const QString &err) const
+{
+    // Treat as transient anything that signals "bitcoind is alive but momentarily
+    // unable to answer this request". The big two we see in practice:
+    //   - "bitcoind request timed out" — emitted by BitcoinDMgr's
+    //     requestTimeoutChecker when no response arrives within the per-request
+    //     deadline. Common during compaction churn or post-IBD peer reshuffle.
+    //   - "transport failure" / connection-related strings — emitted on socket
+    //     resets and dropped connections during normal HTTP keep-alive cycling.
+    // Substantive RPC errors (block not found, parse error, RPC -32xxx) are
+    // caller bugs or true reorgs; retrying won't help and would mask them.
+    return err.contains(QStringLiteral("timed out"), Qt::CaseInsensitive)
+        || err.contains(QStringLiteral("transport failure"), Qt::CaseInsensitive)
+        || err.contains(QStringLiteral("connection"), Qt::CaseInsensitive);
+}
+
+void FastHistoryIndexBuilder::scheduleRpcRetry(uint32_t height, const QString &where, unsigned attemptNumber)
+{
+    // Exponential backoff: 2 s, 4 s, 8 s, 16 s, 32 s, capped at kMaxRpcRetryDelayMs.
+    int baseMs = kInitialRpcRetryDelayMs;
+    for (unsigned i = 1; i < attemptNumber && baseMs < kMaxRpcRetryDelayMs; ++i)
+        baseMs = std::min(baseMs * 2, kMaxRpcRetryDelayMs);
+    // ±25 % jitter so concurrent in-flight retries don't synchronise into bursts.
+    const int jitterRange = std::max(1, baseMs / 4);
+    const int jitter = QRandomGenerator::global()->bounded(2 * jitterRange + 1) - jitterRange;
+    const int delayMs = std::max(0, baseMs + jitter);
+
+    Warning() << "[C-HistoryIndexBuild] transient " << where << " at block " << height
+              << " (attempt " << attemptNumber << "/" << kMaxRpcRetriesPerHeight
+              << ", " << totalRpcRetries << "/" << kMaxTotalRpcRetries << " global): "
+              << "retrying in " << delayMs << " ms";
+
+    // QTimer::singleShot with `this` as receiver auto-disconnects if `this` is
+    // destroyed mid-wait, so the lambda is safe even if the builder gets killed.
+    QTimer::singleShot(delayMs, this, [this, height]() {
+        if (cancelled || done) return;
+        // Restart the chain from getblockhash. RPCs are cheap and exceptional,
+        // simpler to re-fire the whole chain than to track which step failed.
+        // Note: this means we count one transient retry per failed CHAIN, not
+        // per failed RPC — fine, because each chain has a single failure point
+        // in practice.
+        fireFetchForHeight(height);
+    });
+}
+
 void FastHistoryIndexBuilder::onRpcFailure(uint32_t height, const QString &where, const QString &err)
 {
+    if (cancelled || done) return;
+
+    if (isTransientRpcError(err)) {
+        const unsigned attempt = ++rpcRetriesPerHeight[height];
+        if (attempt <= kMaxRpcRetriesPerHeight && totalRpcRetries < kMaxTotalRpcRetries) {
+            ++totalRpcRetries;
+            scheduleRpcRetry(height, where, attempt);
+            return;
+        }
+        // Budget exhausted. Surface a descriptive abort so operators see WHY
+        // we gave up (versus a single-shot timeout that hides retry context).
+        finishWithError(QStringLiteral("%1 at block %2 failed: %3 "
+                                       "(transient retry budget exhausted: %4 attempts at this height, "
+                                       "%5/%6 global retries)")
+                            .arg(where).arg(height).arg(err)
+                            .arg(attempt).arg(totalRpcRetries).arg(kMaxTotalRpcRetries));
+        return;
+    }
+
+    // Non-transient errors abort immediately — the existing crash-wipe / strict
+    // fallback paths are the right behaviour for genuine RPC-level problems.
     finishWithError(QStringLiteral("%1 at block %2 failed: %3").arg(where).arg(height).arg(err));
 }
 
