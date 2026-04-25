@@ -1768,6 +1768,44 @@ void App::parseArgs()
         });
     }
 
+    // conf: fastsync_checkpoint_block_interval
+    if (conf.hasValue("fastsync_checkpoint_block_interval")) {
+        bool ok = false;
+        const unsigned n = conf.value("fastsync_checkpoint_block_interval").toUInt(&ok);
+        if (!ok || !Options::isFastsyncCheckpointBlockIntervalInRange(n))
+            throw BadArgs(QString("fastsync_checkpoint_block_interval: bad value \"%1\" "
+                                  "(expected 0 for disabled, or 1..%2)")
+                          .arg(conf.value("fastsync_checkpoint_block_interval"))
+                          .arg(Options::fastsyncCheckpointBlockIntervalMax));
+        options->fastsyncCheckpointBlockInterval = n;
+        Util::AsyncOnObject(this, [n] { DebugM("config: fastsync_checkpoint_block_interval = ", n); });
+    }
+
+    // conf: fastsync_checkpoint_time_secs
+    if (conf.hasValue("fastsync_checkpoint_time_secs")) {
+        bool ok = false;
+        const unsigned n = conf.value("fastsync_checkpoint_time_secs").toUInt(&ok);
+        if (!ok || !Options::isFastsyncCheckpointTimeSecsInRange(n))
+            throw BadArgs(QString("fastsync_checkpoint_time_secs: bad value \"%1\" "
+                                  "(expected 0 for disabled, or 1..%2)")
+                          .arg(conf.value("fastsync_checkpoint_time_secs"))
+                          .arg(Options::fastsyncCheckpointTimeSecsMax));
+        options->fastsyncCheckpointTimeSecs = n;
+        Util::AsyncOnObject(this, [n] { DebugM("config: fastsync_checkpoint_time_secs = ", n); });
+    }
+
+    // conf: fastsync_force_crash_wipe
+    if (conf.hasValue("fastsync_force_crash_wipe")) {
+        bool ok = false;
+        const bool v = conf.boolValue("fastsync_force_crash_wipe",
+                                      Options::defaultFastsyncForceCrashWipe, &ok);
+        if (!ok)
+            throw BadArgs(QString("fastsync_force_crash_wipe: bad value \"%1\" (expected boolean)")
+                          .arg(conf.value("fastsync_force_crash_wipe")));
+        options->fastsyncForceCrashWipe = v;
+        Util::AsyncOnObject(this, [v] { DebugM("config: fastsync_force_crash_wipe = ", v); });
+    }
+
     // conf: keep_phase_build_artifacts
     if (conf.hasValue("keep_phase_build_artifacts")) {
         bool ok = false;

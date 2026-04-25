@@ -40,6 +40,7 @@
 #include <QDateTime>
 #include <QDir>
 #include <QDataStream>
+#include <QUuid>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonDocument>
@@ -77,6 +78,7 @@ const QString kPhaseManifestFileName = QStringLiteral("phase_manifest.json");
 const QString kPhaseBManifestFileName = QStringLiteral("phase_b_manifest.json");
 const QString kPhaseCManifestFileName = QStringLiteral("phase_c_manifest.json");
 const QString kPhaseADerivedFileName = QStringLiteral("phase_a_derived.bin");
+const QString kPhaseCProgressManifestFileName = QStringLiteral("phase_c_progress_manifest.json");
 const QString kPhaseASegmentDirName = QStringLiteral("phase_a_segments");
 const QString kPhaseASegmentFilePattern = QStringLiteral("segment-*.paseg");
 const QString kPhaseAShardFilePattern = QStringLiteral("segment-shard-*.paseg");
@@ -774,6 +776,8 @@ bool Controller::performFastSyncCrashWipe()
     ok &= removeFile(phaseAManifestPath());
     ok &= removeFile(phaseBManifestPath());
     ok &= removeFile(phaseCManifestPath());
+    // Phase C progress manifest (resumability checkpoint) — same reasoning.
+    ok &= removeFile(phaseCProgressManifestPath());
     // Partial fast-sync dump. Only the .partial; leave any completed utxo.dat alone — operator
     // may want to keep it (though we'll happily regenerate it on retry).
     if (!options->fastsyncDumpDir.isEmpty()) {
@@ -906,6 +910,12 @@ void Controller::cleanupAfterPhaseCReady()
         // phase_a_derived.bin: no longer needed past PHASE_C_READY — the RocksDB
         // CFs are authoritative from here on. Remove to free ~36 MiB on mainnet.
         removeFileAbs(phaseADerivedPath(), kTag);
+        // phase_c_progress_manifest.json: resumability checkpoint, no longer
+        // needed past PHASE_C_READY (the sidecar entry in meta CF was already
+        // cleared atomically with the PHASE_C_READY flip in
+        // commitFastSyncReady). Remove the on-disk manifest too so the next
+        // run starts clean.
+        removeFileAbs(phaseCProgressManifestPath(), kTag);
     } else {
         Log() << kTag << " cleanup: phase_a_segments + phase_a_derived.bin preserved "
                  "(keep_phase_build_artifacts=true).";
@@ -934,6 +944,11 @@ QString Controller::phaseAManifestPath() const
 QString Controller::phaseADerivedPath() const
 {
     return options->datadir + QDir::separator() + kPhaseADerivedFileName;
+}
+
+QString Controller::phaseCProgressManifestPath() const
+{
+    return options->datadir + QDir::separator() + kPhaseCProgressManifestFileName;
 }
 
 void Controller::writePhaseADerivedIfAbsent(unsigned endHeight)
@@ -2524,6 +2539,28 @@ bool Controller::runPhaseCFastPipelineWithPath(const QString &snapshotPath, cons
     fastSyncState.trigger = trigger;
     fastSyncState.snapshotPath = snapshotPath;
     fastSyncState.snapshotBaseBlockHash = hdr.baseBlockHash;
+    // Mint a stable per-run UUID. Used by `[C-HistoryIndexBuild]`'s checkpoint
+    // writer to pair `phase_c_progress_manifest.json` with the meta-CF
+    // sidecar so the resume path can detect "this manifest is from a wiped
+    // run". Without braces, lower-case hex.
+    fastSyncState.runId = QUuid::createUuid().toString(QUuid::WithoutBraces).toLower();
+    // Stamp the meta-CF sidecar in `clean` mode (no manifest yet). The first
+    // successful checkpoint write upgrades it to `resumable`. A failure to
+    // write the sidecar here is non-fatal — the legacy FAST_SYNC_IN_PROGRESS
+    // boolean still triggers crash-wipe, which is the correct behavior when
+    // resume metadata is unavailable.
+    if (storage) {
+        Storage::FastSyncSidecar sc;
+        sc.mode = Storage::FastSyncSidecarMode::Clean;
+        sc.runId = fastSyncState.runId;
+        sc.minFulcrumSchema = 1;
+        QString scErr;
+        if (!storage->writeFastSyncSidecar(sc, &scErr)) {
+            Warning() << "[C-SnapshotAcquisition] could not write fast-sync sidecar (run_id="
+                      << fastSyncState.runId << "): " << scErr
+                      << " — proceeding without resumability for this run.";
+        }
+    }
 
     // Resolve snapshot height via getblockheader RPC, then launch the full pipeline.
     // The snapshot header carries the base block hash in internal byte order. Bitcoind's RPC
@@ -2934,7 +2971,25 @@ bool Controller::launchFastC3Builder(quint32 endHeight, const QString &trigger,
     }
     fastC3Builder = std::make_unique<FastHistoryIndexBuilder>(
         bitcoindmgr.get(), storage.get(), segmentDir, 0u, endHeight, inFlightDepth,
-        std::move(supplementalNTx), std::move(snapshotBaseHashBE), this);
+        std::move(supplementalNTx), snapshotBaseHashBE, this);
+
+    // Configure the builder's checkpoint cadence so a hard crash mid-Phase-C
+    // can resume from `phase_c_progress_manifest.json` rather than re-running
+    // the entire main scan. Run ID is the existing fastSyncState run UUID
+    // (minted at Phase C start by the Controller — see runPhaseCFastPipeline).
+    // Empty runId means we're in a smoke / unit-test path that hasn't set one
+    // up; checkpointing is implicitly disabled in that case (manifestPath
+    // stays empty).
+    if (!fastSyncState.runId.isEmpty()) {
+        FastHistoryIndexBuilder::CheckpointSettings cps;
+        cps.runId = fastSyncState.runId;
+        cps.manifestPath = phaseCProgressManifestPath();
+        cps.snapshotBaseHeight = endHeight;
+        cps.snapshotBaseHashHex = snapshotBaseHashBE.toHex();
+        cps.blockInterval = options->fastsyncCheckpointBlockInterval;
+        cps.timeSecs = options->fastsyncCheckpointTimeSecs;
+        fastC3Builder->setCheckpointSettings(std::move(cps));
+    }
 
     connect(fastC3Builder.get(), &FastHistoryIndexBuilder::progress, this,
             [lastTs = Util::getTimeSecs(), lastTxs = quint64(0), lastHeight = quint32(0)]

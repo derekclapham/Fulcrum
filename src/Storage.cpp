@@ -55,6 +55,8 @@
 #include <QByteArray>
 #include <QDir>
 #include <QFileInfo>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QRandomGenerator> // used by bulkLoadUtxosFromSnapshot's sampled validator
 #include <QStorageInfo> // used to check disk size when upgrading db from Fulcrum 1.x -> 2.x
 #include <QSysInfo>
@@ -169,6 +171,7 @@ namespace {
     static const rocksdb::Slice kMeta{"meta"}, kDirty{"dirty"}, kUtxoCount{"utxo_count"}, kRpaNeedsFullCheck{"rpa_needs_full_check"},
                                 kPhaseAReady{"PHASE_A_READY"}, kPhaseBReady{"PHASE_B_READY"}, kPhaseCReady{"PHASE_C_READY"},
                                 kFastSyncInProgress{"FAST_SYNC_IN_PROGRESS"},
+                                kFastSyncSidecar{"fast_sync_sidecar"},  // JSON blob (resumability schema, see Storage::FastSyncSidecar)
                                 kTrue(reinterpret_cast<const char *>(&trueMem), sizeof(trueMem)),
                                 kFalse(reinterpret_cast<const char *>(&falseMem), sizeof(falseMem));
     static const QByteArray kPhaseBTxHashHeightPrefix{"phase_b_txh:"};
@@ -5258,6 +5261,147 @@ bool Storage::isFastSyncInProgress() const
     return opt.value_or(false);
 }
 
+namespace {
+// Highest sidecar `min_fulcrum_schema` this binary knows how to interpret.
+// Bump in lockstep with any incompatible change to FastSyncSidecar / Phase C
+// progress manifest semantics. A sidecar carrying a higher value triggers
+// `readFastSyncSidecar` to refuse-to-start at boot (downgrade safety).
+constexpr quint32 kFastSyncSidecarSupportedMaxSchema = 1;
+} // namespace
+
+bool Storage::writeFastSyncSidecar(const FastSyncSidecar &sidecar, QString *errorOut)
+{
+    if (!p->db.meta) {
+        if (errorOut) *errorOut = QStringLiteral("Storage::writeFastSyncSidecar: meta CF not open");
+        return false;
+    }
+
+    QJsonObject obj;
+    obj.insert("schema_version", qint64(kFastSyncSidecarSupportedMaxSchema));
+    obj.insert("min_fulcrum_schema", qint64(sidecar.minFulcrumSchema));
+    obj.insert("mode", sidecar.mode == FastSyncSidecarMode::Resumable
+                          ? QStringLiteral("resumable")
+                          : QStringLiteral("clean"));
+    obj.insert("run_id", sidecar.runId);
+    const auto json = QJsonDocument(obj).toJson(QJsonDocument::Compact);
+
+    rocksdb::Slice slice(json.constData(), size_t(json.size()));
+    if (auto st = p->db->Put(p->db.defWriteOpts, p->db.meta, kFastSyncSidecar, slice); !st.ok()) {
+        if (errorOut) *errorOut = QStringLiteral("Storage::writeFastSyncSidecar: rocksdb Put failed: %1")
+                                      .arg(StatusString(st));
+        return false;
+    }
+    return true;
+}
+
+bool Storage::readFastSyncSidecar(FastSyncSidecar *out, bool *hasSidecar, QString *errorOut) const
+{
+    if (hasSidecar) *hasSidecar = false;
+    if (!out || !hasSidecar) {
+        if (errorOut) *errorOut = QStringLiteral("Storage::readFastSyncSidecar: null arguments");
+        return false;
+    }
+    if (!p->db.meta) {
+        // No DB → no sidecar; treat as absent rather than an error.
+        return true;
+    }
+    std::string raw;
+    auto st = p->db->Get(p->db.defReadOpts, p->db.meta, kFastSyncSidecar, &raw);
+    if (st.IsNotFound()) {
+        return true; // *hasSidecar stays false
+    }
+    if (!st.ok()) {
+        if (errorOut) *errorOut = QStringLiteral("Storage::readFastSyncSidecar: rocksdb Get failed: %1")
+                                      .arg(StatusString(st));
+        return false;
+    }
+
+    QJsonParseError parseErr{};
+    const auto doc = QJsonDocument::fromJson(QByteArray::fromStdString(raw), &parseErr);
+    if (parseErr.error != QJsonParseError::NoError || !doc.isObject()) {
+        if (errorOut) *errorOut = QStringLiteral("Storage::readFastSyncSidecar: corrupt JSON in meta CF: %1")
+                                      .arg(parseErr.errorString());
+        return false;
+    }
+    const QJsonObject obj = doc.object();
+    const auto modeVal = obj.value(QStringLiteral("mode"));
+    const auto runIdVal = obj.value(QStringLiteral("run_id"));
+    const auto minSchemaVal = obj.value(QStringLiteral("min_fulcrum_schema"));
+    if (!modeVal.isString() || !runIdVal.isString() || !minSchemaVal.isDouble()) {
+        if (errorOut) *errorOut = QStringLiteral("Storage::readFastSyncSidecar: required fields missing or wrong type");
+        return false;
+    }
+    const quint32 minSchema = quint32(minSchemaVal.toDouble());
+    if (minSchema > kFastSyncSidecarSupportedMaxSchema) {
+        if (errorOut) *errorOut = QStringLiteral("Storage::readFastSyncSidecar: datadir requires Fulcrum sidecar schema "
+                                                 ">=%1 but this binary supports up to %2 — upgrade Fulcrum or manually "
+                                                 "wipe the datadir to start fresh")
+                                      .arg(minSchema).arg(kFastSyncSidecarSupportedMaxSchema);
+        return false;
+    }
+    const QString modeStr = modeVal.toString();
+    if (modeStr != QStringLiteral("clean") && modeStr != QStringLiteral("resumable")) {
+        if (errorOut) *errorOut = QStringLiteral("Storage::readFastSyncSidecar: unknown mode '%1' — refusing to start "
+                                                 "(upgrade Fulcrum or manually wipe the datadir to clear this state)")
+                                      .arg(modeStr);
+        return false;
+    }
+    out->mode = (modeStr == QStringLiteral("resumable")) ? FastSyncSidecarMode::Resumable
+                                                         : FastSyncSidecarMode::Clean;
+    out->runId = runIdVal.toString();
+    out->minFulcrumSchema = minSchema;
+    *hasSidecar = true;
+    return true;
+}
+
+bool Storage::clearFastSyncSidecar(QString *errorOut)
+{
+    if (!p->db.meta) {
+        // No DB open → nothing to do; treat as success.
+        return true;
+    }
+    if (auto st = p->db->Delete(p->db.defWriteOpts, p->db.meta, kFastSyncSidecar);
+            !st.ok() && !st.IsNotFound()) {
+        if (errorOut) *errorOut = QStringLiteral("Storage::clearFastSyncSidecar: rocksdb Delete failed: %1")
+                                      .arg(StatusString(st));
+        return false;
+    }
+    return true;
+}
+
+bool Storage::flushHotFastSyncCFs(QString *errorOut)
+{
+    if (!p->db.get()) {
+        if (errorOut) *errorOut = QStringLiteral("Storage::flushHotFastSyncCFs: DB not open");
+        return false;
+    }
+    // Mirrors the CF set in enableFastSyncWriteMode.
+    rocksdb::ColumnFamilyHandle *handles[] = {
+        p->db.headers,
+        p->db.txhash2txnum,
+        p->db.txnum2txhash,
+        p->db.blkinfo,
+        p->db.shist,
+        p->db.utxoset,
+        p->db.shunspent,
+        p->db.meta,
+    };
+    std::vector<rocksdb::ColumnFamilyHandle *> handleVec;
+    handleVec.reserve(std::size(handles));
+    for (auto *h : handles) {
+        if (h) handleVec.push_back(h);
+    }
+    rocksdb::FlushOptions fopts;
+    fopts.wait = true;
+    fopts.allow_write_stall = true;
+    if (auto st = p->db->Flush(fopts, handleVec); !st.ok()) {
+        if (errorOut) *errorOut = QStringLiteral("Storage::flushHotFastSyncCFs: Flush failed: %1")
+                                      .arg(StatusString(st));
+        return false;
+    }
+    return true;
+}
+
 std::optional<TxNum> Storage::resolveTxNum(const QByteArray &txHash) const
 {
     // Thin wrapper over the txhash2txnumMgr lookup, exposed publicly so PhaseC-UtxoBulkLoad's bulk-loader
@@ -5314,6 +5458,15 @@ bool Storage::commitFastSyncReady(QString *errorOut)
         // phase_b_txh DeleteRange, so a crash between these three operations is not possible.
         if (auto st = batch.Put(p->db.meta, kFastSyncInProgress, kFalse); !st.ok()) {
             if (errorOut) *errorOut = QStringLiteral("[C-ValidateAndCommit] batch Put FAST_SYNC_IN_PROGRESS=false failed: %1")
+                                          .arg(StatusString(st));
+            return false;
+        }
+        // Clear the resumability sidecar in the same atomic batch. Past
+        // PHASE_C_READY the DB is authoritative; any leftover sidecar would
+        // misdirect the next boot's resume-vs-wipe decision.
+        if (auto st = batch.Delete(p->db.meta, kFastSyncSidecar);
+                !st.ok() && !st.IsNotFound()) {
+            if (errorOut) *errorOut = QStringLiteral("[C-ValidateAndCommit] batch Delete fast_sync_sidecar failed: %1")
                                           .arg(StatusString(st));
             return false;
         }

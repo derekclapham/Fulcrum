@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <vector>
 
 class BitcoinDMgr;
@@ -103,6 +104,24 @@ public:
                             QByteArray snapshotBaseHash = {},
                             QObject *parent = nullptr);
     ~FastHistoryIndexBuilder() override;
+
+    /// Optional checkpointing settings. When configured (via `setCheckpointSettings`)
+    /// the builder periodically writes `phase_c_progress_manifest.json` so a hard
+    /// crash mid-Phase-C can resume from `last_completed_height + 1` rather than
+    /// re-running the entire scan. See `enhancements/04-phase-c-resumability-design.md`
+    /// §5 for the protocol.
+    struct CheckpointSettings {
+        QString runId;                  ///< UUID without braces; pairs the manifest with the meta-CF sidecar.
+        QString manifestPath;           ///< Absolute path to `phase_c_progress_manifest.json`. Empty → checkpointing disabled.
+        quint32 snapshotBaseHeight = 0; ///< Persisted in the manifest for resume-time validation.
+        QByteArray snapshotBaseHashHex; ///< 64-char lower-case hex (BE display form).
+        unsigned blockInterval = 0;     ///< Block-count cadence; 0 = block cadence disabled.
+        unsigned timeSecs = 0;          ///< Time cadence in seconds; 0 = time cadence disabled.
+    };
+    /// Configure checkpointing. Must be called BEFORE `start()`. With both
+    /// `blockInterval` and `timeSecs` zero, no checkpoints are written even
+    /// if `manifestPath` is set (gives operators a clean way to disable).
+    void setCheckpointSettings(CheckpointSettings settings);
 
     /// Kick off the pipeline. The pre-pass runs synchronously (fast, local-disk), then a
     /// reorg-safety getblockheader RPC is dispatched against the hash captured at the
@@ -204,6 +223,19 @@ private:
     /// from `fireFetchForHeight` (re-doing a successful getblockhash before a
     /// failed getblock is cheap, simpler than tracking which step failed).
     void scheduleRpcRetry(uint32_t height, const QString &where, unsigned attemptNumber);
+
+    /// Decide whether a checkpoint is due (block- or time-based cadence) and
+    /// write `phase_c_progress_manifest.json` if so. Cheap when no checkpoint is
+    /// due (just a counter compare). Called from `onBlockResult` after each
+    /// successful drain. Failures are logged and swallowed — a checkpoint
+    /// write failure is non-fatal; we'll try again next cadence tick.
+    void maybeCheckpoint();
+    /// Build the manifest payload from current builder state and atomically
+    /// write it to disk. Caller is responsible for cadence — this is the
+    /// unconditional write step. Updates the meta-CF sidecar mode to
+    /// `resumable` after a successful manifest write so the resume path at
+    /// boot knows the on-disk state is consistent.
+    bool writeCheckpointNow(QString *errorOut);
     /// Drain any consecutive heights starting from `nextWriteHeight` out of the `completed`
     /// reorder buffer into the batch. Calls `Storage::applyFastSyncBlock` in height order.
     /// Returns false on write-side error (stream has ended for this run); caller surfaces.
@@ -278,6 +310,18 @@ private:
     /// it, a slow node could trickle through `kMaxRpcRetriesPerHeight` retries
     /// at every single height for hours and never make real progress.
     unsigned totalRpcRetries = 0;
+
+    // ----- Checkpoint state ------------------------------------------------
+    /// Settings populated by `setCheckpointSettings`. Empty `manifestPath`
+    /// means "checkpointing disabled" — `maybeCheckpoint` becomes a no-op.
+    std::optional<CheckpointSettings> checkpointSettings;
+    /// Last height at which a checkpoint was written. Compared against
+    /// `nextWriteHeight - 1` to decide block-cadence ticks.
+    quint32 lastCheckpointHeight = 0;
+    /// Monotonic timestamp (msecs since epoch — `QDateTime::currentMSecsSinceEpoch`)
+    /// of the last successful checkpoint write OR builder start. Compared
+    /// against `now` to decide time-cadence ticks.
+    qint64 lastCheckpointMsecs = 0;
 
     // ----- Reorg-recovery state (populated only when pre-flight fires recovery) -----
     /// Number of recovery attempts consumed in THIS builder invocation. Bounded by

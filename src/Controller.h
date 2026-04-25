@@ -267,6 +267,12 @@ private:
         QString snapshotPath;     ///< cached from options at launch time
         quint32 snapshotHeight{}; ///< resolved snapshot base-block height
         QByteArray snapshotBaseBlockHash; ///< 32 bytes, internal byte order — from snapshot header
+        /// Stable per-run UUID minted at Phase C entry (no braces, lower-case
+        /// hex). Pairs the Phase C progress manifest with the meta-CF sidecar
+        /// so resume can detect "this manifest is from a prior run that got
+        /// wiped" via run-id mismatch. Empty on smoke / synthetic test paths
+        /// that don't go through `runPhaseCFastPipeline`.
+        QString runId;
     };
     FastSyncState fastSyncState;
 
@@ -350,6 +356,10 @@ private:
     /// an old-format datadir; `[C-HistoryIndexBuild]` will fall back to the segment
     /// scan. Removed by `performFastSyncCrashWipe` and by `cleanupAfterPhaseCReady`.
     QString phaseADerivedPath() const;
+    /// `phase_c_progress_manifest.json` path under datadir. Written by
+    /// `[C-HistoryIndexBuild]` checkpoint cadence; consumed by the resume
+    /// path at boot. See `enhancements/04-phase-c-resumability-design.md`.
+    QString phaseCProgressManifestPath() const;
     /// If `phase_a_derived.bin` doesn't already exist, scan `.paseg` segments to
     /// rebuild the prefix-sum + hash tables and write the artefact atomically.
     /// Idempotent — does nothing if the file already exists. Logs a warning on

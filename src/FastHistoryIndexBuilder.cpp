@@ -24,6 +24,7 @@
 #include "Mixins.h"
 #include "PhaseADerived.h"
 #include "PhaseASegmentReader.h"
+#include "PhaseCProgressManifest.h"
 #include "Storage.h"
 #include "Util.h"
 
@@ -32,6 +33,7 @@
 #include <rocksdb/write_batch.h>
 
 #include <QByteArray>
+#include <QDateTime>
 #include <QRandomGenerator>
 #include <QTimer>
 #include <QVariantList>
@@ -726,6 +728,12 @@ void FastHistoryIndexBuilder::onBlockResult(uint32_t height, const QVariantMap &
         return;
     }
 
+    // Periodic durable checkpoint so a hard crash mid-Phase-C can resume from
+    // the last completed height rather than re-running from the snapshot base.
+    // No-op when checkpointing is not configured or when neither cadence has
+    // fired since the last checkpoint.
+    maybeCheckpoint();
+
     // Continue pumping: every drain frees up potentially many slots (if we caught up to a
     // contiguous run), and the final-block path is handled inside pumpFetches() when there's
     // nothing left to do.
@@ -882,4 +890,128 @@ void FastHistoryIndexBuilder::finishWithError(const QString &err)
     done = true;
     Warning() << "[C-HistoryIndexBuild] aborted: " << err;
     emit finished(false, err);
+}
+
+void FastHistoryIndexBuilder::setCheckpointSettings(CheckpointSettings settings)
+{
+    checkpointSettings = std::move(settings);
+    // Reset the running cadence trackers to "now" so the first checkpoint
+    // fires after a full interval rather than immediately on the first block.
+    lastCheckpointHeight = startHeight;
+    lastCheckpointMsecs = QDateTime::currentMSecsSinceEpoch();
+}
+
+void FastHistoryIndexBuilder::maybeCheckpoint()
+{
+    if (cancelled || done) return;
+    if (!checkpointSettings || checkpointSettings->manifestPath.isEmpty()) return;
+    if (nextWriteHeight == 0) return; // nothing has been written yet
+
+    const quint32 lastWritten = nextWriteHeight - 1u;
+    bool dueByBlocks = false;
+    if (checkpointSettings->blockInterval > 0) {
+        // Use signed delta so we don't wrap on the first iteration when
+        // lastCheckpointHeight == startHeight == 0 == lastWritten + 1.
+        const quint64 delta = quint64(lastWritten) >= quint64(lastCheckpointHeight)
+                                  ? quint64(lastWritten) - quint64(lastCheckpointHeight)
+                                  : 0u;
+        dueByBlocks = delta >= checkpointSettings->blockInterval;
+    }
+    bool dueByTime = false;
+    const qint64 nowMsecs = QDateTime::currentMSecsSinceEpoch();
+    if (checkpointSettings->timeSecs > 0) {
+        const qint64 elapsedMs = nowMsecs - lastCheckpointMsecs;
+        dueByTime = elapsedMs >= qint64(checkpointSettings->timeSecs) * 1000;
+    }
+    if (!dueByBlocks && !dueByTime) return;
+
+    QString err;
+    if (!writeCheckpointNow(&err)) {
+        // Non-fatal — just log + try again next cadence tick. Reset the
+        // timestamp so we don't spin retrying on the same failing path
+        // every drain.
+        Warning() << "[C-HistoryIndexBuild] checkpoint write failed at h=" << lastWritten
+                  << ": " << err << " (non-fatal; will retry next interval)";
+        lastCheckpointMsecs = nowMsecs;
+        return;
+    }
+    lastCheckpointHeight = lastWritten;
+    lastCheckpointMsecs = nowMsecs;
+}
+
+bool FastHistoryIndexBuilder::writeCheckpointNow(QString *errorOut)
+{
+    if (!checkpointSettings || checkpointSettings->manifestPath.isEmpty()) {
+        if (errorOut) *errorOut = QStringLiteral("checkpointing not configured");
+        return false;
+    }
+    if (nextWriteHeight == 0) {
+        if (errorOut) *errorOut = QStringLiteral("nothing written yet — refusing to checkpoint at height 0");
+        return false;
+    }
+    const quint32 lastCompletedHeight = nextWriteHeight - 1u;
+
+    // The canonical hash at lastCompletedHeight comes from blockHashByHeight,
+    // which was either loaded from phase_a_derived.bin / .paseg AND/OR patched
+    // by applyPrefixSumPatch on shallow reorg recovery — either way, post-pre-
+    // flight it is the canonical hash.
+    if (lastCompletedHeight >= blockHashByHeight.size() || blockHashByHeight[lastCompletedHeight].size() != 32) {
+        if (errorOut) *errorOut = QStringLiteral("blockHashByHeight has no entry for height %1").arg(lastCompletedHeight);
+        return false;
+    }
+    const QByteArray lastHashHex = blockHashByHeight[lastCompletedHeight].toHex();
+
+    // 1. Flush hot CFs so the writes for this height are durable on disk
+    //    before the manifest references them. Without this, a power loss
+    //    between manifest commit and the next memtable flush would leave
+    //    the manifest pointing at heights whose data isn't actually in
+    //    SST files yet.
+    if (storage) {
+        QString flushErr;
+        if (!storage->flushHotFastSyncCFs(&flushErr)) {
+            if (errorOut) *errorOut = QStringLiteral("flushHotFastSyncCFs: %1").arg(flushErr);
+            return false;
+        }
+    }
+
+    PhaseCProgressManifest::Data data;
+    data.fastSyncRunId = checkpointSettings->runId;
+    data.snapshotBaseHeight = checkpointSettings->snapshotBaseHeight;
+    data.snapshotBaseHashHex = checkpointSettings->snapshotBaseHashHex;
+    data.startHeight = startHeight;
+    data.lastCompletedHeight = lastCompletedHeight;
+    data.lastCompletedBlockHashHex = lastHashHex;
+    data.cumulativeTxsWritten = cumulativeTxsWritten;
+    data.lastTxNumAssigned = lastCompletedHeight < txNum0ByHeight.size()
+                                 ? txNum0ByHeight[lastCompletedHeight]
+                                 : 0u;
+    data.checkpointedAtUnix = quint64(QDateTime::currentSecsSinceEpoch());
+    data.inFlightDepth = inFlightDepth;
+    data.rocksdbOptsVersion = 1; // bump in lockstep with Storage::enableFastSyncWriteMode changes
+
+    QString writeErr;
+    if (!PhaseCProgressManifest::write(checkpointSettings->manifestPath, data, &writeErr)) {
+        if (errorOut) *errorOut = QStringLiteral("manifest write: %1").arg(writeErr);
+        return false;
+    }
+
+    // 2. Update the meta-CF sidecar to mode=resumable. Only do this AFTER the
+    //    manifest is durably renamed into place — the sidecar promises that a
+    //    valid manifest exists.
+    if (storage) {
+        Storage::FastSyncSidecar sc;
+        sc.mode = Storage::FastSyncSidecarMode::Resumable;
+        sc.runId = checkpointSettings->runId;
+        sc.minFulcrumSchema = 1;
+        QString scErr;
+        if (!storage->writeFastSyncSidecar(sc, &scErr)) {
+            if (errorOut) *errorOut = QStringLiteral("sidecar write: %1").arg(scErr);
+            return false;
+        }
+    }
+
+    Log() << "[C-HistoryIndexBuild] checkpoint: h=" << lastCompletedHeight
+          << ", txNum=" << data.lastTxNumAssigned
+          << ", run_id=" << data.fastSyncRunId;
+    return true;
 }

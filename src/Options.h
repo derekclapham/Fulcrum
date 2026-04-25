@@ -471,6 +471,52 @@ public:
     static constexpr bool isFastsyncTipOffsetInRange(quint32 n) { return n <= fastsyncTipOffsetMax; }
     quint32 fastsyncTipOffset = defaultFastsyncTipOffset;
 
+    // config: fastsync_checkpoint_block_interval
+    // Cadence (in blocks) for `[C-HistoryIndexBuild]` checkpoint writes that allow
+    // mid-Phase-C resume after a hard crash / OOM / operator stop. See
+    // `enhancements/04-phase-c-resumability-design.md` §5.1. The companion
+    // time-based cadence (`fastsync_checkpoint_time_secs`) fires whichever
+    // comes first, so this caps the worst-case lost-blocks-on-crash count.
+    // Set to 0 to disable block-based cadence (time-based cadence still
+    // applies; set both to 0 to disable checkpoint writes entirely).
+    //
+    // Default 1000 keeps the worst-case loss-on-crash to ~100 s of work at
+    // typical mainnet HistoryIndexBuild speeds; smaller values increase
+    // checkpoint overhead (each checkpoint flushes hot CFs and renames a
+    // ~1 KiB JSON file).
+    static constexpr unsigned defaultFastsyncCheckpointBlockInterval = 1000;
+    static constexpr unsigned fastsyncCheckpointBlockIntervalMax = 1'000'000u;
+    static constexpr bool isFastsyncCheckpointBlockIntervalInRange(unsigned n) {
+        return n <= fastsyncCheckpointBlockIntervalMax;
+    }
+    unsigned fastsyncCheckpointBlockInterval = defaultFastsyncCheckpointBlockInterval;
+
+    // config: fastsync_checkpoint_time_secs
+    // Time-based cadence (in seconds) for the same checkpoint mechanism as
+    // `fastsync_checkpoint_block_interval`. Whichever fires first triggers a
+    // checkpoint. Default 300 = 5 min: slow regions of the chain (high
+    // tx-density blocks) still get periodic checkpoints even when the
+    // block-count cadence would take much longer to trip.
+    //
+    // Set to 0 to disable time-based cadence (block-based still applies; set
+    // both to 0 to disable checkpoint writes entirely).
+    static constexpr unsigned defaultFastsyncCheckpointTimeSecs = 300;
+    static constexpr unsigned fastsyncCheckpointTimeSecsMax = 86400; // 24h ceiling — sanity bound
+    static constexpr bool isFastsyncCheckpointTimeSecsInRange(unsigned n) {
+        return n <= fastsyncCheckpointTimeSecsMax;
+    }
+    unsigned fastsyncCheckpointTimeSecs = defaultFastsyncCheckpointTimeSecs;
+
+    // config: fastsync_force_crash_wipe
+    // Operator override. When true, the controller ignores any resumable
+    // sidecar / progress manifest at startup and unconditionally enters the
+    // crash-wipe path. Intended for debugging, perf baselining, or recovering
+    // from suspected DB corruption — avoids the need for a manual
+    // `rm -rf {datadir}/fulc2_db ...`. Has no effect once PHASE_C_READY is
+    // set; default false.
+    static constexpr bool defaultFastsyncForceCrashWipe = false;
+    bool fastsyncForceCrashWipe = defaultFastsyncForceCrashWipe;
+
     // config: keep_phase_build_artifacts
     // When false (default), Fulcrum deletes progressive-mode build intermediates once the
     // corresponding phase marker is set:

@@ -373,6 +373,7 @@ SOURCES += \
     PeerMgr.cpp \
     PhaseADerived.cpp \
     PhaseASegmentReader.cpp \
+    PhaseCProgressManifest.cpp \
     RollingBloomFilter.cpp \
     Rpa.cpp \
     RPC.cpp \
@@ -429,6 +430,7 @@ HEADERS += \
     PeerMgr.h \
     PhaseADerived.h \
     PhaseASegmentReader.h \
+    PhaseCProgressManifest.h \
     RollingBloomFilter.h \
     Rpa.h \
     RPC.h \

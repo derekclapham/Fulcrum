@@ -612,6 +612,51 @@ public:
     /// the marker and did not subsequently clear it via commitFastSyncReady. Thread-safe.
     bool isFastSyncInProgress() const;
 
+    /// Sidecar describing the fast-sync run for resumability purposes (see
+    /// `enhancements/04-phase-c-resumability-design.md` §4.3). Stored in the
+    /// meta CF as a JSON blob alongside the legacy boolean
+    /// `FAST_SYNC_IN_PROGRESS` flag — old binaries see and act on the legacy
+    /// flag and ignore the sidecar; new binaries read the sidecar on startup
+    /// to decide between resume vs crash-wipe.
+    enum class FastSyncSidecarMode {
+        Clean,      ///< Phase C is or was running; no resumable manifest exists yet (legacy semantics).
+        Resumable,  ///< A `phase_c_progress_manifest.json` was successfully written and validated; safe to attempt resume on restart.
+    };
+    struct FastSyncSidecar {
+        FastSyncSidecarMode mode = FastSyncSidecarMode::Clean;
+        QString runId;                    ///< UUID without braces, lower-case hex.
+        quint32 minFulcrumSchema = 1;     ///< Bump on incompatible schema changes; reader refuses too-new.
+    };
+
+    /// Write the sidecar to the meta CF, atomic via a single batched Put.
+    /// Idempotent — every call writes unconditionally. The legacy
+    /// `FAST_SYNC_IN_PROGRESS` bool is a separate concern; callers should
+    /// continue to use `setFastSyncInProgress(true)` when entering Phase C.
+    bool writeFastSyncSidecar(const FastSyncSidecar &sidecar, QString *errorOut);
+
+    /// Read the sidecar. Returns:
+    ///   * true with `*hasSidecar = true` if a parseable sidecar exists.
+    ///   * true with `*hasSidecar = false` if no sidecar key is present in
+    ///     meta CF (legacy datadir, or never-written-yet on this boot).
+    ///   * false if the sidecar exists but is corrupt OR carries a
+    ///     `min_fulcrum_schema` newer than this binary supports — `*errorOut`
+    ///     is set with an actionable message and the controller refuses to
+    ///     start (downgrade safety).
+    bool readFastSyncSidecar(FastSyncSidecar *out, bool *hasSidecar, QString *errorOut) const;
+
+    /// Remove the sidecar from meta CF. Called by `commitFastSyncReady` (on
+    /// PHASE_C_READY success) and by the crash-wipe path before re-opening
+    /// the DB clean.
+    bool clearFastSyncSidecar(QString *errorOut);
+
+    /// Force a synchronous flush of the hot CFs that
+    /// `enableFastSyncWriteMode` tunes — same set used by checkpoint writes
+    /// in `[C-HistoryIndexBuild]`. Required so that on-disk state is durable
+    /// before `phase_c_progress_manifest.json` gets renamed into place;
+    /// without this, a post-checkpoint power loss could leave the manifest
+    /// pointing at heights whose memtable contents never landed on disk.
+    bool flushHotFastSyncCFs(QString *errorOut);
+
 signals:
     /// Emitted as one of the last things in startup(), after the DB has been fully opened and is ready to go.
     void dbSuccessfullyOpened();
