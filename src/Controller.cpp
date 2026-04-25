@@ -4172,7 +4172,30 @@ void Controller::loadPhaseAManifestFromDisk()
     manifest["phase_a_ready"] = phaseAReady;
     if (phaseAReady) {
         manifest["state"] = kPhaseManifestStateReady;
-        if (tip >= 0) {
+        // On RESUME, do NOT overwrite the disk-loaded checkpoint with
+        // `storage->latestTip()`. The tip reflects HistoryIndexBuild's
+        // PARTIAL progress (e.g. h=73064 when killed mid-run) — far below
+        // Phase A's true endpoint (h=301588 in the signet smoke). The disk
+        // value was authoritatively written at PHASE_A_READY transition by
+        // the prior run; preserving it is correct.
+        // [C-SnapshotAcquisition] reads `phase_a_checkpoint_height` for its
+        // gap-fill check; clobbering with the partial tip caused the gap-
+        // fill to dispatch a doomed RPC chain spanning the entire
+        // [tip, snapshotBaseHeight] range, ultimately routing through the
+        // strict-replay fallback.
+        if (fastSyncResumeContext.has_value()) {
+            // If the manifest somehow lost the checkpoint (corruption /
+            // missing field) but resume claims it's valid, fall through to
+            // the legacy reconcile to give us SOMETHING. The
+            // [C-SnapshotAcquisition] gap-fill will still fire in that case
+            // and likely fail, but at least the next-boot crash-wipe will
+            // recover cleanly.
+            if (!manifest.contains("phase_a_checkpoint_height")) {
+                if (tip >= 0)
+                    manifest["phase_a_checkpoint_height"] = qlonglong(tip);
+            }
+            manifest["phase_a_checkpoint_trusted"] = true;
+        } else if (tip >= 0) {
             manifest["phase_a_checkpoint_height"] = qlonglong(tip);
             manifest["phase_a_checkpoint_trusted"] = true;
         }
