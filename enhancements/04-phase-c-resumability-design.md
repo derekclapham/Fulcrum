@@ -1,6 +1,6 @@
-# Phase C Resumability — Design (proposal)
+# Phase C Resumability — Design
 
-**Status:** design-only; implementation lands in a follow-up branch.
+**Status:** finalised 2026-04-25; implementation lands in a follow-up branch (see §8).
 **Branch:** `feature/progressive-resilience`
 **Scope:** add mid-run resumability to `[C-HistoryIndexBuild]` so a crash, kill, or fatal RPC error doesn't throw away the hours of Phase C work already landed in the DB.
 
@@ -134,17 +134,21 @@ Once `phase_a_derived.bin` exists:
 
 `.paseg` files then serve only Phase B's RunGen + BulkIngest, which is their originally-designed purpose.
 
-### 4.3 `FAST_SYNC_IN_PROGRESS` sidecar gets two new fields
+### 4.3 `FAST_SYNC_IN_PROGRESS` sidecar gets three new fields
 
 ```
 mode: "clean" | "resumable"
 run_id: "<uuid>"
+min_fulcrum_schema: <integer>
 ```
 
 - `clean` = the legacy behaviour. On restart → `performFastSyncCrashWipe`.
 - `resumable` = a progress manifest exists and passed its last validation. On restart → attempt resume path.
+- `min_fulcrum_schema` = the sidecar-schema version this sidecar needs; set to the current compile-time constant at each checkpoint write.
 
 The controller writes `resumable` every time it checkpoints successfully and downgrades to `clean` if any pre-checkpoint invariant fails (snapshot orphaned, last-completed hash non-canonical, etc.). This makes the crash-wipe fall-through path the default if anything looks off.
+
+**Downgrade safety.** If a running Fulcrum binary sees a sidecar whose `mode` value is unknown OR whose `min_fulcrum_schema` exceeds the binary's supported version, it **refuses to start** with an actionable error (`"datadir sidecar requires a newer Fulcrum version; either upgrade or manually wipe {datadir}"`). This is intentional: a silent crash-wipe on an unexpected downgrade path is exactly where data-loss surprises bite hardest — we force the operator to choose consciously. The legacy `clean` value is always honoured even by binaries that know the extended schema, so upgrade→downgrade→upgrade works transparently as long as no `resumable` state was written mid-downgrade.
 
 ---
 
@@ -158,6 +162,8 @@ Checkpoints fire on whichever comes first:
 - **Every `kCheckpointTimeInterval` seconds of wall time** (default 300 = 5 min). Guarantees a checkpoint exists even during slow regions (e.g., the tx-dense 2022–2025 window).
 
 Both tunable via Options.
+
+**Rationale for the defaults:** the retry helper on this branch already absorbs the transient-failure class (short bitcoind stalls, connection cycles). Resume exists to survive the long-tail failures — operator stop, OOM, power loss. 5 minutes of worst-case lost work on a hard crash is acceptable for those classes; making cadence tighter would cost checkpoint overhead (flush + rename) without meaningful ROI. Revisit once real-world data tells us whether max-loss actually hurts.
 
 ### 5.2 Write sequence
 
@@ -191,25 +197,39 @@ On fresh boot with `FAST_SYNC_IN_PROGRESS = resumable`:
    if hdr.confirmations < 0: crash-wipe   // orphaned
    if hdr.height != snapshot_base_height: crash-wipe  // someone's lied
    ```
-4. **Validate last-completed is still canonical:**
+4. **Validate last-completed is still canonical, with shallow-reorg rewind:**
    ```
    canonical_hash_at_last = bitcoind.getblockhash(last_completed_height)
    if canonical_hash_at_last != last_completed_block_hash:
-       // reorg in the completed range — in theory recoverable but the
-       // existing reorg-recovery path works against Phase A's endHeight,
-       // not a mid-scan checkpoint. Safer to crash-wipe for v1.
-       crash-wipe
+       // Reorg somewhere in (snapshot_base, last_completed_height]. Reuse
+       // the existing searchReorgSplit / applyPrefixSumPatch machinery that
+       // the live-run reorg-recovery path uses — it's already designed for
+       // exactly this range and bounded by kReorgRecoveryDepthCap = 100.
+       splitH = searchReorgSplit(candidate = last_completed_height)
+       if splitH == NOT_FOUND (depth-cap exceeded or walked back to 0):
+           // Same threshold as live-run: anything deeper is a chain swap
+           // or bitcoind misconfiguration, not a natural reorg.
+           crash-wipe
+       else:
+           // Rewind HistoryIndexBuild writes for heights (splitH, last_completed_height]
+           // via the existing patch path. last_completed_height is reset to splitH for
+           // this run; resume proceeds from splitH + 1 on the canonical chain.
+           applyPrefixSumPatch(splitH)
+           last_completed_height = splitH
+           last_completed_block_hash = hash_at(splitH) on canonical chain
+           // Manifest is re-written with the new values before the main scan resumes.
    ```
+   The threshold matches the live-run reorg-recovery semantics — whether a reorg is detected during a run or between runs, the same depth cap and code path applies.
 5. **Load `phase_a_derived.bin`.** If missing / corrupt → crash-wipe.
 6. **Construct the builder with resume state:**
-   - `startHeight = last_completed_height + 1`
+   - `startHeight = last_completed_height + 1` (post-rewind if step 4 rewound)
    - In-memory `txNum0ByHeight` + `blockHashByHeight` from `phase_a_derived.bin`
    - `cumulativeTxsWritten = cumulative_txs_written` from manifest
    - `nextWriteHeight = last_completed_height + 1`
 7. **Run the existing pre-flight reorg check** at Phase A endHeight against snapshot base hash. This is the existing safety check — resume doesn't skip it. If it fires reorg recovery, we enter the existing recovery path with all its retry budgeting.
 8. **Resume `pumpFetches()`** normally. The main scan doesn't know or care it's resuming — from its perspective, `startHeight` just happens to not be zero.
 
-On any step 1–5 failure, fall through to the existing `performFastSyncCrashWipe`. Retry budget semantics are unchanged (one crash-wipe allowed per install session).
+On any step 1–5 failure that falls through to `performFastSyncCrashWipe`, that wipe consumes one unit of the existing retry budget (start-of-session 0; max 1). **Resume attempts themselves do NOT consume the retry budget** — failed resume validation simply routes to the same crash-wipe path that would have fired without the resume feature, so the operator isn't penalised twice for a single hard-crash event.
 
 ---
 
@@ -233,8 +253,10 @@ For the resume case: Phase B's bulk-ingest is the one that's "large"; gap-fill a
 
 ### 7.4 What we accept as failure modes
 
-- **A reorg in the already-completed range triggers crash-wipe.** In theory we could rewind the canonical tail and keep the clean prefix, but this is complex and deep reorgs are rare. Crash-wipe + restart is acceptable; the retry budget is still 1 so a user doesn't lose data on a single unlucky reorg.
+- **A shallow reorg (≤ `kReorgRecoveryDepthCap = 100`) in the already-completed range is rewound and resume continues.** This matches the live-run reorg-recovery policy: same depth cap, same `searchReorgSplit` / `applyPrefixSumPatch` code path. Semantics are consistent whether a reorg is detected mid-run or between runs.
+- **A deep reorg (> 100 blocks) in the already-completed range triggers crash-wipe.** Matches the live-run policy again — anything deeper is a chain swap or bitcoind misconfiguration, not a natural reorg, and the full-restart is the right response.
 - **Disk corruption between checkpoint and restart could wedge resume.** The `crc32` in `phase_a_derived.bin` + manifest validation catches this; fall-through is crash-wipe.
+- **Retry budget exposure.** Only fall-through-to-crash-wipe consumes budget; failed resume validation does not burn an extra credit. An operator who hits a single hard crash still gets their one auto-retry, whether the recovery path is "resume" or "crash-wipe".
 
 ---
 
@@ -261,24 +283,45 @@ Tests: integration test that checkpoints mid-run, compares pre-checkpoint and po
 
 ### 8.3 Commit C — resume path
 
-- `Storage::inspectFastSyncState()` returns `{clean, resumable, absent}` based on sidecar + manifest presence.
+- `Storage::inspectFastSyncState()` returns `{clean, resumable, absent, unknown}` based on sidecar + manifest presence. `unknown` is returned when the sidecar contains a `mode` value or `min_fulcrum_schema` that this binary doesn't understand — the controller refuses to start, emits an actionable error directing the operator to upgrade or manually wipe.
 - Controller branches at startup: `resumable` → `attemptFastSyncResume()`; fall-through to `performFastSyncCrashWipe` on any validation failure.
 - `[C-HistoryIndexBuild]` constructor gains a `startFromCheckpoint(manifest)` path that skips the usual prefix-sum build and uses pre-validated state.
+- Step 4's shallow-reorg rewind reuses `searchReorgSplit` + `applyPrefixSumPatch` from the live-run reorg-recovery code path — no new reorg logic introduced, only a new entry point into it.
+- New operator-facing option `fastsync_force_crash_wipe` (bool, default false). When true, the controller at startup ignores any resumable sidecar/manifest and enters crash-wipe unconditionally. Intended for debugging, perf baselining, or recovery from suspected DB corruption — avoids the need for a manual `rm -rf` on the datadir. Wired through Options like other fastsync knobs.
 
 Tests:
 - End-to-end: start a sync on regtest, kill mid-HistoryIndexBuild, restart, assert resume completes with identical final DB state to a non-interrupted run.
-- Reorg during paused state: between kill and restart, invalidate a block in the completed range, assert crash-wipe triggers instead of unsafe resume.
+- Shallow reorg during paused state: between kill and restart, invalidate a block ≤ 100 deep in the completed range, assert rewind path succeeds and resume completes.
+- Deep reorg during paused state: invalidate a block > 100 deep, assert crash-wipe triggers instead of unsafe rewind.
 - Stale manifest: corrupt manifest, assert crash-wipe.
 - Stale `phase_a_derived.bin`: corrupt the CRC, assert crash-wipe.
+- Unknown sidecar `mode`: write a bogus mode value, assert controller refuses to start (not crash-wipe).
+- `fastsync_force_crash_wipe=true` short-circuits any resume path even with a valid manifest.
+- Retry-budget accounting: confirm that a failed resume validation does not double-charge the budget — an operator with budget=0 who crashes once and whose resume fails validation still gets one auto-retry via crash-wipe.
 
 ---
 
-## 9. Open questions
+## 9. Resolved behaviour decisions
+
+These were open at first-draft and resolved 2026-04-25 before implementation:
+
+| Question | Decision |
+|----------|----------|
+| Cadence defaults                               | 1000 blocks / 5 min — whichever first. Retune after first real mainnet data. |
+| Reorg inside the completed range on resume    | Shallow (≤ `kReorgRecoveryDepthCap = 100`) → rewind via existing `searchReorgSplit` + `applyPrefixSumPatch`. Deeper → crash-wipe. Matches live-run reorg-recovery policy. |
+| Retry budget on failed resume validation       | Does not count against the crash-wipe retry budget. Only fall-through-to-crash-wipe consumes budget. Preserves the one auto-retry credit per hard-crash event. |
+| `[C-UtxoBulkLoad]` resumability                | Out of scope for this spec. Separate follow-up investigation once HistoryIndexBuild resume is in production. |
+| Operator force-wipe override                   | `fastsync_force_crash_wipe` config knob (default false). CLI flag is a later nice-to-have. |
+| Unknown sidecar schema / downgrade safety     | Refuse to start with actionable error. No silent crash-wipes on unexpected downgrade. |
+
+## 9.1 Remaining implementation-time questions
+
+Decisions that can be resolved during coding without changing the design shape:
 
 - **Per-CF vs unified flush** — do we flush all hot CFs at each checkpoint, or only those that were written to since the last checkpoint? Unified is simpler; per-CF saves cycles. Defer to implementation measurement.
-- **Cadence defaults** — 1000 blocks + 5 min. Is this too aggressive or too conservative? Benchmarking with the next mainnet run will tell us.
-- **Checkpoint compression** — the manifest is tiny (<1 KiB); no compression needed. `phase_a_derived.bin` at 36 MiB is also small enough not to need compression.
-- **Should `[C-UtxoBulkLoad]` become resumable too?** I've tentatively said no (§2 non-goals) but if the streaming reader can expose a byte offset, we could checkpoint on coin-count boundaries and save another 15-30 min worst case. Follow-up investigation.
+- **Checkpoint manifest location** — datadir root (`{datadir}/phase_c_progress_manifest.json`) vs alongside existing manifests. Defer; both work.
+- **`phase_a_derived.bin` versioning** — `schema_version` present but upgrade rules TBD. First version ships as v1; v2+ rules get written when the first incompatible change appears.
+- **`rocksdb_opts_version` bump policy** — hand-bumped by developer, or auto-derived from a hash of the options map? Hand-bumped for v1 (simple); revisit if we start churning the options set.
 
 ---
 
