@@ -540,11 +540,13 @@ public:
     bool commitFastSyncBatch(rocksdb::WriteBatch &batch, QString *errorOut);
 
     /// Switch the hot CFs that PhaseC-HistoryIndexBuild + PhaseC-UtxoBulkLoad write into a write-heavy tuning profile:
-    ///   - write_buffer_size      bumped to 256 MiB per CF (was ~64 MiB default)
-    ///   - max_write_buffer_number bumped to 6 (more parallel memtable flushes)
-    ///   - level0_slowdown_writes_trigger bumped to 40 (from default ~20)
-    ///   - level0_stop_writes_trigger     bumped to 80 (from default ~36)
-    ///   - disable_auto_compactions       true (compactions run only at end)
+    ///   - write_buffer_size                  bumped to 256 MiB per CF (was ~64 MiB default)
+    ///   - max_write_buffer_number            bumped to 6 (more parallel memtable flushes)
+    ///   - level0_file_num_compaction_trigger bumped to 8 (from default 4) so background
+    ///                                        compaction runs incrementally without thrashing
+    ///   - level0_slowdown_writes_trigger     bumped to 40 (from default ~20)
+    ///   - level0_stop_writes_trigger         bumped to 80 (from default ~36)
+    ///   - disable_auto_compactions           false (incremental compactions allowed)
     ///
     /// All options are RocksDB-mutable via SetOptions at runtime, no DB reopen required.
     /// Called once at the start of PhaseC-HistoryIndexBuild (`launchFastC3Builder` success path); paired

@@ -5037,17 +5037,29 @@ bool Storage::enableFastSyncWriteMode(QString *errorOut)
         { "meta",               p->db.meta },
     };
     // Mutable CF options we bump. Values chosen to move the write-path bottleneck off
-    // memtable flushes and L0 compactions during the ~1-2h fast-sync window; auto-compact
-    // resumes on disableFastSyncWriteMode. All values are safe per RocksDB SetOptions.
+    // memtable flushes during the ~1-2h fast-sync window while still letting RocksDB
+    // run incremental background compactions — fully disabling auto-compactions makes
+    // the post-PHASE_C_READY catch-up sweep a single huge spike (we observed a 200+
+    // GiB datadir hit ENOSPC on a borderline disk during a real mainnet run) and
+    // also produces an uncompacted L0 pile big enough to slow down any reads against
+    // the hot CFs while fast-sync is still going. The high `level0_*_writes_trigger`
+    // values keep raw write throughput effectively at the same ceiling as the
+    // previously-disabled mode — RocksDB compaction threads run alongside the
+    // writers, not in their critical path. All values are safe per RocksDB SetOptions.
     const std::unordered_map<std::string, std::string> newCfOpts = {
-        { "write_buffer_size",              "268435456" },  // 256 MiB
-        { "max_write_buffer_number",        "6" },
-        { "level0_slowdown_writes_trigger", "40" },
-        { "level0_stop_writes_trigger",     "80" },
-        { "disable_auto_compactions",       "true" },
+        { "write_buffer_size",                  "268435456" }, // 256 MiB
+        { "max_write_buffer_number",            "6" },
+        // Compaction trigger raised from the default 4 → 8: lets ~2x more L0 files
+        // accumulate before compaction kicks in, amortising compaction work into
+        // larger units while still bounding L0 growth (vs. truly disabling it).
+        { "level0_file_num_compaction_trigger", "8" },
+        { "level0_slowdown_writes_trigger",     "40" },
+        { "level0_stop_writes_trigger",         "80" },
+        { "disable_auto_compactions",           "false" },
     };
     Log() << "[C] enabling fast-sync write-heavy tuning on hot CFs "
-             "(write_buffer_size=256MiB, L0 slowdown=40 / stop=80, auto-compactions OFF).";
+             "(write_buffer_size=256MiB, L0 compact_trigger=8 / slowdown=40 / stop=80, "
+             "incremental auto-compactions ON).";
     for (const auto &cf : hotCFs) {
         if (!cf.handle) continue; // shouldn't happen once DB is open, but defensive
         const auto st = p->db->SetOptions(cf.handle, newCfOpts);
@@ -5080,15 +5092,18 @@ bool Storage::disableFastSyncWriteMode(QString *errorOut)
     // Restore RocksDB's built-in defaults for OptimizeLevelStyleCompaction:
     //   write_buffer_size = 64 MiB (per default)
     //   max_write_buffer_number = 2
+    //   level0_file_num_compaction_trigger = 4
     //   level0_slowdown_writes_trigger = 20
     //   level0_stop_writes_trigger = 36
-    //   disable_auto_compactions = false
+    //   disable_auto_compactions = false (already false in the new fast-sync mode,
+    //     restated here for symmetry)
     const std::unordered_map<std::string, std::string> defaultCfOpts = {
-        { "write_buffer_size",              "67108864" },   // 64 MiB
-        { "max_write_buffer_number",        "2" },
-        { "level0_slowdown_writes_trigger", "20" },
-        { "level0_stop_writes_trigger",     "36" },
-        { "disable_auto_compactions",       "false" },
+        { "write_buffer_size",                  "67108864" }, // 64 MiB
+        { "max_write_buffer_number",            "2" },
+        { "level0_file_num_compaction_trigger", "4" },
+        { "level0_slowdown_writes_trigger",     "20" },
+        { "level0_stop_writes_trigger",         "36" },
+        { "disable_auto_compactions",           "false" },
     };
     Log() << "[C] restoring normal CF tuning + kicking off manual compaction on hot CFs.";
     for (const auto &cf : hotCFs) {

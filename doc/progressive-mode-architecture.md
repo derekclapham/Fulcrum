@@ -712,9 +712,10 @@ Fast-sync's write pattern — large sequential bulk inserts to 3-5 hot column fa
 
 - `write_buffer_size` → 256 MiB (was ~64 MiB default)
 - `max_write_buffer_number` → 6 (more parallel memtable flushes)
+- `level0_file_num_compaction_trigger` → 8 (was 4 default) — lets background compaction amortise across larger units while still bounding the L0 pile
 - `level0_slowdown_writes_trigger` → 40 (was ~20)
 - `level0_stop_writes_trigger` → 80 (was ~36)
-- `disable_auto_compactions` → true (compactions run only at end)
+- `disable_auto_compactions` → false — incremental background compactions run alongside writers, so disk usage stays bounded throughout fast-sync (an earlier mainnet run with fully-disabled compactions hit ENOSPC during the deferred end-of-phase sweep). The high `level0_*_writes_trigger` values keep raw write throughput effectively at the same ceiling — compaction threads run alongside writers, not in their critical path.
 
 Hot CFs: `headers`, `txhash2txnum`, `txnum2txhash`, `blkinfo`, `shist` (for HistoryIndexBuild), plus `utxoset`, `shunspent`, `meta` (for UtxoBulkLoad).
 
