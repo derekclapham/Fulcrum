@@ -777,7 +777,10 @@ bool FastHistoryIndexBuilder::drainCompletedBlocks(QString *errorOut)
                 const auto *bytes = reinterpret_cast<const uint8_t *>(pb.header.constData());
                 blockTimeUnix = bitcoin::ReadLE32(bytes + 68);
             }
-            emit progress(h, endHeight - startHeight + 1u, cumulativeTxsWritten, blockTimeUnix);
+            // totalBlocks = endHeight + 1 (absolute target). See progress signal docs:
+            // using the absolute target ensures the percent display is consistent across
+            // fresh-run and resume-run, and stays in [0, 100%] in both cases.
+            emit progress(h, endHeight + 1u, cumulativeTxsWritten, blockTimeUnix);
         }
 
         if (blocksInBatch >= kBatchBlockThreshold || bytesInBatch >= kBatchByteThreshold) {

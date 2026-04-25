@@ -140,10 +140,15 @@ public:
 
 signals:
     /// Emitted periodically during the main scan. `currentHeight` is the last height
-    /// successfully written; `totalBlocks` is `endHeight - startHeight + 1`; `cumulativeTxs`
-    /// is the total transaction count written across [startHeight, currentHeight] so far
-    /// (suitable for computing txs/sec via delta between pings); `blockTimeUnix` is the
-    /// time field from the block header, 0 if unavailable.
+    /// successfully written; `totalBlocks` is `endHeight + 1` (the absolute target — total
+    /// blocks 0..endHeight inclusive). The absolute target is the right denominator for
+    /// percent display: progress is "where we are in the snapshot range" regardless of
+    /// whether this is a fresh run starting from height 0 or a resume run starting from
+    /// `last_completed_height + 1`. Using a relative range would make the percent jump
+    /// past 100% on resume because `currentHeight` is absolute, not zero-relative.
+    /// `cumulativeTxs` is the total transaction count written across [startHeight,
+    /// currentHeight] so far (suitable for computing txs/sec via delta between pings);
+    /// `blockTimeUnix` is the time field from the block header, 0 if unavailable.
     ///
     /// Why `blockTimeUnix` is in the signal (not looked up from storage): at the moment the
     /// signal fires, the block's header write is still buffered in the builder's
