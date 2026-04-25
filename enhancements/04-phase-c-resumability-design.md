@@ -1,6 +1,6 @@
 # Phase C Resumability — Design
 
-**Status:** finalised 2026-04-25; implementation lands in a follow-up branch (see §8).
+**Status:** implemented 2026-04-25 on `feature/progressive-resilience` (commits `cae3853`, `2353740`, `bbb2ed0`). End-to-end regtest still pending; first real-world exercise is the next mainnet sync.
 **Branch:** `feature/progressive-resilience`
 **Scope:** add mid-run resumability to `[C-HistoryIndexBuild]` so a crash, kill, or fatal RPC error doesn't throw away the hours of Phase C work already landed in the DB.
 
@@ -305,14 +305,14 @@ Tests:
 
 These were open at first-draft and resolved 2026-04-25 before implementation:
 
-| Question | Decision |
-|----------|----------|
-| Cadence defaults                               | 1000 blocks / 5 min — whichever first. Retune after first real mainnet data. |
-| Reorg inside the completed range on resume    | Shallow (≤ `kReorgRecoveryDepthCap = 100`) → rewind via existing `searchReorgSplit` + `applyPrefixSumPatch`. Deeper → crash-wipe. Matches live-run reorg-recovery policy. |
-| Retry budget on failed resume validation       | Does not count against the crash-wipe retry budget. Only fall-through-to-crash-wipe consumes budget. Preserves the one auto-retry credit per hard-crash event. |
-| `[C-UtxoBulkLoad]` resumability                | Out of scope for this spec. Separate follow-up investigation once HistoryIndexBuild resume is in production. |
-| Operator force-wipe override                   | `fastsync_force_crash_wipe` config knob (default false). CLI flag is a later nice-to-have. |
-| Unknown sidecar schema / downgrade safety     | Refuse to start with actionable error. No silent crash-wipes on unexpected downgrade. |
+| Question | Decision | Status |
+|----------|----------|--------|
+| Cadence defaults                               | 1000 blocks / 5 min — whichever first. Retune after first real mainnet data. | ✅ shipped (`fastsync_checkpoint_block_interval`, `fastsync_checkpoint_time_secs`) |
+| Reorg inside the completed range on resume    | Spec proposed shallow rewind via `searchReorgSplit` + `applyPrefixSumPatch`. **Revised during implementation** — those primitives only patch in-memory state; they don't unwind RocksDB writes already on disk for orphaned heights. Correct shallow-rewind on persisted state requires compensating Delete batches over the affected DRAs, which is a separate piece of work. | ⚠️ **deferred** — current behaviour: any reorg detected during the existing async pre-flight at endHeight forfeits the resume's progress and falls back via the existing crash-wipe path. Preserves correctness; loses the resumed work. |
+| Retry budget on failed resume validation       | Does not count against the crash-wipe retry budget. | ✅ shipped (synchronous validation in `tryLoadFastSyncResumeContext` either succeeds or returns false; on false the existing wipe path runs and consumes 1 budget unit) |
+| `[C-UtxoBulkLoad]` resumability                | Out of scope. Separate follow-up. | not started |
+| Operator force-wipe override                   | `fastsync_force_crash_wipe` config knob (default false). | ✅ shipped |
+| Unknown sidecar schema / downgrade safety     | Refuse to start with actionable error. | ✅ shipped (`Storage::FastSyncBootState::Unknown` → `InternalError` propagation in `tryLoadFastSyncResumeContext`) |
 
 ## 9.1 Remaining implementation-time questions
 
